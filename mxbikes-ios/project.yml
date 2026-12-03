@@ -17,6 +17,11 @@ targets:
         excludes:
           - Info.plist
           - Bridge.h
+      # Generated at build time, synthetic fixtures in public CI only.
+      - path: generated-ios-aot
+        optional: true
+        excludes:
+          - plan.json
       - path: runtime/mxb_gl_surface.c
       - path: runtime/mxb_gl_win64_abi.c
       - path: runtime/mxb_gl_texture.c
@@ -78,3 +83,4 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.nyerahworks.mxbviewportprototype
         SWIFT_OBJC_BRIDGING_HEADER: ios/MXBViewportPrototype/Bridge.h
         CODE_SIGNING_ALLOWED: "NO"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/runtime"

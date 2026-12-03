@@ -10,4 +10,6 @@
 #include "../../runtime/mxb_standalone_winmain.h"
 #include "../../runtime/mxb_observed_session.h"
 #include "../../runtime/mxb_observed_graphics.h"
+/* Available only in the source-only AOT fixture configuration. */
+int mxb_ios_aot_self_test(void);
 #endif

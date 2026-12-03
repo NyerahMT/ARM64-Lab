@@ -1,0 +1,67 @@
+name: MX Bikes iOS - native Apple ARM64 integration
+on:
+  workflow_dispatch:
+  push:
+    branches: [mxbikes/ios-native]
+    paths:
+      - 'mxbikes-ios/**'
+      - '.github/workflows/mxbikes-ios-native.yml'
+permissions:
+  contents: read
+concurrency:
+  group: mxb-ios-native
+  cancel-in-progress: false
+jobs:
+  apple-native-aot:
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: mxbikes-ios
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Generate synthetic fixture with existing AOT translator
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check --break-system-packages 'capstone>=5,<6' 'unicorn>=2,<3' 'pyelftools>=0.31,<1'
+          python3 scripts/mxb_ios_aot_fixture.py --output generated-ios-aot
+      - name: Execute generated Mach-O code on physical Apple Silicon
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          printf 'extern int mxb_ios_aot_self_test(void);\nint main(void){return mxb_ios_aot_self_test();}\n' > "$RUNNER_TEMP/mxb-native-main.c"
+          xcrun clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function \
+            -DMXB_USE_OBSERVED_RUNTIME_ABI -Iruntime generated-ios-aot/*.c \
+            runtime/mxb_observed_runtime.c runtime/mxb_observed_memory.c \
+            "$RUNNER_TEMP/mxb-native-main.c" -o "$RUNNER_TEMP/mxb-native"
+          file "$RUNNER_TEMP/mxb-native"
+          "$RUNNER_TEMP/mxb-native"
+          echo 'APPLE_NATIVE_AOT_EXECUTION passed=1 architecture=arm64 emulator=0 synthetic_only=1'
+      - name: Link native iOS device application
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate --spec project.yml
+          xcodebuild -project MXBViewportPrototype.xcodeproj -scheme MXBViewportPrototype \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/mxb-device" CODE_SIGNING_ALLOWED=NO \
+            GCC_PREPROCESSOR_DEFINITIONS='$(inherited) MXB_USE_OBSERVED_RUNTIME_ABI=1' \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) MXB_AOT_FIXTURE' \
+            build > "$RUNNER_TEMP/mxb-device.log" 2>&1 || { tail -100 "$RUNNER_TEMP/mxb-device.log"; exit 1; }
+          BIN="$RUNNER_TEMP/mxb-device/Build/Products/Release-iphoneos/MXBViewportPrototype.app/MXBViewportPrototype"
+          test -f "$BIN"
+          xcrun lipo -verify_arch arm64 "$BIN"
+          xcrun nm "$BIN" | grep ' _mxb_ios_aot_self_test$'
+          echo 'IOS_DEVICE_LINK passed=1 architecture=arm64 signed=0 synthetic_only=1'
+      - name: Build iOS simulator application
+        run: |
+          set -euo pipefail
+          xcodebuild -project MXBViewportPrototype.xcodeproj -scheme MXBViewportPrototype \
+            -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/mxb-simulator" CODE_SIGNING_ALLOWED=NO \
+            GCC_PREPROCESSOR_DEFINITIONS='$(inherited) MXB_USE_OBSERVED_RUNTIME_ABI=1' \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) MXB_AOT_FIXTURE' \
+            build > "$RUNNER_TEMP/mxb-simulator.log" 2>&1 || { tail -100 "$RUNNER_TEMP/mxb-simulator.log"; exit 1; }
+          echo 'IOS_SIMULATOR_LINK passed=1 synthetic_only=1'
