@@ -35,3 +35,31 @@ mxb_observed_result mxb_observed_session_tick(mxb_observed_session *s,uint64_t b
     if(result.status!=MXB_RUN_BUDGET)s->terminal=1;
     return result;
 }
+
+int mxb_observed_cpu_restore(mxb_observed_cpu *cpu,const mxb_observed_registers *r,
+    mxb_observed_memory *mem){
+    if(!cpu||!r||!mem||!r->rip||mem->count>MXB_OBSERVED_REGION_CAP||
+       (r->known&~UINT64_C(0x8d5))||r->exclusive_guest>1||
+       (r->mxcsr&~UINT32_C(0xffff)))return 0;
+    mxb_observed_cpu ready={0};
+    for(unsigned i=0;i<16;i++){ready.r[i]=r->r[i];ready.xmm[i]=r->xmm[i];}
+    ready.rip=r->rip;ready.flags=r->flags;ready.known=r->known;
+    ready.gs_base=r->gs_base;ready.mxcsr=r->mxcsr;
+    ready.exclusive_guest=r->exclusive_guest;
+    ready.ctx=mem;ready.read=mxb_observed_read;ready.write=mxb_observed_write;
+    ready.write128=mxb_observed_write128;
+    *cpu=ready;return 1;
+}
+int mxb_observed_session_restore(mxb_observed_session *s,mxb_observed_memory *mem,
+    mxb_startup_imports *startup,const mxb_observed_import_site *sites,size_t count,
+    mxb_observed_step step,const mxb_observed_registers *regs,uint64_t stop){
+    if(!s||s->initialized||!mem||!startup||!step||!regs||
+       (count&&!sites)||count>65536u||
+       !mxb_observed_permitted(mem,regs->rip,1,MXB_MEM_X)||
+       !mxb_observed_permitted(mem,regs->r[4],8,MXB_MEM_R|MXB_MEM_W))return 0;
+    mxb_observed_session ready={0};
+    if(!mxb_observed_cpu_restore(&ready.cpu,regs,mem))return 0;
+    ready.imports=(mxb_observed_imports){mem,startup,sites,count,0,0};
+    ready.step=step;ready.stop=stop;ready.initialized=1;
+    ready.status=MXB_RUN_BUDGET;*s=ready;return 1;
+}

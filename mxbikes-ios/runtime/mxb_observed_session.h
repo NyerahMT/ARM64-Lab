@@ -15,6 +15,18 @@ typedef struct {
     uint64_t stop,instructions,services;
     int initialized,terminal,status;
 } mxb_observed_session;
+/* Portable register state: no host addresses or callback pointers.
+ * Backing memory and service state are restored separately by the owner. */
+typedef struct {
+    uint64_t r[16],rip,flags,known,gs_base;
+    mxb_observed_xmm xmm[16];
+    uint32_t mxcsr,exclusive_guest;
+} mxb_observed_registers;
+int mxb_observed_cpu_restore(mxb_observed_cpu *,const mxb_observed_registers *,
+    mxb_observed_memory *);
+int mxb_observed_session_restore(mxb_observed_session *,mxb_observed_memory *,
+    mxb_startup_imports *,const mxb_observed_import_site *,size_t,
+    mxb_observed_step,const mxb_observed_registers *,uint64_t stop);
 /* Session must be zero-initialized and remain at a stable address.
  * The memory and startup state must outlive the session. */
 int mxb_observed_session_init(mxb_observed_session *,mxb_observed_memory *,
