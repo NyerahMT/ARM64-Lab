@@ -54,19 +54,7 @@ jobs:
           test -f "$BIN"
           xcrun lipo "$BIN" -verify_arch arm64
           xcrun nm "$BIN" > "$RUNNER_TEMP/mxb-device-symbols.txt"
-          grep ' _mxb_ios_aot_self_test
-          echo 'IOS_DEVICE_LINK passed=1 architecture=arm64 signed=0 synthetic_only=1'
-      - name: Build iOS simulator application
-        run: |
-          set -euo pipefail
-          xcodebuild -project MXBViewportPrototype.xcodeproj -scheme MXBViewportPrototype \
-            -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath "$RUNNER_TEMP/mxb-simulator" CODE_SIGNING_ALLOWED=NO \
-            GCC_PREPROCESSOR_DEFINITIONS='$(inherited) MXB_USE_OBSERVED_RUNTIME_ABI=1' \
-            SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) MXB_AOT_FIXTURE' \
-            build > "$RUNNER_TEMP/mxb-simulator.log" 2>&1 || { tail -100 "$RUNNER_TEMP/mxb-simulator.log"; exit 1; }
-          echo 'IOS_SIMULATOR_LINK passed=1 synthetic_only=1'
- "$RUNNER_TEMP/mxb-device-symbols.txt"
+          grep -E ' _mxb_ios_aot_self_test$' "$RUNNER_TEMP/mxb-device-symbols.txt"
           echo 'IOS_DEVICE_LINK passed=1 architecture=arm64 signed=0 synthetic_only=1'
       - name: Build iOS simulator application
         run: |
