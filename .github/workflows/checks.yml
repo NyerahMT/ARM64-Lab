@@ -1,6 +1,8 @@
 name: ARM64 Lab checks
 on:
   push:
+    branches-ignore:
+      - 'mxbikes/ios-native'
   pull_request:
   workflow_dispatch:
 permissions:
