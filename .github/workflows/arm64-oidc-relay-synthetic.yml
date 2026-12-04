@@ -1,0 +1,140 @@
+name: ARM64 OIDC relay synthetic test
+
+on:
+  workflow_dispatch:
+    inputs:
+      relay_url:
+        description: HTTPS origin of the temporary relay
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  synthetic-test:
+    if: github.repository == 'NyerahMT/ARM64-Lab' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Verify ARM64 connectivity and run isolation
+        env:
+          RELAY_URL: ${{ inputs.relay_url }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import http.client
+          import json
+          import os
+          import platform
+          import re
+          import time
+          from urllib.parse import parse_qsl, urlencode, urlsplit
+
+          AUDIENCE = "https://arm64-lab-relay.invalid/oidc"
+          RESPONSE_LIMIT = 16_384
+
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+
+          def request(origin, method, path, token=None, result=None):
+              headers = {"Accept": "application/json", "Connection": "close"}
+              body = None
+              if token is not None:
+                  headers["Authorization"] = f"Bearer {token}"
+              if result is not None:
+                  headers["Content-Type"] = "application/json"
+                  body = json.dumps(result).encode("utf-8")
+
+              connection = http.client.HTTPSConnection(origin, timeout=12)
+              try:
+                  connection.request(method, path, body=body, headers=headers)
+                  response = connection.getresponse()
+                  payload = response.read(RESPONSE_LIMIT + 1)
+                  require(len(payload) <= RESPONSE_LIMIT, "Test response exceeds its size limit.")
+                  return response.status, payload
+              finally:
+                  connection.close()
+
+
+          def wait_for_relay(origin, path, token=None, approval_pending=False):
+              transient = {429, 502, 503, 504}
+              if approval_pending:
+                  transient.add(403)
+              deadline = time.monotonic() + 45
+              while True:
+                  try:
+                      response = request(origin, "GET", path, token)
+                  except (OSError, http.client.HTTPException):
+                      if time.monotonic() >= deadline:
+                          raise
+                  else:
+                      if response[0] not in transient or time.monotonic() >= deadline:
+                          return response
+                  time.sleep(2)
+
+
+          def identity_token(audience):
+              endpoint = urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+              require(endpoint.scheme == "https" and endpoint.netloc, "Expected a GitHub HTTPS identity endpoint.")
+              query = parse_qsl(endpoint.query, keep_blank_values=True)
+              query.append(("audience", audience))
+              path = f"{endpoint.path}?{urlencode(query)}"
+              status, payload = request(
+                  endpoint.netloc, "GET", path, os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+              )
+              require(status == 200, "GitHub did not issue an OIDC token.")
+              token = json.loads(payload)["value"]
+              require(isinstance(token, str), "GitHub returned an invalid OIDC response.")
+              require(re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}", token), "Invalid JWT format.")
+              return token
+
+
+          def verify():
+              require(platform.system() == "Darwin" and platform.machine() == "arm64", "Expected native macOS ARM64.")
+              relay_url = os.environ["RELAY_URL"]
+              require(
+                  re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com", relay_url),
+                  "Expected a temporary TryCloudflare HTTPS origin.",
+              )
+              relay = urlsplit(relay_url).netloc
+              require(wait_for_relay(relay, "/health")[0] == 204, "Relay health check failed.")
+              require(request(relay, "GET", "/input")[0] == 401, "Expected the unauthenticated request to be rejected.")
+
+              wrong_audience_token = identity_token(AUDIENCE + "/denied")
+              require(
+                  request(relay, "GET", "/input", wrong_audience_token)[0] == 401,
+                  "Relay did not reject the wrong audience.",
+              )
+
+              token = identity_token(AUDIENCE)
+              # The dispatcher records GitHub's run ID before the relay authorizes it.
+              status, payload = wait_for_relay(relay, "/input", token, approval_pending=True)
+              require(status == 200, "Relay did not authorize this run.")
+
+              data = json.loads(payload)
+              challenge = data["challenge"]
+              require(
+                  isinstance(challenge, str) and re.fullmatch(r"[a-f0-9]{64}", challenge),
+                  "Relay returned an invalid synthetic challenge.",
+              )
+              result = {
+                  "challenge_sha256": hashlib.sha256(challenge.encode("ascii")).hexdigest(),
+                  "architecture": "arm64",
+              }
+              require(request(relay, "POST", "/result", token, result)[0] == 204, "Relay did not accept the result.")
+              require(request(relay, "POST", "/result", token, result)[0] == 409, "Relay did not block a duplicate result.")
+              require(request(relay, "GET", "/input", token)[0] == 409, "Relay did not seal the completed exchange.")
+
+
+          try:
+              verify()
+          except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+              raise SystemExit("Synthetic relay test could not complete a network or protocol check.") from None
+          print("Native macOS ARM64 exchanged dummy data. Unauthorized requests and replay were denied.")
+          PY
