@@ -1,0 +1,28 @@
+name: ARM64 verified public installer acquisition
+on:
+  push:
+    branches: ['mxb/installer-preflight']
+    paths: ['.github/workflows/arm64-installer-verification.yml','mxbikes-ios/oidc-relay/publisher_installer.py','mxbikes-ios/oidc-relay/test_publisher_installer.py','mxbikes-ios/oidc-relay/client.py']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'NyerahMT/ARM64-Lab'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate bounded public downloader
+        run: |
+          cd mxbikes-ios/oidc-relay
+          python3 -m unittest test_publisher_installer.py -v
+          python3 -m py_compile client.py
+      - name: Verify actual publisher installer without private data
+        run: |
+          test "$(uname -m)" = arm64
+          python3 -u mxbikes-ios/oidc-relay/publisher_installer.py "$RUNNER_TEMP/mxb-public-installer.exe"
+      - name: Remove downloaded installer
+        if: always()
+        run: rm -f "$RUNNER_TEMP/mxb-public-installer.exe"

@@ -2,6 +2,7 @@
 """Fetch an approved native input bundle, run pinned native build, return private results."""
 import concurrent.futures,http.client,io,json,os,platform,re,shutil,stat,subprocess,sys,time,traceback,zipfile
 import socket
+import threading
 import ssl
 from pathlib import Path,PurePosixPath
 import urllib.parse,urllib.request
@@ -43,55 +44,29 @@ SPARSE = [
     "local-tools/mxb_publisher_assets.py",
     "local-tools/mxb_standalone_file_metadata.py",
 ]
+STATUS_LOCK=threading.RLock()
 def status(**fields):
-    old=json.loads(STATUS.read_text()) if STATUS.exists() else {}
-    old.update(fields);STATUS.write_text(json.dumps(old,indent=2)+"\n")
-class HTTPSOnly(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urllib.parse.urlsplit(newurl).scheme != "https":
-            raise Blocked("insecure download redirect refused")
-        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if redirected is not None:
-            # Explicitly never forward an Authorization header after redirect.
-            redirected.remove_header("Authorization")
-        return redirected
-
-
-def download(url, dest, limit):
-    req = urllib.request.Request(url,headers={"User-Agent":"MXB-native-validation"})
-    size = 0
-    sha = hashlib.sha256()
-    try:
-        with urllib.request.build_opener(HTTPSOnly()).open(req, timeout=120) as r, dest.open("xb") as f:
-            while True:
-                chunk = r.read(1024**2)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > limit:
-                    raise Blocked("download exceeds authorized budget")
-                sha.update(chunk)
-                f.write(chunk)
-        if not size:
-            raise Blocked("empty download")
-        return size, sha.hexdigest()
-    except Exception:
-        dest.unlink(missing_ok=True)
-        raise
-
-
+    with STATUS_LOCK:
+        old=json.loads(STATUS.read_text()) if STATUS.exists() else {}
+        old.update(fields)
+        pending=STATUS.with_suffix(".tmp")
+        pending.write_text(json.dumps(old,indent=2)+"\n")
+        pending.replace(STATUS)
 def acquire_installer(dest, *, report_progress=True):
-    for url in INSTALLER_URLS:
-        try:
-            size, digest = download(url, dest, INSTALLER_SIZE)
-            if (size, digest) != (INSTALLER_SIZE, INSTALLER_SHA):
-                raise Blocked("publisher package differs from pinned hash")
-            if report_progress:
-                say("publisher installer independently verified")
-            return
-        except Exception:
-            dest.unlink(missing_ok=True)
-    raise Blocked("verified publisher installer unavailable")
+    from publisher_installer import acquire
+    # Only the public-source result is safe to print. In production, retain
+    # attempt diagnostics locally and return them with the private status.
+    def record(message):
+        status(installer_last_attempt=message)
+        if report_progress:
+            say("installer_attempt="+message)
+    try:
+        result=acquire(dest,report=record)
+        status(installer_verified=True,installer_source=result["source"])
+        return result
+    except Exception:
+        status(installer_verified=False)
+        raise
 
 
 def extract_zip(archive, dest, limit, expected=None):
@@ -236,18 +211,40 @@ class Client:
         if report_stage is not None:
             report_stage("input_transfer")
         if set(m)!=set(LIMITS):raise Blocked("manifest slots invalid")
+        # Pipeline a bounded number of chunks; each connection is encrypted
+        # independently and results are written in offset order.
+        # Synthetic proof retains exactly the same protocol and manifest.
         for slot,entry in m.items():
             size=entry["size"]
             if type(size) is not int or not 0<size<=LIMITS[slot] or not HEX.fullmatch(entry["sha256"]):raise Blocked("input manifest invalid")
             dst=root/(slot+".zip")
-            with dst.open("xb") as f:
-                for offset in range(0,size,CHUNK):
-                    data=self.post(f"/get/{slot}/{offset}",limit=CHUNK)
-                    if len(data)!=min(CHUNK,size-offset):raise Blocked("chunk length mismatch")
-                    f.write(data)
+            started=time.monotonic()
+            offsets=iter(range(0,size,CHUNK))
+            def receive(offset):
+                data=self.post(f"/get/{slot}/{offset}",limit=CHUNK)
+                if len(data)!=min(CHUNK,size-offset):raise Blocked("chunk length mismatch")
+                return data
+            with dst.open("xb") as f, concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                import collections
+                pending=collections.deque()
+                for offset in offsets:
+                    pending.append(pool.submit(receive,offset))
+                    if len(pending)==4:
+                        break
+                while pending:
+                    f.write(pending.popleft().result())
+                    offset=next(offsets,None)
+                    if offset is not None:
+                        pending.append(pool.submit(receive,offset))
             if digest(dst)!=entry["sha256"]:raise Blocked("input digest mismatch")
+            elapsed=round(time.monotonic()-started,3)
             if report_sizes:
-                say("verified slot="+slot+" bytes="+str(size))
+                say("verified slot="+slot+" bytes="+str(size)+" seconds="+str(elapsed))
+            elif STATUS.exists():
+                # Each slot's timing goes only to the encrypted result.
+                recorded=json.loads(STATUS.read_text()).get("transfer_seconds",{})
+                recorded[slot]=elapsed
+                status(transfer_seconds=recorded)
     def send_results(self):
         bundle=io.BytesIO()
         with zipfile.ZipFile(bundle,"w",compression=zipfile.ZIP_DEFLATED) as z:
