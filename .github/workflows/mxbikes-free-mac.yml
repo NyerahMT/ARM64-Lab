@@ -1,13 +1,14 @@
-name: MX Bikes - zero-cost native Apple Silicon validation
+name: MX Bikes - free public Mac encrypted local handoff
 on:
   push:
     branches: [mxbikes/free-mac-ci]
     paths:
       - '.github/workflows/mxbikes-free-mac.yml'
+      - 'mxbikes-ios/scripts/public_mac_relay.py'
       - 'mxbikes-ios/scripts/public_mac_ci.py'
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 concurrency:
   group: mxb-free-mac-private-results
   cancel-in-progress: false
@@ -15,23 +16,23 @@ jobs:
   native:
     if: ${{ github.repository == 'NyerahMT/ARM64-Lab' && github.ref == 'refs/heads/mxbikes/free-mac-ci' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: macos-15
-    environment: mxb-local-relay
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify private access and stage retained inputs
+      - name: Prepare ephemeral encrypted transport
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/mxb-relay-venv"
+          "$RUNNER_TEMP/mxb-relay-venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: cryptography==45.0.7
+          if ! command -v cloudflared >/dev/null; then HOMEBREW_NO_AUTO_UPDATE=1 brew install cloudflared; fi
+      - name: Receive private inputs, execute native ARM64 and return encrypted results
         env:
-          GH_TOKEN: ${{ secrets.MXB_RELAY_JOB_TOKEN }}
-        run: python3 mxbikes-ios/scripts/public_mac_ci.py prepare
-      - name: Build and execute native ARM64 session (private output)
-        run: python3 mxbikes-ios/scripts/public_mac_ci.py execute
-      - name: Return bounded results to private repository
-        if: ${{ always() && !cancelled() }}
-        env:
-          GH_TOKEN: ${{ secrets.MXB_RELAY_JOB_TOKEN }}
-        run: python3 mxbikes-ios/scripts/public_mac_ci.py publish
-      - name: Remove temporary private files
+          PUBLIC_RENDEZVOUS_TOKEN: ${{ github.token }}
+        run: |
+          "$RUNNER_TEMP/mxb-relay-venv/bin/python" -u mxbikes-ios/scripts/public_mac_relay.py receive
+      - name: Remove isolated temporary files
         if: always()
-        run: python3 mxbikes-ios/scripts/public_mac_ci.py cleanup
+        run: |
+          rm -rf "$RUNNER_TEMP/mxb-isolated-validation" "$RUNNER_TEMP/mxb-relay-venv"
