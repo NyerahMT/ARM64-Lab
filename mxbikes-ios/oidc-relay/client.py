@@ -238,7 +238,17 @@ def main():
         client.fetch(received)
         rc=1
         try:
-            shutil.copytree(Path(os.environ["GITHUB_WORKSPACE"])/"runtime-source/mxbikes-ios",WORK/"arm64-lab/mxbikes-ios",ignore=shutil.ignore_patterns("generated-ios-aot",".git","__pycache__"))
+            # The full source tree contains arm64-lab -> ..; copying it
+            # recursively follows that link back into mxbikes-ios. The native
+            # resume compiler and audit consume only the runtime directory.
+            source=Path(os.environ["GITHUB_WORKSPACE"])/"runtime-source/mxbikes-ios/runtime"
+            target=WORK/"arm64-lab/mxbikes-ios/runtime"
+            if source.is_symlink() or not source.is_dir():
+                raise Blocked("pinned native runtime source unavailable")
+            if any(p.is_symlink() for p in source.rglob("*")):
+                raise Blocked("unexpected symlink within native runtime")
+            shutil.copytree(source,target,symlinks=True)
+            say("pinned native runtime staged without recursive source links")
             extract_zip(received/"harness.zip",WORK/"private-harness",32*1024**2,SPARSE)
             for slot,target in (("aot","arm64-lab/mxbikes-ios/generated-ios-aot"),("state","native-slice"),("compat","native-compat")):
                 extract_zip(received/(slot+".zip"),WORK/target,6*1024**3)
