@@ -1,0 +1,78 @@
+name: ARM64 private network connectivity
+on:
+  workflow_dispatch:
+    inputs:
+      client_id:
+        description: Tailscale federated identity client ID (not a secret)
+        required: true
+        type: string
+      audience:
+        description: Tailscale federated identity audience (not a secret)
+        required: true
+        type: string
+      relay_ip:
+        description: Windows relay Tailscale IPv4 address
+        required: true
+        type: string
+      challenge:
+        description: Random synthetic challenge (not a secret)
+        required: true
+        type: string
+permissions: {}
+jobs:
+  connectivity:
+    if: github.repository == 'NyerahMT/ARM64-Lab' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor_id == '68287092'
+    runs-on: macos-15
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check architecture and bounded synthetic inputs
+        env:
+          RELAY_IP: ${{ inputs.relay_ip }}
+          CHALLENGE: ${{ inputs.challenge }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import ipaddress, os, platform, re
+          assert platform.system() == "Darwin" and platform.machine() == "arm64"
+          assert ipaddress.ip_address(os.environ["RELAY_IP"]) in ipaddress.ip_network("100.64.0.0/10")
+          assert re.fullmatch(r"[0-9a-f]{64}", os.environ["CHALLENGE"])
+          PY
+      - name: Join restricted private network using ephemeral OIDC identity
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+        with:
+          oauth-client-id: ${{ inputs.client_id }}
+          audience: ${{ inputs.audience }}
+          tags: tag:mxb-ci
+          version: latest
+          use-cache: 'false'
+      - name: Verify synthetic challenge over WireGuard only
+        env:
+          RELAY_IP: ${{ inputs.relay_ip }}
+          CHALLENGE: ${{ inputs.challenge }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, http.client, os, time
+          challenge = os.environ["CHALLENGE"]
+          expected = hashlib.sha256(challenge.encode("ascii")).hexdigest().encode("ascii")
+          deadline = time.monotonic() + 60
+          while time.monotonic() < deadline:
+              conn = http.client.HTTPConnection(os.environ["RELAY_IP"], 18765, timeout=4)
+              try:
+                  conn.request("GET", "/synthetic/" + challenge)
+                  response = conn.getresponse()
+                  body = response.read(128)
+                  if response.status == 200 and body == expected:
+                      print("ARM64_TAILNET_SYNTHETIC_PASS")
+                      break
+              except (OSError, http.client.HTTPException):
+                  pass
+              finally:
+                  conn.close()
+              time.sleep(2)
+          else:
+              raise SystemExit("Private network synthetic endpoint did not return expected digest.")
+          PY
