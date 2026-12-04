@@ -201,8 +201,15 @@ class Client:
         raise Blocked("relay transfer retry deadline")
     def control(self,path,payload=b"",initial=False):
         return json.loads(self.post(path,payload,initial))
-    def fetch(self,root,*,report_sizes=True):
-        m=self.control("/open",raw({"identity":oidc(),"session":self.session}),True)
+    def fetch(self,root,*,report_sizes=True,report_stage=None):
+        if report_stage is not None:
+            report_stage("oidc_issue")
+        identity=oidc()
+        if report_stage is not None:
+            report_stage("relay_open")
+        m=self.control("/open",raw({"identity":identity,"session":self.session}),True)
+        if report_stage is not None:
+            report_stage("input_transfer")
         if set(m)!=set(LIMITS):raise Blocked("manifest slots invalid")
         for slot,entry in m.items():
             size=entry["size"]

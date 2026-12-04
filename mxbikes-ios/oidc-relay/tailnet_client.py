@@ -63,11 +63,17 @@ class TailnetClient(core.Client):
         raise core.Blocked("private relay transfer deadline")
 
 
-def synthetic(client):
+class SyntheticStageError(core.Blocked):
+    """A synthetic failure with a static label safe for the public job log."""
+
+
+def synthetic(client, report_stage):
     # No game assets, installer download, compiler or proprietary runtime.
+    report_stage("input_workspace")
     with tempfile.TemporaryDirectory(prefix="mxb-tailnet-proof-") as tmp:
         root = Path(tmp)
-        client.fetch(root)
+        client.fetch(root, report_stage=report_stage)
+        report_stage("result_prepare")
         report = {
             "synthetic": True,
             "architecture": platform.machine(),
@@ -81,6 +87,7 @@ def synthetic(client):
             z.writestr("status.json", payload)
         data = archive.getvalue()
         manifest = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        report_stage("result_delivery")
         if not client.control("/result-start", raw(manifest)).get("ok"):
             raise core.Blocked("synthetic result start refused")
         if client.control("/result/0", data).get("offset") != len(data):
@@ -91,12 +98,25 @@ def synthetic(client):
     return 0
 
 
+def run_synthetic():
+    stage = "client_init"
+
+    def report_stage(value):
+        nonlocal stage
+        stage = value
+
+    try:
+        return synthetic(TailnetClient(), report_stage)
+    except Exception:
+        raise SyntheticStageError(stage) from None
+
+
 def main():
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise core.Blocked("native Apple Silicon required")
     mode = os.environ["RELAY_MODE"]
     if mode == "synthetic":
-        return synthetic(TailnetClient())
+        return run_synthetic()
     if mode == "native":
         # The previous native client stages the exact pinned runtime directory,
         # avoids the recursive symlink and uses the existing resume harness.
@@ -105,9 +125,15 @@ def main():
     raise core.Blocked("unsupported relay mode")
 
 
-if __name__ == "__main__":
+def entrypoint():
     try:
-        raise SystemExit(main())
+        return main()
+    except SyntheticStageError as exc:
+        core.say("synthetic relay failed at stage=" + str(exc))
     except Exception:
         core.say("private relay failed before result delivery; private diagnostics withheld")
-        raise SystemExit(1)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(entrypoint())

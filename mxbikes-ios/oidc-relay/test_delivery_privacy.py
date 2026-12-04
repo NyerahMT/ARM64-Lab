@@ -137,6 +137,40 @@ class DeliveryPrivacyTests(unittest.TestCase):
         self.assertIn("native process exit=37", self.stdout.getvalue())
         self.assertIn("verified slot=", self.stdout.getvalue())
 
+    def test_synthetic_identity_failure_logs_only_a_stage(self):
+        with patch.dict(os.environ, {"RELAY_MODE": "synthetic"}), patch.object(
+            client, "oidc", side_effect=ValueError("fixture sensitive identity detail"),
+        ):
+            self.assertEqual(tailnet_client.entrypoint(), 1)
+        self.assertEqual(self.stdout.getvalue().splitlines(), [
+            "MXB_NATIVE_RELAY synthetic relay failed at stage=oidc_issue",
+        ])
+
+    def test_synthetic_handshake_failure_logs_only_a_stage(self):
+        with patch.dict(os.environ, {"RELAY_MODE": "synthetic"}), patch.object(
+            self.relay, "control", side_effect=ValueError("fixture sensitive response"),
+        ):
+            self.assertEqual(tailnet_client.entrypoint(), 1)
+        self.assertEqual(self.stdout.getvalue().splitlines(), [
+            "MXB_NATIVE_RELAY synthetic relay failed at stage=relay_open",
+        ])
+
+    def test_native_transport_failure_output_remains_generic(self):
+        self.relay.reject_completion = True
+        self.assertEqual(tailnet_client.entrypoint(), 1)
+        self.assertEqual(self.stdout.getvalue().splitlines(), [
+            "MXB_NATIVE_RELAY private relay failed before result delivery; private diagnostics withheld",
+        ])
+
+    def test_synthetic_round_trip_preserves_proof_marker(self):
+        with patch.dict(os.environ, {"RELAY_MODE": "synthetic"}):
+            self.assertEqual(tailnet_client.entrypoint(), 0)
+        self.assertTrue(self.relay.completed)
+        with zipfile.ZipFile(io.BytesIO(self.relay.result)) as archive:
+            self.assertTrue(json.loads(archive.read("status.json"))["synthetic"])
+        self.assertEqual(self.stdout.getvalue().splitlines()[-1],
+                         "MXB_NATIVE_RELAY TAILNET_ENCRYPTED_SYNTHETIC_PASS")
+
 
 if __name__ == "__main__":
     unittest.main()
