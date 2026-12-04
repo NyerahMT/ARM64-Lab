@@ -1,0 +1,18 @@
+name: ARM64 public installer endpoint diagnostics
+on:
+  push:
+    branches: ['mxb/installer-preflight']
+    paths: ['.github/workflows/arm64-installer-preflight.yml','mxbikes-ios/oidc-relay/installer_preflight.py']
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'NyerahMT/ARM64-Lab'
+    runs-on: macos-15
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Bounded public download endpoint diagnostics
+        run: python3 -u mxbikes-ios/oidc-relay/installer_preflight.py
