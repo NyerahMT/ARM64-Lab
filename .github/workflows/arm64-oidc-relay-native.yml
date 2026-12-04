@@ -1,0 +1,49 @@
+name: MX Bikes native ARM64 via local OIDC relay
+run-name: MXB native ${{ inputs.session }}
+on:
+  workflow_dispatch:
+    inputs:
+      relay_url:
+        description: Temporary HTTPS relay origin
+        required: true
+        type: string
+      session:
+        description: Single-run random identifier
+        required: true
+        type: string
+      relay_key:
+        description: Ephemeral X25519 public key
+        required: true
+        type: string
+permissions: {}
+jobs:
+  native:
+    if: github.repository == 'NyerahMT/ARM64-Lab' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: da43f9b9e903e7ced000d0f8a542d721bf10bf08
+          path: runtime-source
+          persist-credentials: false
+      - name: Prepare ephemeral relay client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mxb-relay-client"
+          "$RUNNER_TEMP/mxb-relay-client/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: cryptography==45.0.7
+      - name: Native Apple Silicon game validation
+        env:
+          RELAY_URL: ${{ inputs.relay_url }}
+          RELAY_SESSION: ${{ inputs.session }}
+          RELAY_KEY: ${{ inputs.relay_key }}
+        run: |
+          "$RUNNER_TEMP/mxb-relay-client/bin/python" -u mxbikes-ios/oidc-relay/client.py
+      - name: Remove all transient private data
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/mxb-native-private" "$RUNNER_TEMP/mxb-relay-client"
