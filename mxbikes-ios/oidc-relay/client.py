@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fetch an approved native input bundle, run pinned native build, return private results."""
 import concurrent.futures,http.client,io,json,os,platform,re,shutil,stat,subprocess,sys,time,traceback,zipfile
+import socket
+import ssl
 from pathlib import Path,PurePosixPath
 import urllib.parse,urllib.request
 from transport import *
@@ -159,17 +161,40 @@ def result_files():
     return files
 
 
-def oidc():
-    ep=urllib.parse.urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+def oidc(*, report_stage=None):
+    def diagnostic(stage):
+        if report_stage is not None:
+            report_stage(stage)
+
+    try:
+        endpoint=os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+        token=os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+    except KeyError:
+        diagnostic("oidc_env_missing")
+        raise
+    try:
+        ep=urllib.parse.urlsplit(endpoint)
+    except ValueError:
+        diagnostic("oidc_endpoint_guard")
+        raise
     if ep.scheme!="https" or not (ep.hostname=="token.actions.githubusercontent.com" or (ep.hostname or "").endswith(".actions.githubusercontent.com")):
+        diagnostic("oidc_endpoint_guard")
         raise Blocked("identity endpoint invalid")
     query=urllib.parse.parse_qsl(ep.query,keep_blank_values=True)+[("audience",AUDIENCE)]
     c=http.client.HTTPSConnection(ep.netloc,timeout=20)
     try:
-        c.request("GET",ep.path+"?"+urllib.parse.urlencode(query),headers={"Authorization":"Bearer "+os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+        c.request("GET",ep.path+"?"+urllib.parse.urlencode(query),headers={"Authorization":"Bearer "+token})
         r=c.getresponse()
-        if r.status!=200:raise Blocked("OIDC issuance failed")
+        if r.status!=200:
+            diagnostic("oidc_http_non_200")
+            raise Blocked("OIDC issuance failed")
         return json.loads(r.read(16384))["value"]
+    except socket.gaierror:
+        diagnostic("oidc_dns")
+        raise
+    except ssl.SSLCertVerificationError:
+        diagnostic("oidc_tls_certificate")
+        raise
     finally:c.close()
 class Client:
     def __init__(self):
@@ -204,7 +229,7 @@ class Client:
     def fetch(self,root,*,report_sizes=True,report_stage=None):
         if report_stage is not None:
             report_stage("oidc_issue")
-        identity=oidc()
+        identity=oidc(report_stage=report_stage)
         if report_stage is not None:
             report_stage("relay_open")
         m=self.control("/open",raw({"identity":identity,"session":self.session}),True)

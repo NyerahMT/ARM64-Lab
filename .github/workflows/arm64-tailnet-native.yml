@@ -66,6 +66,13 @@ jobs:
           PY
           python3 -m venv "$RUNNER_TEMP/mxb-relay-client"
           "$RUNNER_TEMP/mxb-relay-client/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: cryptography==45.0.7
+      - name: Preserve the runner Ethernet resolver
+        id: preserve_resolver
+        env:
+          LC_ALL: C
+        run: |
+          umask 077
+          python3 mxbikes-ios/oidc-relay/runner_dns.py capture
       - name: Join restricted production tailnet with reviewed OIDC identity
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
         with:
@@ -74,6 +81,11 @@ jobs:
           tags: tag:mxb-ci
           version: 1.106.4
           use-cache: 'false'
+          log-mode: quiet
+          args: --accept-dns=false
+      - name: Restore the runner Ethernet resolver after joining
+        if: ${{ always() && steps.preserve_resolver.outcome == 'success' }}
+        run: python3 mxbikes-ios/oidc-relay/runner_dns.py restore
       - name: Private encrypted transfer and native execution
         env:
           RELAY_IP: ${{ inputs.relay_ip }}
@@ -84,4 +96,6 @@ jobs:
           "$RUNNER_TEMP/mxb-relay-client/bin/python" -u mxbikes-ios/oidc-relay/tailnet_client.py
       - name: Remove transient private data
         if: always()
-        run: rm -rf "$RUNNER_TEMP/mxb-native-private" "$RUNNER_TEMP/mxb-relay-client"
+        run: |
+          rm -f "$RUNNER_TEMP/mxb-tailnet-ethernet-resolver.json"
+          rm -rf "$RUNNER_TEMP/mxb-native-private" "$RUNNER_TEMP/mxb-relay-client"

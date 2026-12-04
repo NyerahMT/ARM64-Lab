@@ -4,12 +4,15 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
+import ssl
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import zipfile
 
+import runner_dns
 
 with patch.dict(os.environ, {"RUNNER_TEMP": tempfile.gettempdir()}):
     import client
@@ -170,6 +173,81 @@ class DeliveryPrivacyTests(unittest.TestCase):
             self.assertTrue(json.loads(archive.read("status.json"))["synthetic"])
         self.assertEqual(self.stdout.getvalue().splitlines()[-1],
                          "MXB_NATIVE_RELAY TAILNET_ENCRYPTED_SYNTHETIC_PASS")
+
+
+class OidcDiagnosticTests(unittest.TestCase):
+    env = {
+        "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.actions.githubusercontent.com/test",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fixture-only",
+    }
+
+    def test_missing_environment_is_classified(self):
+        stages = []
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(KeyError):
+            client.oidc(report_stage=stages.append)
+        self.assertEqual(stages, ["oidc_env_missing"])
+
+    def test_endpoint_guard_triggers_before_opening_a_connection(self):
+        stages = []
+        env = {**self.env, "ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid/test"}
+        with patch.dict(os.environ, env), patch.object(client.http.client, "HTTPSConnection") as connect:
+            with self.assertRaises(client.Blocked):
+                client.oidc(report_stage=stages.append)
+            connect.assert_not_called()
+        self.assertEqual(stages, ["oidc_endpoint_guard"])
+
+    def test_http_status_is_classified_without_reading_response_body(self):
+        stages = []
+        with patch.dict(os.environ, self.env), patch.object(client.http.client, "HTTPSConnection") as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = 500
+            with self.assertRaises(client.Blocked):
+                client.oidc(report_stage=stages.append)
+            response.read.assert_not_called()
+        self.assertEqual(stages, ["oidc_http_non_200"])
+
+    def test_network_failure_categories_are_static(self):
+        cases = (
+            (socket.gaierror("fixture private DNS detail"), "oidc_dns"),
+            (ssl.SSLCertVerificationError("fixture private TLS detail"), "oidc_tls_certificate"),
+        )
+        for error, stage in cases:
+            with self.subTest(stage=stage):
+                stages = []
+                with patch.dict(os.environ, self.env), patch.object(client.http.client, "HTTPSConnection") as connect:
+                    connect.return_value.request.side_effect = error
+                    with self.assertRaises(type(error)):
+                        client.oidc(report_stage=stages.append)
+                self.assertEqual(stages, [stage])
+
+
+class RunnerDnsTests(unittest.TestCase):
+    def test_restore_preserves_dns_and_default_search_domains(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(runner_dns.subprocess, "run") as run:
+            snapshot = Path(folder) / "snapshot.json"
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0, stdout="192.0.2.1\n2001:db8::1\n"),
+                subprocess.CompletedProcess([], 0, stdout="There aren't any Search Domains set on Ethernet.\n"),
+            ]
+            runner_dns.capture(snapshot)
+            run.reset_mock(side_effect=True)
+            run.return_value = subprocess.CompletedProcess([], 0)
+            runner_dns.restore(snapshot)
+            self.assertEqual(run.call_args_list, [
+                call(["/usr/bin/sudo", "-n", "/usr/sbin/networksetup", "-setdnsservers", "Ethernet",
+                      "192.0.2.1", "2001:db8::1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False),
+                call(["/usr/bin/sudo", "-n", "/usr/sbin/networksetup", "-setsearchdomains", "Ethernet", "Empty"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False),
+            ])
+
+    def test_unsafe_snapshot_fails_before_setting_the_resolver(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(runner_dns.subprocess, "run") as run:
+            snapshot = Path(folder) / "snapshot.json"
+            snapshot.write_text(json.dumps({"dnsservers": ["Empty"], "searchdomains": ["-bad-argument"]}),
+                                encoding="utf-8")
+            with self.assertRaises(ValueError):
+                runner_dns.restore(snapshot)
+            run.assert_not_called()
 
 
 if __name__ == "__main__":
