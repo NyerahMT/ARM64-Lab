@@ -15,6 +15,7 @@ jobs:
   native:
     if: ${{ github.repository == 'NyerahMT/ARM64-Lab' && github.ref == 'refs/heads/mxbikes/free-mac-ci' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: macos-15
+    environment: mxb-local-relay
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -22,14 +23,14 @@ jobs:
           persist-credentials: false
       - name: Verify private access and stage retained inputs
         env:
-          GH_TOKEN: ${{ secrets.MXB_PRIVATE_TOKEN || secrets.REFLEX_INPUT_TOKEN }}
+          GH_TOKEN: ${{ secrets.MXB_RELAY_JOB_TOKEN }}
         run: python3 mxbikes-ios/scripts/public_mac_ci.py prepare
       - name: Build and execute native ARM64 session (private output)
         run: python3 mxbikes-ios/scripts/public_mac_ci.py execute
       - name: Return bounded results to private repository
         if: ${{ always() && !cancelled() }}
         env:
-          GH_TOKEN: ${{ secrets.MXB_PRIVATE_TOKEN || secrets.REFLEX_INPUT_TOKEN }}
+          GH_TOKEN: ${{ secrets.MXB_RELAY_JOB_TOKEN }}
         run: python3 mxbikes-ios/scripts/public_mac_ci.py publish
       - name: Remove temporary private files
         if: always()
