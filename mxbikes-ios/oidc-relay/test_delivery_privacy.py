@@ -1,0 +1,142 @@
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+
+with patch.dict(os.environ, {"RUNNER_TEMP": tempfile.gettempdir()}):
+    import client
+    import tailnet_client
+
+
+class RelayFixture(client.Client):
+    def __init__(self):
+        self.session = "test-session"
+        self.input = b"fixture-only input that is never logged"
+        self.result = bytearray()
+        self.reject_completion = False
+        self.completed = False
+
+    def control(self, path, payload=b"", initial=False):
+        if path == "/open":
+            return {
+                slot: {"size": len(self.input), "sha256": hashlib.sha256(self.input).hexdigest()}
+                for slot in client.LIMITS
+            }
+        if path == "/result-start":
+            return {"ok": True}
+        if path.startswith("/result/"):
+            self.result.extend(payload)
+            return {"offset": len(self.result)}
+        if path == "/complete":
+            self.completed = not self.reject_completion
+            return {"ok": self.completed}
+        raise AssertionError(f"unexpected fixture route {path}")
+
+    def post(self, path, payload=b"", initial=False, limit=65536):
+        if path.startswith("/get/"):
+            return self.input
+        raise AssertionError(f"unexpected fixture route {path}")
+
+
+class DeliveryPrivacyTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name) / "relay"
+        workspace = Path(temp.name) / "workspace"
+        (workspace / "runtime-source/mxbikes-ios/runtime").mkdir(parents=True)
+        self.stdout = io.StringIO()
+        self.relay = RelayFixture()
+        self.native_exit = 0
+        self.private_diagnostic = b"fixture private game process diagnostic"
+
+        patches = contextlib.ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(patch.dict(os.environ, {
+            "GITHUB_WORKSPACE": str(workspace), "RELAY_MODE": "native",
+        }))
+        patches.enter_context(patch.multiple(
+            client, ROOT=root, WORK=root / "work", TEMP=root / "runtime",
+            OUT=root / "runtime/mxb-live-output", STATUS=root / "status.json",
+            LOG=root / "native-session.log",
+        ))
+        patches.enter_context(patch.object(client.platform, "system", return_value="Darwin"))
+        patches.enter_context(patch.object(client.platform, "machine", return_value="arm64"))
+        patches.enter_context(patch.object(client, "oidc", return_value="fixture-only"))
+        patches.enter_context(patch.object(client, "download", return_value=(
+            client.INSTALLER_SIZE, client.INSTALLER_SHA,
+        )))
+        self.extract = patches.enter_context(patch.object(client, "extract_zip"))
+        self.execute_process = patches.enter_context(patch.object(
+            client.subprocess, "run", side_effect=self.run_fixture_process,
+        ))
+        patches.enter_context(patch.object(client, "Client", return_value=self.relay))
+        patches.enter_context(patch.object(tailnet_client, "TailnetClient", return_value=self.relay))
+        patches.enter_context(contextlib.redirect_stdout(self.stdout))
+
+    def run_fixture_process(self, args, *, stdout, **kwargs):
+        stdout.write(self.private_diagnostic)
+        return subprocess.CompletedProcess(args, self.native_exit)
+
+    def private_result(self):
+        self.assertTrue(self.relay.completed)
+        with zipfile.ZipFile(io.BytesIO(self.relay.result)) as archive:
+            return json.loads(archive.read("status.json")), archive.read("native-session.log")
+
+    def assert_delivery_only_output(self):
+        self.assertEqual(self.stdout.getvalue().splitlines(), [
+            "MXB_NATIVE_RELAY encrypted results delivered",
+        ])
+
+    def test_successful_native_execution_reports_delivery_only(self):
+        self.assertEqual(tailnet_client.main(), 0)
+        status, log = self.private_result()
+        self.assertEqual(status["native_exit"], 0)
+        self.assertEqual(log, self.private_diagnostic)
+        self.assert_delivery_only_output()
+
+    def test_failed_native_execution_reports_delivery_only(self):
+        self.native_exit = 37
+        self.assertEqual(tailnet_client.main(), 0)
+        status, log = self.private_result()
+        self.assertEqual(status["native_exit"], 37)
+        self.assertTrue(status["native_or_prepare_failure"])
+        self.assertIn(self.private_diagnostic, log)
+        self.assert_delivery_only_output()
+
+    def test_private_preparation_failure_still_reports_delivery(self):
+        self.extract.side_effect = client.Blocked("fixture private preparation detail")
+        self.assertEqual(tailnet_client.main(), 0)
+        status, log = self.private_result()
+        self.assertFalse(status["executed"])
+        self.assertTrue(status["native_or_prepare_failure"])
+        self.assertIn(b"fixture private preparation detail", log)
+        self.execute_process.assert_not_called()
+        self.assert_delivery_only_output()
+
+    def test_rejected_result_completion_is_a_public_failure(self):
+        self.relay.reject_completion = True
+        with self.assertRaisesRegex(client.Blocked, "result completion rejected"):
+            tailnet_client.main()
+        self.assertFalse(self.relay.completed)
+        self.assertEqual(self.stdout.getvalue(), "")
+
+    def test_legacy_client_retains_its_exit_and_output(self):
+        self.native_exit = 37
+        self.assertEqual(client.main(), 1)
+        status, _ = self.private_result()
+        self.assertEqual(status["native_exit"], 37)
+        self.assertIn("native process exit=37", self.stdout.getvalue())
+        self.assertIn("verified slot=", self.stdout.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

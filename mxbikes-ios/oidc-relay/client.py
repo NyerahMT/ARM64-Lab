@@ -78,13 +78,14 @@ def download(url, dest, limit):
         raise
 
 
-def acquire_installer(dest):
+def acquire_installer(dest, *, report_progress=True):
     for url in INSTALLER_URLS:
         try:
             size, digest = download(url, dest, INSTALLER_SIZE)
             if (size, digest) != (INSTALLER_SIZE, INSTALLER_SHA):
                 raise Blocked("publisher package differs from pinned hash")
-            say("publisher installer independently verified")
+            if report_progress:
+                say("publisher installer independently verified")
             return
         except Exception:
             dest.unlink(missing_ok=True)
@@ -111,7 +112,7 @@ def extract_zip(archive, dest, limit, expected=None):
         z.extractall(dest)
 
 
-def execute():
+def execute(*, report_verdict=True):
     if not STATUS.exists() or not json.loads(STATUS.read_text()).get("prepared"):
         raise Blocked("private inputs not prepared")
     home = ROOT / "home"
@@ -134,7 +135,8 @@ def execute():
         rc = subprocess.run(["/bin/bash", str(WORK / "private-harness/diagnostics/mxb_public_mac_execute.sh")],
                             cwd=WORK, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
     status(executed=True, native_exit=rc)
-    say(f"native process exit={int(rc)}; details withheld from public logs")
+    if report_verdict:
+        say(f"native process exit={int(rc)}; details withheld from public logs")
     if rc:
         raise Blocked("native build or execution failed; private log retained")
 
@@ -199,7 +201,7 @@ class Client:
         raise Blocked("relay transfer retry deadline")
     def control(self,path,payload=b"",initial=False):
         return json.loads(self.post(path,payload,initial))
-    def fetch(self,root):
+    def fetch(self,root,*,report_sizes=True):
         m=self.control("/open",raw({"identity":oidc(),"session":self.session}),True)
         if set(m)!=set(LIMITS):raise Blocked("manifest slots invalid")
         for slot,entry in m.items():
@@ -212,7 +214,8 @@ class Client:
                     if len(data)!=min(CHUNK,size-offset):raise Blocked("chunk length mismatch")
                     f.write(data)
             if digest(dst)!=entry["sha256"]:raise Blocked("input digest mismatch")
-            say("verified slot="+slot+" bytes="+str(size))
+            if report_sizes:
+                say("verified slot="+slot+" bytes="+str(size))
     def send_results(self):
         bundle=io.BytesIO()
         with zipfile.ZipFile(bundle,"w",compression=zipfile.ZIP_DEFLATED) as z:
@@ -226,7 +229,8 @@ class Client:
             if self.control(f"/result/{offset}",chunk).get("offset")!=offset+len(chunk):raise Blocked("result acknowledgement mismatch")
         if not self.control("/complete").get("ok"):raise Blocked("result completion rejected")
         say("encrypted results delivered")
-def main():
+def main(*, delivery_only=False):
+    """Run native validation and optionally expose only the delivery outcome."""
     if platform.system()!="Darwin" or platform.machine()!="arm64":raise Blocked("native Apple Silicon required")
     ROOT.mkdir(mode=0o700);WORK.mkdir();TEMP.mkdir();OUT.mkdir()
     status(prepared=False,executed=False)
@@ -234,8 +238,9 @@ def main():
     publisher=WORK/"native-publisher";publisher.mkdir()
     client=Client()
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        installer=pool.submit(acquire_installer,publisher/"publisher-beta21e.exe")
-        client.fetch(received)
+        installer=pool.submit(acquire_installer,publisher/"publisher-beta21e.exe",
+                              report_progress=not delivery_only)
+        client.fetch(received,report_sizes=not delivery_only)
         rc=1
         try:
             # The full source tree contains arm64-lab -> ..; copying it
@@ -248,20 +253,22 @@ def main():
             if any(p.is_symlink() for p in source.rglob("*")):
                 raise Blocked("unexpected symlink within native runtime")
             shutil.copytree(source,target,symlinks=True)
-            say("pinned native runtime staged without recursive source links")
+            if not delivery_only:
+                say("pinned native runtime staged without recursive source links")
             extract_zip(received/"harness.zip",WORK/"private-harness",32*1024**2,SPARSE)
             for slot,target in (("aot","arm64-lab/mxbikes-ios/generated-ios-aot"),("state","native-slice"),("compat","native-compat")):
                 extract_zip(received/(slot+".zip"),WORK/target,6*1024**3)
             installer.result(timeout=600)
             status(prepared=True,transfer_verified=True)
-            say("private input bundle validated; native build starting")
-            execute()
+            if not delivery_only:
+                say("private input bundle validated; native build starting")
+            execute(report_verdict=not delivery_only)
             rc=0
         except Exception:
             with LOG.open("ab") as f:f.write(traceback.format_exc().encode())
             status(native_or_prepare_failure=True)
         client.send_results()
-        return rc
+        return 0 if delivery_only else rc
 if __name__=="__main__":
     try:sys.exit(main())
     except Exception:

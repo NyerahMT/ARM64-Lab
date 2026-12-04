@@ -101,13 +101,13 @@ def main():
         # The previous native client stages the exact pinned runtime directory,
         # avoids the recursive symlink and uses the existing resume harness.
         core.Client = TailnetClient
-        return core.main()
+        return core.main(delivery_only=True)
     raise core.Blocked("unsupported relay mode")
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except Exception as exc:
-        core.say("private relay failed: " + type(exc).__name__ + "; detailed inputs withheld")
+    except Exception:
+        core.say("private relay failed before result delivery; private diagnostics withheld")
         raise SystemExit(1)
