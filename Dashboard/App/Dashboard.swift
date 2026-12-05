@@ -10,14 +10,16 @@ import Observation
     var error: String?
     var refreshing = false
     var lastRefresh: Date?
+    @ObservationIgnored private let refreshGate = RefreshGate()
+    @ObservationIgnored private let discoveryGate = RefreshGate()
     init() { let token = Vault.read(); if !token.isEmpty { api = GitHub(token:token) } }
     func connect(_ token: String) async throws {
         let trimmed = token.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw APIError.message("Enter a token") }
         let candidate = GitHub(token:trimmed); let repos = try await candidate.repositories()
-        try Vault.save(trimmed); api = candidate; repositories = repos; latest = [:]; issues = [:]
+        try Vault.save(trimmed); api = candidate; repositories = repos; latest = [:]; issues = [:]; lastRefresh = nil; error = nil
     }
-    func disconnect() throws { try Vault.save(""); api = nil; repositories = []; latest = [:]; issues = [:] }
+    func disconnect() throws { try Vault.save(""); api = nil; repositories = []; latest = [:]; issues = [:]; lastRefresh = nil; error = nil }
     func toggle(_ repo: Repository) { if pinned.contains(repo.id) { pinned.remove(repo.id) } else { pinned.insert(repo.id) }; UserDefaults.standard.set(pinned.map { NSNumber(value:$0) },forKey:"pins") }
     var visible: [Repository] {
         let snapshot = latest
@@ -25,20 +27,57 @@ import Observation
         func rank(_ r: Repository) -> Int { let runs = snapshot[r.id] ?? []; if runs.contains(where:{$0.status == "in_progress"}) { return 0 }; if runs.contains(where:{$0.active}) { return 1 }; return runs.first?.conclusion == "failure" ? 2 : 3 }
         return rank(a) == rank(b) ? a.name.localizedStandardCompare(b.name) == .orderedAscending : rank(a) < rank(b)
     } }
-    func discover() async { guard let api else { return }; do { let repos = try await api.repositories(); guard self.api === api else { return }; repositories = repos; error = nil } catch { if !Task.isCancelled { self.error = error.localizedDescription } } }
-    func refresh() async {
-        guard let api, !refreshing else { return }; refreshing = true; defer { refreshing = false }
-        for repo in visible {
-            if Task.isCancelled || self.api !== api { return }
-            do { let runs = try await api.runs(repo); guard self.api === api else { return }; latest[repo.id] = runs; issues[repo.id] = nil } catch { if !Task.isCancelled { issues[repo.id] = error.localizedDescription } }
+    func discover(force: Bool = false) async {
+        await discoveryGate.run(force: force) {
+            guard let api = self.api else { return }
+            do {
+                let repos = try await api.repositories()
+                guard self.api === api else { return }
+                self.repositories = repos; self.error = nil
+            } catch { if self.api === api { self.error = error.localizedDescription } }
         }
-        if !Task.isCancelled, self.api === api { lastRefresh = Date() }
+    }
+    func refresh(force: Bool = false) async {
+        await refreshGate.run(force: force) {
+            guard let api = self.api else { return }
+            self.refreshing = true; defer { self.refreshing = false }
+            let repos = self.visible
+            let ids = Set(repos.map(\.id))
+            self.latest = self.latest.filter { ids.contains($0.key) }
+            self.issues = self.issues.filter { ids.contains($0.key) }
+            for repo in repos {
+                guard self.api === api else { return }
+                do {
+                    let runs = try await api.runs(repo)
+                    guard self.api === api else { return }
+                    self.latest[repo.id] = runs
+                    self.issues[repo.id] = nil
+                } catch {
+                    guard self.api === api else { return }
+                    self.issues[repo.id] = error.localizedDescription
+                }
+            }
+            if self.api === api && self.issues.isEmpty { self.lastRefresh = Date() }
+        }
+    }
+    func accept(_ run: Run, for repo: Repository) {
+        guard var runs = latest[repo.id], let index = runs.firstIndex(where: { $0.id == run.id }) else { return }
+        // A run detail request can finish after the dashboard has already seen a newer attempt.
+        guard (run.run_attempt ?? 1) >= (runs[index].run_attempt ?? 1), run.updated_at >= runs[index].updated_at else { return }
+        runs[index] = run; latest[repo.id] = runs
     }
 }
 struct StateIcon: View {
     let state: String
     var body: some View {
-        Image(systemName: icon).font(.system(size: 16, weight: .medium))
+        Group {
+            if state == "in_progress" {
+                TimelineView(.animation(minimumInterval: 1.0/20.0)) { timeline in
+                    Image(systemName: icon)
+                        .rotationEffect(.degrees(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4 * 360))
+                }.frame(width: 16, height: 16)
+            } else { Image(systemName: icon) }
+        }.font(.system(size: 16, weight: .medium))
             .foregroundStyle(color).accessibilityLabel(state.replacingOccurrences(of: "_", with: " "))
     }
     var icon: String {
@@ -91,7 +130,10 @@ struct RunRow: View {
             .font(.caption.weight(.medium)).foregroundStyle(StateIcon(state: run.state).color).lineLimit(1)
     }
     private var age: some View {
-        Text(run.created_at, style: .relative).font(.caption2).foregroundStyle(GH.muted).lineLimit(1)
+        Group {
+            if run.active, let start = run.run_started_at, run.status == "in_progress" { Text(start, style: .timer).monospacedDigit() }
+            else { Text(run.created_at, style: .relative) }
+        }.font(.caption2).foregroundStyle(GH.muted).lineLimit(1)
     }
 }
 struct DashboardView: View {
@@ -142,15 +184,21 @@ struct DashboardView: View {
                         Button { settings = true } label: { Image(systemName: "gearshape").foregroundStyle(GH.text) }.accessibilityLabel("Settings")
                     }
                 }
-                .ghNavigation().sheet(isPresented: $settings) { SettingsView() }
-                .refreshable { await store.discover(); await store.refresh() }
+                .ghNavigation().sheet(isPresented: $settings, onDismiss: { Task { await store.refresh(force: true) } }) { SettingsView() }
+                .refreshable { await store.discover(force: true); await store.refresh(force: true) }
                 .task(id: phase == .active && store.api != nil) {
                     guard phase == .active, store.api != nil else { return }
                     await store.discover()
+                    var nextDiscovery = Date().addingTimeInterval(30)
                     while !Task.isCancelled {
+                        if Date() >= nextDiscovery {
+                            await store.discover()
+                            nextDiscovery = Date().addingTimeInterval(30)
+                        }
                         await store.refresh()
                         let active = store.latest.values.joined().contains(where: \.active)
-                        do { try await Task.sleep(for: .seconds(active ? 10 : 60)) } catch { break }
+                        let delay = await store.api?.pollDelay(base: active ? 3 : 8, requests: store.visible.count + 2) ?? 8
+                        do { try await Task.sleep(for: .seconds(delay)) } catch { break }
                     }
                 }
         }
@@ -164,9 +212,8 @@ struct DashboardView: View {
                         .font(.caption.weight(.medium)).foregroundStyle(GH.text)
                 }
                 Spacer()
-                if let date = store.lastRefresh {
-                    Text("Checked \(date.formatted(date: .omitted, time: .shortened))").font(.caption2).foregroundStyle(GH.muted)
-                }
+                GHFreshness(date: store.lastRefresh, busy: store.refreshing)
+                Button { Task { await store.discover(force: true); await store.refresh(force: true) } } label: { Image(systemName: "arrow.clockwise").frame(width: 32, height: 32) }.accessibilityLabel("Refresh dashboard")
             }.padding(14)
             GHRule()
             HStack(spacing: 0) {
@@ -251,7 +298,7 @@ struct SettingsView: View {
                     else {
                         LazyVStack(spacing: 0) {
                             ForEach(filtered) { repo in
-                                Button { store.toggle(repo); Task { await store.refresh() } } label: { repoRow(repo) }.buttonStyle(GHRowStyle())
+                                Button { store.toggle(repo); Task { await store.refresh(force: true) } } label: { repoRow(repo) }.buttonStyle(GHRowStyle())
                                 if repo.id != filtered.last?.id { GHRule().padding(.leading, 58) }
                             }
                         }.ghPanel()
@@ -261,6 +308,8 @@ struct SettingsView: View {
                 }.ghScreen()
             }.background(GH.canvas).navigationTitle("Preferences").navigationBarTitleDisplayMode(.inline)
                 .ghNavigation().toolbar { Button("Done") { dismiss() }.fontWeight(.semibold) }
+                .refreshable { await store.discover(force: true); await store.refresh(force: true) }
+                .task { while !Task.isCancelled { await store.discover(); do { try await Task.sleep(for: .seconds(15)) } catch { break } } }
         }
     }
     private var account: some View {
@@ -310,6 +359,9 @@ struct SettingsView: View {
 }
 struct HistoryView: View {
     @Environment(DashboardStore.self) var store
+    @Environment(\.scenePhase) var phase
+    @State private var gate = RefreshGate()
+    @State private var lastRefresh: Date?
     let repo: Repository
     @State private var runs: [Run] = []
     @State private var page = 1
@@ -331,6 +383,7 @@ struct HistoryView: View {
                 GHSearch(query: $query, prompt: "Search loaded runs")
                 Picker("Filter runs", selection: $filter) { ForEach(["All","Active","Passed","Failed"], id: \.self) { Text($0).tag($0) } }.pickerStyle(.segmented)
                 GHHeader(title: "Recent activity", detail: "\(filtered.count) loaded")
+                GHFreshness(date: lastRefresh, busy: busy)
                 if let error { GHNotice(message: error) }
                 if filtered.isEmpty {
                     if busy { GHLoading(title: "Loading workflow runs…").ghPanel() }
@@ -351,13 +404,49 @@ struct HistoryView: View {
                 }.buttonStyle(GHRowStyle()).ghPanel()
             }.ghScreen()
         }.background(GH.canvas).ghNavigation().navigationTitle(repo.name).navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $dispatch) { DispatchView(repo: repo) }
-            .task { if runs.isEmpty { await load() } }
-            .refreshable { guard !busy else { return }; page = 1; end = false; runs = []; await load() }
+            .sheet(isPresented: $dispatch, onDismiss: { Task { await refresh(force: true) } }) { DispatchView(repo: repo) }
+            .toolbar { Button { Task { await refresh(force: true) } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh runs") }
+            .task(id: phase) {
+                guard phase == .active else { return }
+                while !Task.isCancelled {
+                    await refresh()
+                    let delay = await store.api?.pollDelay(base: 4, requests: max(1, page - 1) + 2) ?? 8
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { break }
+                }
+            }
+            .refreshable { await refresh(force: true) }
+    }
+    func refresh(force: Bool = false) async {
+        await gate.run(force: force) {
+            guard let api = store.api else { return }
+            busy = true; defer { busy = false }
+            do {
+                var updated: [Run] = []
+                var seen = Set<Int64>()
+                var reachedEnd = false
+                var loadedPages = 0
+                // Replace the loaded window atomically, so new runs and reruns never leave stale duplicates.
+                for index in 1...max(1, page - 1) {
+                    let batch = try await api.runs(repo, page: index)
+                    guard store.api === api else { return }
+                    updated += batch.filter { seen.insert($0.id).inserted }
+                    loadedPages = index
+                    if batch.count < 30 { reachedEnd = true; break }
+                }
+                runs = updated; page = loadedPages + 1; end = reachedEnd; error = nil; lastRefresh = Date()
+            } catch { if store.api === api { self.error = error.localizedDescription } }
+        }
     }
     func load() async {
-        guard let api = store.api, !busy else { return }; busy = true; defer { busy = false }
-        do { let batch = try await api.runs(repo,page:page); let ids = Set(runs.map(\.id)); runs += batch.filter { !ids.contains($0.id) }; end = batch.count < 30; page += 1; error = nil }
-        catch { self.error = error.localizedDescription }
+        await gate.run(force: true) {
+            guard let api = store.api, !end else { return }
+            busy = true; defer { busy = false }
+            do {
+                let batch = try await api.runs(repo, page: page)
+                guard store.api === api else { return }
+                let ids = Set(runs.map(\.id)); runs += batch.filter { !ids.contains($0.id) }
+                end = batch.count < 30; page += 1; error = nil
+            } catch { if store.api === api { self.error = error.localizedDescription } }
+        }
     }
 }

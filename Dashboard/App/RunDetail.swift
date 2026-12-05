@@ -16,11 +16,15 @@ struct RunDetail: View {
     @State private var showFiles = false
     @State private var expanded: Set<Int64> = []
     @State private var loaded = false
+    @State private var gate = RefreshGate()
+    @State private var lastRefresh: Date?
+    @State private var refreshing = false
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
                 summary
+                GHFreshness(date: lastRefresh, busy: refreshing)
                 if let error { GHNotice(message: error) }
                 GHHeader(title: "Jobs", detail: "\(jobs.filter { $0.status == "completed" }.count) of \(jobs.count) completed")
                 if jobs.isEmpty {
@@ -47,18 +51,21 @@ struct RunDetail: View {
             .navigationTitle("Run #\(initial.run_number)").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
+                    Button { Task { await refresh(force: true) } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh run")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Link(destination: initial.html_url) { Image(systemName: "arrow.up.right.square") }.accessibilityLabel("Open run on GitHub")
                 }
             }
             .task(id: phase) {
                 guard phase == .active else { return }
-                repeat {
+                while !Task.isCancelled {
                     await refresh()
-                    if !initial.active { break }
-                    do { try await Task.sleep(for: .seconds(5)) } catch { break }
-                } while !Task.isCancelled
+                    let delay = await store.api?.pollDelay(base: initial.active ? 3 : 8, requests: 4) ?? 8
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { break }
+                }
             }
-            .refreshable { await refresh() }
+            .refreshable { await refresh(force: true) }
             .confirmationDialog("Confirm workflow action", isPresented: Binding(get: { control != nil }, set: { if !$0 { control = nil } }), titleVisibility: .visible) {
                 if let action = control {
                     Button(action == "cancel" ? "Cancel run" : action == "rerun" ? "Rerun workflow" : "Retry failed jobs", role: action == "cancel" ? .destructive : nil) { Task { await execute(action) } }
@@ -180,8 +187,51 @@ struct RunDetail: View {
             Link(destination: initial.html_url) { Label("View on GitHub", systemImage: "arrow.up.right.square").font(.subheadline).padding(8) }
         }.disabled(busy)
     }
-    func refresh() async { guard let api = store.api else { return }; do { let run = try await api.run(repo,initial.id); let newJobs = try await api.jobs(repo,initial.id); let newArtifacts = try await api.artifacts(repo,initial.id); guard !Task.isCancelled else { return }; initial = run; jobs = newJobs; artifacts = newArtifacts; error = nil; if !loaded { expanded = Set(newJobs.filter { $0.status == "in_progress" || $0.conclusion == "failure" }.map(\.id)); loaded = true } } catch { if !Task.isCancelled { self.error = error.localizedDescription } } }
-    func execute(_ action:String) async { guard let api = store.api else { return }; busy = true; defer { busy = false }; do { try await api.control(repo,initial,action); await refresh(); await store.refresh() } catch { self.error = error.localizedDescription } }
+    func refresh(force: Bool = false) async {
+        await gate.run(force: force) {
+            guard let api = store.api else { return }
+            refreshing = true; defer { refreshing = false }
+            var problems: [String] = []
+            let id = initial.id
+            do {
+                let run = try await api.run(repo, id)
+                guard store.api === api else { return }
+                if (run.run_attempt ?? 1) != (initial.run_attempt ?? 1) {
+                    jobs = []; expanded = []; loaded = false
+                }
+                initial = run
+                store.accept(run, for: repo)
+            } catch { problems.append("Run: \(error.localizedDescription)") }
+            guard store.api === api else { return }
+            do {
+                let updated = try await api.jobs(repo, id)
+                guard store.api === api else { return }
+                if !loaded {
+                    expanded = Set(updated.filter { $0.status == "in_progress" || $0.conclusion == "failure" }.map(\.id))
+                    loaded = true
+                }
+                jobs = updated
+            } catch { problems.append("Jobs: \(error.localizedDescription)") }
+            guard store.api === api else { return }
+            do {
+                let updated = try await api.artifacts(repo, id)
+                guard store.api === api else { return }
+                artifacts = updated
+            } catch { problems.append("Artifacts: \(error.localizedDescription)") }
+            guard store.api === api else { return }
+            self.error = problems.isEmpty ? nil : problems.joined(separator: "\n")
+            if problems.isEmpty { lastRefresh = Date() }
+        }
+    }
+    func execute(_ action: String) async {
+        guard let api = store.api else { return }
+        busy = true; defer { busy = false }
+        do {
+            try await api.control(repo, initial, action)
+            await refresh(force: true)
+            await store.refresh(force: true)
+        } catch { self.error = error.localizedDescription }
+    }
     func download(_ item:Artifact) async { guard let api = store.api else { return }; downloading = item.id; defer { downloading = nil }; do { let url = try await api.download(repo,item); files = try await Task.detached(priority:.userInitiated) { try ArtifactFiles.unpack(url,artifact:item) }.value; showFiles = true; error = nil } catch { self.error = error.localizedDescription } }
 }
 
@@ -232,6 +282,8 @@ struct JobLogView: View {
     @State private var error: String?
     @State private var loading = true
     @State private var errorsOnly = false
+    @State private var gate = RefreshGate()
+    @State private var lastRefresh: Date?
     var displayed: [(offset: Int, element: String)] {
         Array(lines.enumerated()).filter { item in
             (query.isEmpty || item.element.localizedCaseInsensitiveContains(query)) && (!errorsOnly || item.element.localizedCaseInsensitiveContains("error"))
@@ -241,6 +293,7 @@ struct JobLogView: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack { GHStatus(state: job.conclusion ?? job.status); Spacer(); Text("\(lines.count.formatted()) lines").font(.caption.monospacedDigit()).foregroundStyle(GH.muted) }
+                GHFreshness(date: lastRefresh, busy: loading)
                 GHSearch(query: $query, prompt: "Find in log")
                 Toggle("Error lines only", isOn: $errorsOnly).font(.subheadline).tint(GH.blue)
             }.padding(16).background(GH.surface)
@@ -262,17 +315,30 @@ struct JobLogView: View {
                 }
             }
         }.background(GH.canvas).ghNavigation().navigationTitle(job.name).navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button { UIPasteboard.general.string = lines.joined(separator: "\n") } label: { Image(systemName: "doc.on.doc") }.disabled(lines.isEmpty).accessibilityLabel("Copy entire log") }
-            .task {
-                guard let api = store.api else { loading = false; return }
-                do { let text = try await api.log(repo,job); lines = text.components(separatedBy: .newlines) }
-                catch { self.error = error.localizedDescription }
-                loading = false
+            .toolbar {
+                Button { Task { await reload(force: true) } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh log")
+                Button { UIPasteboard.general.string = lines.joined(separator: "\n") } label: { Image(systemName: "doc.on.doc") }.disabled(lines.isEmpty).accessibilityLabel("Copy entire log")
             }
+            .task { await reload() }
+    }
+    func reload(force: Bool = false) async {
+        await gate.run(force: force) {
+            guard let api = store.api else { loading = false; return }
+            loading = true; defer { loading = false }
+            do {
+                let text = try await api.log(repo, job)
+                guard store.api === api else { return }
+                lines = text.components(separatedBy: .newlines); error = nil; lastRefresh = Date()
+            } catch { if store.api === api { self.error = error.localizedDescription } }
+        }
     }
 }
 struct RunnersView: View {
     @Environment(DashboardStore.self) var store
+    @Environment(\.scenePhase) var phase
+    @State private var gate = RefreshGate()
+    @State private var lastRefresh: Date?
+    @State private var refreshing = false
     let repo: Repository
     @State private var runners: [Runner] = []
     @State private var error: String?
@@ -287,6 +353,7 @@ struct RunnersView: View {
                     GHMetric(value: runners.filter(\.busy).count, title: "Busy", icon: "circle.dotted", color: GH.yellow)
                 }.ghPanel()
                 GHHeader(title: "Self-hosted runners")
+                GHFreshness(date: lastRefresh, busy: refreshing)
                 if let error { GHNotice(message: error) }
                 if loading { GHLoading(title: "Checking runners…").ghPanel() }
                 else if runners.isEmpty && error == nil { GHEmpty(icon: "desktopcomputer", title: "No registered runners", message: "This repository has no self-hosted runners.").ghPanel() }
@@ -300,7 +367,15 @@ struct RunnersView: View {
                 }
             }.ghScreen()
         }.background(GH.canvas).ghNavigation().navigationTitle("Infrastructure").navigationBarTitleDisplayMode(.inline)
-            .task { await load() }.refreshable { await load() }
+            .toolbar { Button { Task { await load(force: true) } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh runners") }
+            .task(id: phase) {
+                guard phase == .active else { return }
+                while !Task.isCancelled {
+                    await load()
+                    let delay = await store.api?.pollDelay(base: 5, requests: 2) ?? 8
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { break }
+                }
+            }.refreshable { await load(force: true) }
     }
     private func runnerRow(_ runner: Runner) -> some View {
         let color = runner.status == "online" ? (runner.busy ? GH.yellow : GH.green) : GH.muted
@@ -317,14 +392,23 @@ struct RunnersView: View {
             }.foregroundStyle(color)
         }.padding(14)
     }
-    func load() async {
-        guard let api = store.api else { loading = false; return }
-        defer { loading = false }
-        do { runners = try await api.runners(repo); error = nil } catch { self.error = error.localizedDescription }
+    func load(force: Bool = false) async {
+        await gate.run(force: force) {
+            guard let api = store.api else { loading = false; return }
+            refreshing = true; defer { refreshing = false; loading = false }
+            do {
+                let updated = try await api.runners(repo)
+                guard store.api === api else { return }
+                runners = updated; error = nil; lastRefresh = Date()
+            } catch { if store.api === api { self.error = error.localizedDescription } }
+        }
     }
 }
 struct DispatchView: View {
     @Environment(DashboardStore.self) var store
+    @Environment(\.scenePhase) var phase
+    @State private var gate = RefreshGate()
+    @State private var lastRefresh: Date?
     @Environment(\.dismiss) var dismiss
     let repo: Repository
     @State private var workflows: [Workflow] = []
@@ -340,7 +424,7 @@ struct DispatchView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     GHPageTitle(title: "Run workflow", subtitle: repo.full_name)
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Workflow").font(.subheadline.weight(.semibold))
+                        HStack { Text("Workflow").font(.subheadline.weight(.semibold)); Spacer(); GHFreshness(date: lastRefresh, busy: loading) }
                         if loading { GHLoading(title: "Loading workflows…") }
                         else {
                             Picker("Workflow", selection: $selected) {
@@ -364,17 +448,35 @@ struct DispatchView: View {
                 }.ghScreen()
             }.background(GH.canvas).ghNavigation().navigationTitle("New run").navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("Close") { dismiss() }.fontWeight(.semibold) }
-                .task {
-                    ref = repo.default_branch; defer { loading = false }
-                    guard let api = store.api else { return }
-                    do { workflows = try await api.workflows(repo).filter { $0.state == "active" } } catch { self.error = error.localizedDescription }
+                .task(id: phase) {
+                    guard phase == .active else { return }
+                    if ref.isEmpty { ref = repo.default_branch }
+                    while !Task.isCancelled {
+                        await reload()
+                        let delay = await store.api?.pollDelay(base: 15, requests: 2) ?? 15
+                        do { try await Task.sleep(for: .seconds(delay)) } catch { break }
+                    }
                 }
+                .refreshable { await reload(force: true) }
+        }
+    }
+    func reload(force: Bool = false) async {
+        await gate.run(force: force) {
+            guard let api = store.api else { loading = false; return }
+            defer { loading = false }
+            do {
+                let result = try await api.workflows(repo).filter { $0.state == "active" }
+                guard store.api === api else { return }
+                workflows = result
+                if let selected, !result.contains(where: { $0.id == selected }) { self.selected = nil }
+                error = nil; lastRefresh = Date()
+            } catch { if store.api === api { self.error = error.localizedDescription } }
         }
     }
     func dispatch() async {
         guard let api = store.api, let workflow = workflows.first(where: { $0.id == selected }) else { return }
         busy = true; defer { busy = false }
-        do { let values = try JSONDecoder().decode([String:String].self, from: Data(inputs.utf8)); try await api.dispatch(repo,workflow,ref:ref,inputs:values); await store.refresh(); dismiss() }
+        do { let values = try JSONDecoder().decode([String:String].self, from: Data(inputs.utf8)); try await api.dispatch(repo,workflow,ref:ref,inputs:values); await store.refresh(force: true); dismiss() }
         catch { self.error = error.localizedDescription }
     }
 }

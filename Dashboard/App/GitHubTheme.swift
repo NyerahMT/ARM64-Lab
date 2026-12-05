@@ -179,3 +179,39 @@ struct GHSearch: View {
             .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(GH.border, lineWidth: 1).allowsHitTesting(false) }
     }
 }
+
+
+// A user-initiated refresh joins any in-flight operation, then revalidates again.
+// Automatic refreshes join instead of overlapping and applying out-of-order snapshots.
+@MainActor final class RefreshGate {
+    private var task: Task<Void, Never>?
+    func run(force: Bool = false, _ operation: @escaping @MainActor () async -> Void) async {
+        if let current = task {
+            await current.value
+            guard force else { return }
+            if let newer = task { await newer.value; return }
+        }
+        guard !Task.isCancelled else { return }
+        let next = Task { @MainActor in
+            await operation()
+            self.task = nil
+        }
+        task = next
+        await next.value
+    }
+}
+struct GHFreshness: View {
+    let date: Date?
+    var busy: Bool = false
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            HStack(spacing: 5) {
+                if busy { ProgressView().controlSize(.mini).tint(GH.muted) }
+                if let date {
+                    let seconds = max(0, Int(context.date.timeIntervalSince(date)))
+                    Text(seconds < 60 ? "Checked \(seconds)s ago" : "Checked \(seconds / 60)m ago")
+                } else { Text(busy ? "Checking…" : "Not yet checked") }
+            }.font(.caption2.monospacedDigit()).foregroundStyle(GH.muted)
+        }
+    }
+}

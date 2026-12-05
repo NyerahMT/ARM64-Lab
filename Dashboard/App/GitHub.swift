@@ -37,10 +37,35 @@ actor GitHub {
     let token: String
     private let session = URLSession(configuration: .ephemeral, delegate: RedirectGuard(), delegateQueue: nil)
     private var cache: [URL: (String, Data)] = [:]
+    private var requestSequence: UInt64 = 0
+    private var latestSequence: [URL: UInt64] = [:]
+    private var remaining: Int?
+    private var resetAt: Date?
+    private var blockedUntil: Date?
+
+    func pollDelay(base: Double, requests: Int = 1) -> Double {
+        let now = Date()
+        let pause = max(0, blockedUntil?.timeIntervalSince(now) ?? 0)
+        guard let remaining, let resetAt, resetAt > now else { return max(base, pause) }
+        // Leave headroom for other views and workflow controls.
+        let budget = Double(max(1, remaining - 50))
+        let paced = resetAt.timeIntervalSince(now) * Double(max(1, requests)) / (budget * 0.65)
+        return max(base, pause, paced)
+    }
+    private func observe(_ h: HTTPURLResponse, data: Data? = nil) {
+        if let value = h.value(forHTTPHeaderField: "X-RateLimit-Remaining").flatMap(Int.init) { remaining = value }
+        if let value = h.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(Double.init) { resetAt = Date(timeIntervalSince1970: value) }
+        let message = data.flatMap { String(data: $0, encoding: .utf8) }?.lowercased() ?? ""
+        if h.statusCode == 429 || (h.statusCode == 403 && (remaining == 0 || h.value(forHTTPHeaderField: "Retry-After") != nil || message.contains("rate limit"))) {
+            let retry = h.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+            let delay = retry ?? (remaining == 0 ? max(60, resetAt?.timeIntervalSinceNow ?? 60) : 60)
+            blockedUntil = max(blockedUntil ?? .distantPast, Date().addingTimeInterval(max(1, delay)))
+        }
+    }
     init(token: String) { self.token = token }
     private func request(_ path: String, method: String = "GET", body: Data? = nil) throws -> URLRequest {
         guard let url = URL(string: "https://api.github.com" + path), url.host == "api.github.com" else { throw APIError.message("Invalid API path") }
-        var r = URLRequest(url: url); r.httpMethod = method; r.httpBody = body
+        var r = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20); r.httpMethod = method; r.httpBody = body
         r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         r.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         r.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
@@ -49,6 +74,7 @@ actor GitHub {
     }
     private func validate(_ response: URLResponse, data: Data? = nil) throws {
         guard let h = response as? HTTPURLResponse else { throw APIError.message("Invalid server response") }
+        observe(h, data: data)
         guard (200..<300).contains(h.statusCode) else {
             let message = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["message"] as? String
             let retry = h.value(forHTTPHeaderField: "Retry-After").map { " Retry after \($0) seconds." } ?? ""
@@ -56,13 +82,31 @@ actor GitHub {
         }
     }
     func get<T: Decodable>(_ path: String, as type: T.Type = T.self) async throws -> T {
+        if let blockedUntil, blockedUntil > Date() {
+            throw APIError.message("GitHub rate limit: retry in \(Int(ceil(blockedUntil.timeIntervalSinceNow)))s.")
+        }
         var r = try request(path); let url = r.url!
-        if let entry = cache[url] { r.setValue(entry.0, forHTTPHeaderField: "If-None-Match") }
+        // Explicit network revalidation; never let URLSession silently return a local response.
+        r.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        let sentCache = cache[url]
+        if let entry = sentCache { r.setValue(entry.0, forHTTPHeaderField: "If-None-Match") }
+        requestSequence &+= 1
+        let sequence = requestSequence
+        latestSequence[url] = sequence
         let (data, response) = try await session.data(for: r)
+        try Task.checkCancellation()
         let h = response as? HTTPURLResponse
         let bytes: Data
-        if h?.statusCode == 304, let entry = cache[url] { bytes = entry.1 }
-        else { try validate(response, data: data); bytes = data; if let tag = h?.value(forHTTPHeaderField: "ETag") { cache[url] = (tag, data) } }
+        if let h, h.statusCode == 304, let entry = sentCache {
+            observe(h)
+            bytes = entry.1
+        } else {
+            try validate(response, data: data); bytes = data
+            if latestSequence[url] == sequence {
+                if let tag = h?.value(forHTTPHeaderField: "ETag") { cache[url] = (tag, data) }
+                else { cache.removeValue(forKey: url) }
+            }
+        }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(type, from: bytes)
     }
