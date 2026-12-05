@@ -54,7 +54,15 @@ struct RunDetail: View {
                     Button { Task { await refresh(force: true) } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh run")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Link(destination: initial.html_url) { Image(systemName: "arrow.up.right.square") }.accessibilityLabel("Open run on GitHub")
+                    Menu {
+                        Button {
+                            if let url = RunDeepLink.url(repository: repo.full_name, runID: initial.id) {
+                                UIPasteboard.general.string = url.absoluteString
+                            }
+                        } label: { Label("Copy NyerahWorks link", systemImage: "link") }
+                        Link(destination: initial.html_url) { Label("Open on GitHub", systemImage: "arrow.up.right.square") }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .accessibilityLabel("Run links")
                 }
             }
             .task(id: phase) {

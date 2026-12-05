@@ -14,6 +14,10 @@ jobs:
         working-directory: Dashboard
     steps:
       - uses: actions/checkout@v4
+      - name: Test run deep-link parser
+        run: |
+          swiftc App/RunDeepLink.swift Tests/RunDeepLinkTests.swift -o /tmp/nyerah-run-link-tests
+          /tmp/nyerah-run-link-tests
       - name: Generate Xcode project
         run: |
           brew install xcodegen
@@ -22,6 +26,9 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild -project NyerahDashboard.xcodeproj -scheme NyerahDashboard -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build | tee build.log
+      - name: Verify URL scheme registration
+        run: |
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' build/Build/Products/Release-iphoneos/NyerahDashboard.app/Info.plist | grep -Fx nyerahworks
       - name: Package IPA
         run: |
           mkdir -p Payload

@@ -110,6 +110,10 @@ actor GitHub {
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(type, from: bytes)
     }
+    func repository(fullName: String) async throws -> Repository {
+        // Only RunDeepLink-validated owner/repo names reach this method.
+        try await get("/repos/\(fullName)")
+    }
     func repositories() async throws -> [Repository] {
         var all: [Repository] = []; var page = 1
         while true {

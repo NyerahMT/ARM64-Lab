@@ -225,11 +225,37 @@ struct RunRow: View {
         }.font(.caption2).foregroundStyle(GH.muted).lineLimit(1)
     }
 }
+
+enum DashboardRoute: Hashable {
+    case history(Repository)
+    case run(Repository, Run)
+    case runners(Repository)
+}
+
+private struct IncomingRunLink: Hashable {
+    let id = UUID()
+    let target: RunDeepLink
+}
+
+private struct RunLinkLoadKey: Hashable {
+    let request: IncomingRunLink?
+    let account: ObjectIdentifier?
+}
+
 struct DashboardView: View {
     @Environment(DashboardStore.self) var store
     @Environment(\.scenePhase) var phase
     @State private var settings = false
     @State private var query = ""
+    @State private var path: [DashboardRoute] = []
+    @State private var incomingLink: IncomingRunLink?
+    @State private var linkError: String?
+    @State private var openingLink = false
+
+    private var linkLoadKey: RunLinkLoadKey {
+        RunLinkLoadKey(request: incomingLink, account: store.api.map { ObjectIdentifier($0) })
+    }
+
     var activeCount: Int { store.visible.flatMap { store.latest[$0.id] ?? [] }.filter(\.active).count }
     var failedCount: Int { store.visible.filter { repo in
         let runs = store.latest[repo.id] ?? []
@@ -237,10 +263,26 @@ struct DashboardView: View {
     }.count }
     var filtered: [Repository] { store.visible.filter { query.isEmpty || $0.full_name.localizedCaseInsensitiveContains(query) } }
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     GHPageTitle(title: "Actions", subtitle: "Your repositories, builds and releases.")
+                    if openingLink { GHLoading(title: "Opening workflow run…").ghPanel() }
+                    if let linkError {
+                        VStack(alignment: .leading, spacing: 10) {
+                            GHNotice(message: linkError)
+                            HStack {
+                                if let incomingLink, store.api != nil {
+                                    Button("Retry link") { self.incomingLink = IncomingRunLink(target: incomingLink.target) }
+                                }
+                                if store.api == nil && incomingLink != nil {
+                                    Button("Connect GitHub") { settings = true }
+                                }
+                                Spacer()
+                                Button("Dismiss") { incomingLink = nil; self.linkError = nil; openingLink = false }
+                            }.font(.subheadline)
+                        }
+                    }
                     if let error = store.error { GHNotice(message: error) }
                     if store.api == nil {
                         VStack(spacing: 10) {
@@ -287,7 +329,15 @@ struct DashboardView: View {
                         Button { settings = true } label: { Image(systemName: "gearshape").foregroundStyle(GH.text) }.accessibilityLabel("Settings")
                     }
                 }
-                .ghNavigation().sheet(isPresented: $settings, onDismiss: { Task { await store.refresh(force: true) } }) { SettingsView() }
+                .ghNavigation()
+                .navigationDestination(for: DashboardRoute.self) { route in
+                    switch route {
+                    case .history(let repo): HistoryView(repo: repo)
+                    case .run(let repo, let run): RunDetail(repo: repo, initial: run)
+                    case .runners(let repo): RunnersView(repo: repo)
+                    }
+                }
+                .sheet(isPresented: $settings, onDismiss: { Task { await store.refresh(force: true) } }) { SettingsView() }
                 .refreshable { await store.discover(force: true); await store.refresh(force: true) }
                 .task(id: phase == .active && store.api != nil) {
                     guard phase == .active, store.api != nil else { return }
@@ -304,6 +354,56 @@ struct DashboardView: View {
                         do { try await Task.sleep(for: .seconds(delay)) } catch { break }
                     }
                 }
+        }
+        // Attach at the stack root so warm and cold launches use the same route.
+        .onOpenURL { url in receive(url) }
+        .task(id: linkLoadKey) { await openIncomingLink() }
+        .alert("Unable to open run", isPresented: Binding(
+            get: { linkError != nil && !path.isEmpty },
+            set: { if !$0 { linkError = nil; incomingLink = nil } }
+        )) {
+            Button("OK", role: .cancel) { linkError = nil; incomingLink = nil }
+        } message: { Text(linkError ?? "") }
+    }
+
+    private func receive(_ url: URL) {
+        guard url.scheme?.lowercased() == "nyerahworks" else { return }
+        guard let target = RunDeepLink(url: url) else {
+            incomingLink = nil; openingLink = false
+            linkError = "Invalid NyerahWorks run link."
+            return
+        }
+        linkError = nil
+        incomingLink = IncomingRunLink(target: target)
+    }
+
+    @MainActor private func openIncomingLink() async {
+        guard let request = incomingLink else { openingLink = false; return }
+        guard let api = store.api else {
+            openingLink = false
+            linkError = "Connect GitHub to open this workflow run. The link will be retried after connecting."
+            return
+        }
+        openingLink = true; linkError = nil
+        defer {
+            if incomingLink == request { openingLink = false }
+        }
+        do {
+            let repo = try await api.repository(fullName: request.target.fullName)
+            let run = try await api.run(repo, request.target.runID)
+            try Task.checkCancellation()
+            guard incomingLink == request, store.api === api else { return }
+            guard repo.full_name.caseInsensitiveCompare(request.target.fullName) == .orderedSame,
+                  run.id == request.target.runID else {
+                throw APIError.message("GitHub returned a different repository or run.")
+            }
+            settings = false
+            // Replace the navigation path; Back returns to the dashboard.
+            path = [.run(repo, run)]
+            openingLink = false; incomingLink = nil
+        } catch {
+            guard !Task.isCancelled, incomingLink == request, store.api === api else { return }
+            linkError = error.localizedDescription
         }
     }
     private var overview: some View {
@@ -352,7 +452,7 @@ struct DashboardView: View {
             if selected {
                 if let error = store.quickError {
                     Text(error).font(.caption).foregroundStyle(GH.red).fixedSize(horizontal: false, vertical: true)
-                    NavigationLink { RunDetail(repo: repo, initial: run) } label: {
+                    NavigationLink(value: DashboardRoute.run(repo, run)) {
                         Label("Open artifacts", systemImage: "archivebox").font(.caption.weight(.medium)).foregroundStyle(GH.blue)
                     }.buttonStyle(.plain)
                 } else if let service = store.quickSession {
@@ -393,7 +493,7 @@ struct DashboardView: View {
             }.padding(14)
             GHRule()
             ForEach(shown) { run in
-                NavigationLink { RunDetail(repo: repo, initial: run) } label: { RunRow(run: run) }.buttonStyle(GHRowStyle())
+                NavigationLink(value: DashboardRoute.run(repo, run)) { RunRow(run: run) }.buttonStyle(GHRowStyle())
                 if run.status == "completed" && run.conclusion == "success" { quickDownloadRow(repo, run) }
                 GHRule()
             }
@@ -405,7 +505,7 @@ struct DashboardView: View {
                 else { Text("No recent runs").font(.subheadline).foregroundStyle(GH.muted).padding(14) }
                 GHRule()
             }
-            NavigationLink { HistoryView(repo: repo) } label: {
+            NavigationLink(value: DashboardRoute.history(repo)) {
                 HStack {
                     Label("View all runs", systemImage: "clock.arrow.circlepath").font(.subheadline.weight(.medium))
                     Spacer()
@@ -546,7 +646,7 @@ struct HistoryView: View {
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(filtered) { run in
-                            NavigationLink { RunDetail(repo: repo, initial: run) } label: { RunRow(run: run) }.buttonStyle(GHRowStyle())
+                            NavigationLink(value: DashboardRoute.run(repo, run)) { RunRow(run: run) }.buttonStyle(GHRowStyle())
                             if run.id != filtered.last?.id { GHRule().padding(.leading, 48) }
                         }
                     }.ghPanel()
@@ -554,7 +654,7 @@ struct HistoryView: View {
                 if !end {
                     Button { Task { await load() } } label: { if busy { ProgressView() } else { Label("Load more runs", systemImage: "arrow.down") } }.buttonStyle(GHActionStyle()).disabled(busy)
                 }
-                NavigationLink { RunnersView(repo: repo) } label: {
+                NavigationLink(value: DashboardRoute.runners(repo)) {
                     HStack { GHIconTile(icon: "desktopcomputer"); Text("Self-hosted runners").font(.subheadline.weight(.medium)).foregroundStyle(GH.text); Spacer(); GHChevron() }.padding(12)
                 }.buttonStyle(GHRowStyle()).ghPanel()
             }.ghScreen()

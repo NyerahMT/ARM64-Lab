@@ -18,6 +18,10 @@ targets:
       path: Generated/Info.plist
       properties:
         CFBundleDisplayName: NyerahWorks
+        CFBundleURLTypes:
+          - CFBundleURLName: com.nyerahworks.dashboard.run
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes: [nyerahworks]
         UILaunchScreen: {}
         NSLocalNetworkUsageDescription: Serve a selected signed app to the iOS installer on your private Wi-Fi network.
         NSAppTransportSecurity:
@@ -36,7 +40,7 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Serve a selected signed app to the iOS installer on your private Wi-Fi network."
         TARGETED_DEVICE_FAMILY: 1
-        MARKETING_VERSION: 0.7.0
-        CURRENT_PROJECT_VERSION: 10
+        MARKETING_VERSION: 0.8.0
+        CURRENT_PROJECT_VERSION: 11
     scheme:
       gatherCoverageData: false
