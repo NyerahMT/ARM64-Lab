@@ -35,34 +35,201 @@ import Observation
 }
 struct StateIcon: View {
     let state: String
-    var body: some View { Image(systemName: icon).foregroundStyle(color).accessibilityLabel(state.replacingOccurrences(of:"_",with:" ")) }
-    var icon: String { switch state { case "success": "checkmark.circle.fill"; case "failure","timed_out","action_required": "xmark.circle.fill"; case "in_progress": "circle.dotted.circle"; case "queued","waiting","requested","pending": "clock"; case "cancelled","skipped","neutral": "minus.circle"; default: "circle" } }
-    var color: Color { switch state { case "success": .green; case "failure","timed_out","action_required": .red; case "in_progress","queued","waiting","requested","pending": .orange; default: .secondary } }
+    var body: some View {
+        Image(systemName: icon)
+            .font(.system(size: 17, weight: .medium))
+            .foregroundStyle(color)
+            .accessibilityLabel(state.replacingOccurrences(of: "_", with: " "))
+    }
+    var icon: String {
+        switch state {
+        case "success": "checkmark.circle.fill"
+        case "failure", "timed_out", "action_required": "xmark.circle.fill"
+        case "in_progress": "circle.dotted"
+        case "queued", "waiting", "requested", "pending": "clock"
+        case "cancelled", "skipped", "neutral": "minus.circle"
+        default: "circle"
+        }
+    }
+    var color: Color {
+        switch state {
+        case "success": GH.green
+        case "failure", "timed_out", "action_required": GH.red
+        case "in_progress", "queued", "waiting", "requested", "pending": GH.yellow
+        default: GH.muted
+        }
+    }
 }
 struct RunRow: View {
     let run: Run
-    var body: some View { HStack(alignment:.top,spacing:12) { StateIcon(state:run.state).font(.title2); VStack(alignment:.leading,spacing:5) { Text("\(run.title) #\(run.run_number)").font(.subheadline.weight(.semibold)); if let title = run.display_title, title != run.title { Text(title).font(.caption).lineLimit(1).foregroundStyle(.secondary) }; HStack { Text(run.head_branch ?? "—"); Text(run.state.replacingOccurrences(of:"_",with:" ").capitalized); Text(run.created_at,style:.relative) }.font(.caption2).foregroundStyle(.secondary) }; Spacer() } .padding(.vertical,4) }
+    var body: some View {
+        HStack(alignment: .top, spacing: 11) {
+            StateIcon(state: run.state).padding(.top, 2)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(run.display_title ?? run.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(GH.text)
+                    .lineLimit(2)
+                Text("\(run.title) #\(run.run_number)")
+                    .font(.caption)
+                    .foregroundStyle(GH.muted)
+                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    if let branch = run.head_branch {
+                        Label(branch, systemImage: "arrow.triangle.branch")
+                            .font(.caption2.monospaced())
+                            .lineLimit(1)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(GH.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                            .foregroundStyle(GH.blue)
+                    }
+                    Text(run.state.replacingOccurrences(of: "_", with: " ").capitalized)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(StateIcon(state: run.state).color)
+                    Spacer(minLength: 0)
+                    Text(run.created_at, style: .relative)
+                        .font(.caption2)
+                        .foregroundStyle(GH.muted)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 5)
+        .accessibilityElement(children: .combine)
+    }
 }
 struct DashboardView: View {
     @Environment(DashboardStore.self) var store
     @Environment(\.scenePhase) var phase
     @State private var settings = false
-    var body: some View { NavigationStack {
-        List {
-            if let error = store.error { Text(error).foregroundStyle(.red).font(.caption) }
-            if store.api == nil { ContentUnavailableView("Connect GitHub",systemImage:"link",description:Text("Use a repository-scoped token to monitor Actions.")); Button("Connect GitHub") { settings = true } }
-            else if store.visible.isEmpty { ContentUnavailableView("Pin repositories",systemImage:"pin",description:Text("Choose the projects to monitor in Settings.")); Button("Choose repositories") { settings = true } }
-            ForEach(store.visible) { repo in
-                Section { let runs = store.latest[repo.id] ?? []; let active = runs.filter(\.active); let shown = active.isEmpty ? Array(runs.prefix(1)) : active
-                    ForEach(shown) { run in NavigationLink { RunDetail(repo:repo,initial:run) } label: { RunRow(run:run) } }
-                    if let issue = store.issues[repo.id] { Text(issue).foregroundStyle(.red).font(.caption) }
-                    else if shown.isEmpty { Text(store.latest[repo.id] == nil ? "Checking runs…" : "No recent runs").foregroundStyle(.secondary) }
-                    NavigationLink("All runs") { HistoryView(repo:repo) }.font(.caption)
-                } header: { Label(repo.name,systemImage:repo.private ? "lock" : "folder").font(.headline).textCase(nil) }
+
+    var activeCount: Int { store.visible.flatMap { store.latest[$0.id] ?? [] }.filter(\.active).count }
+    var failedCount: Int { store.visible.filter { repo in
+        let runs = store.latest[repo.id] ?? []
+        return !runs.contains(where: \.active) && runs.first?.conclusion == "failure"
+    }.count }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if let error = store.error {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(GH.red).ghCard()
+                    }
+                    if store.api == nil {
+                        ContentUnavailableView("Connect GitHub", systemImage: "link", description: Text("Use a repository-scoped token to monitor Actions."))
+                        Button("Connect GitHub") { settings = true }.buttonStyle(.borderedProminent)
+                    } else if store.visible.isEmpty {
+                        ContentUnavailableView("Choose repositories", systemImage: "pin", description: Text("Pin projects to monitor their latest workflow runs."))
+                        Button("Choose repositories") { settings = true }.buttonStyle(.borderedProminent)
+                    } else {
+                        overview
+                        HStack {
+                            Text("Repositories").font(.headline)
+                            Spacer()
+                            Text("\(store.visible.count) pinned").font(.caption).foregroundStyle(GH.muted)
+                        }
+                        ForEach(store.visible) { repo in
+                            repositoryCard(repo)
+                        }
+                    }
+                }
+                .padding(16)
             }
-        }.listStyle(.insetGrouped).navigationTitle("NyerahWorks").toolbar { ToolbarItem(placement:.topBarTrailing) { Button { settings = true } label: { Image(systemName:"gearshape") } } }.sheet(isPresented:$settings) { SettingsView() }.refreshable { await store.discover(); await store.refresh() }
-        .task(id: phase == .active && store.api != nil) { guard phase == .active, store.api != nil else { return }; await store.discover(); while !Task.isCancelled { await store.refresh(); let active = store.latest.values.joined().contains(where:{$0.active}); do { try await Task.sleep(for:.seconds(active ? 10 : 60)) } catch { break } } }
-    } }
+            .background(GH.canvas)
+            .navigationTitle("NyerahWorks")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.headline).foregroundStyle(GH.text)
+                        .accessibilityHidden(true)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { settings = true } label: { Image(systemName: "gearshape") }
+                        .accessibilityLabel("Settings")
+                }
+            }
+            .ghNavigation()
+            .sheet(isPresented: $settings) { SettingsView() }
+            .refreshable { await store.discover(); await store.refresh() }
+            .task(id: phase == .active && store.api != nil) {
+                guard phase == .active, store.api != nil else { return }
+                await store.discover()
+                while !Task.isCancelled {
+                    await store.refresh()
+                    let active = store.latest.values.joined().contains(where: \.active)
+                    do { try await Task.sleep(for: .seconds(active ? 10 : 60)) } catch { break }
+                }
+            }
+        }
+    }
+    private var overview: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Actions", systemImage: "play.circle").font(.title2.weight(.semibold))
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle().fill(GH.green).frame(width: 6, height: 6)
+                    Text(store.refreshing ? "Refreshing" : "Auto-refresh").font(.caption2).foregroundStyle(GH.muted)
+                }
+            }
+            HStack(spacing: 10) {
+                GHMetric(value: activeCount, title: "Active runs", icon: "circle.dotted", color: GH.yellow)
+                GHMetric(value: failedCount, title: "Failed repos", icon: "xmark.circle", color: GH.red)
+            }
+        }
+        .foregroundStyle(GH.text)
+    }
+    private func repositoryCard(_ repo: Repository) -> some View {
+        let runs = store.latest[repo.id] ?? []
+        let active = runs.filter(\.active)
+        let shown = active.isEmpty ? Array(runs.prefix(1)) : active
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: repo.private ? "lock" : "book.closed")
+                    .foregroundStyle(GH.muted)
+                Text(repo.name).font(.subheadline.weight(.semibold)).foregroundStyle(GH.blue)
+                Spacer()
+                Text(repo.private ? "Private" : "Public").ghPill()
+            }
+            .padding(13)
+            GHRule()
+            ForEach(shown) { run in
+                NavigationLink {
+                    RunDetail(repo: repo, initial: run)
+                } label: {
+                    HStack(spacing: 8) {
+                        RunRow(run: run)
+                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(GH.muted)
+                    }.padding(.horizontal, 13).padding(.vertical, 6)
+                }.buttonStyle(.plain)
+                GHRule()
+            }
+            if let issue = store.issues[repo.id] {
+                Text(issue).foregroundStyle(GH.red).font(.caption).padding(13)
+                GHRule()
+            } else if shown.isEmpty {
+                Text(store.latest[repo.id] == nil ? "Checking runs…" : "No recent runs")
+                    .font(.caption).foregroundStyle(GH.muted).padding(13)
+                GHRule()
+            }
+            NavigationLink {
+                HistoryView(repo: repo)
+            } label: {
+                HStack {
+                    Label("View all runs", systemImage: "clock.arrow.circlepath").font(.caption.weight(.medium))
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                }.foregroundStyle(GH.blue).padding(13)
+            }.buttonStyle(.plain)
+        }
+        .background(GH.canvas)
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(GH.border, lineWidth: 1) }
+    }
 }
 struct SettingsView: View {
     @Environment(DashboardStore.self) var store
@@ -74,8 +241,8 @@ struct SettingsView: View {
     var body: some View { NavigationStack { List {
         Section("Authentication") { if store.api != nil { Label("Connected",systemImage:"checkmark.circle.fill").foregroundStyle(.green); Button("Disconnect",role:.destructive) { do { try store.disconnect() } catch { self.error = error.localizedDescription } } }; SecureField("GitHub access token",text:$token).textInputAutocapitalization(.never).autocorrectionDisabled(); Button(store.api == nil ? "Connect" : "Replace token") { Task { busy = true; defer { busy = false }; do { try await store.connect(token); token = ""; error = nil; await store.refresh() } catch { self.error = error.localizedDescription } } }.disabled(busy || token.isEmpty); Link("Create fine-grained token",destination:URL(string:"https://github.com/settings/personal-access-tokens/new")!); Text("Actions: read/write. Metadata: read. Administration: optional read for runners.").font(.caption).foregroundStyle(.secondary) }
         if let error { Text(error).foregroundStyle(.red) }
-        Section("Pinned repositories") { ForEach(store.repositories.filter { search.isEmpty || $0.full_name.localizedCaseInsensitiveContains(search) }) { repo in Button { store.toggle(repo); Task { await store.refresh() } } label: { HStack { Text(repo.full_name).foregroundStyle(.primary); Spacer(); if store.pinned.contains(repo.id) { Image(systemName:"checkmark.circle.fill").foregroundStyle(.tint) } } } } }
-    }.searchable(text:$search,prompt:"Find repositories").navigationTitle("Settings").toolbar { Button("Done") { dismiss() } } } }
+        Section("Pinned repositories") { ForEach(store.repositories.filter { search.isEmpty || $0.full_name.localizedCaseInsensitiveContains(search) }) { repo in Button { store.toggle(repo); Task { await store.refresh() } } label: { HStack { Image(systemName:repo.private ? "lock" : "book.closed").foregroundStyle(GH.muted); Text(repo.full_name).font(.subheadline).foregroundStyle(GH.text); Spacer(); Image(systemName:store.pinned.contains(repo.id) ? "checkmark.circle.fill" : "circle").foregroundStyle(store.pinned.contains(repo.id) ? GH.green : GH.muted) } } } }
+    }.ghList().searchable(text:$search,prompt:"Find repositories").navigationTitle("Settings").toolbar { Button("Done") { dismiss() } } } }
 }
 struct HistoryView: View {
     @Environment(DashboardStore.self) var store
@@ -86,6 +253,6 @@ struct HistoryView: View {
     @State private var busy = false
     @State private var error: String?
     @State private var dispatch = false
-    var body: some View { List { if let error { Text(error).foregroundStyle(.red) }; ForEach(runs) { run in NavigationLink { RunDetail(repo:repo,initial:run) } label: { RunRow(run:run) } }; if !end { Button(busy ? "Loading…" : "Load more") { Task { await load() } }.disabled(busy) }; NavigationLink("Self-hosted runners") { RunnersView(repo:repo) } }.navigationTitle(repo.name).toolbar { Button("Run workflow",systemImage:"play.circle") { dispatch = true } }.sheet(isPresented:$dispatch) { DispatchView(repo:repo) }.task { if runs.isEmpty { await load() } }.refreshable { page = 1; end = false; runs = []; await load() } }
+    var body: some View { List { if let error { Text(error).foregroundStyle(.red) }; ForEach(runs) { run in NavigationLink { RunDetail(repo:repo,initial:run) } label: { RunRow(run:run) } }; if !end { Button(busy ? "Loading…" : "Load more") { Task { await load() } }.disabled(busy) }; NavigationLink("Self-hosted runners") { RunnersView(repo:repo) } }.ghList().navigationTitle(repo.name).navigationBarTitleDisplayMode(.inline).toolbar { Button("Run workflow",systemImage:"play.circle") { dispatch = true } }.sheet(isPresented:$dispatch) { DispatchView(repo:repo) }.task { if runs.isEmpty { await load() } }.refreshable { page = 1; end = false; runs = []; await load() } }
     func load() async { guard let api = store.api, !busy else { return }; busy = true; defer { busy = false }; do { let batch = try await api.runs(repo,page:page); let ids = Set(runs.map(\.id)); runs += batch.filter { !ids.contains($0.id) }; end = batch.count < 30; page += 1; error = nil } catch { self.error = error.localizedDescription } }
 }

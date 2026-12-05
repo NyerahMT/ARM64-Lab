@@ -17,7 +17,20 @@ struct RunDetail: View {
     var body: some View {
         List {
             Section {
-                RunRow(run:initial)
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack {
+                        Text(repo.full_name).font(.caption.weight(.medium)).foregroundStyle(GH.blue)
+                        Spacer()
+                        Text("Attempt \(initial.run_attempt ?? 1)").ghPill()
+                    }
+                    RunRow(run: initial)
+                    HStack {
+                        StateIcon(state: initial.state)
+                        Text(initial.state.replacingOccurrences(of: "_", with: " ").capitalized)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(StateIcon(state: initial.state).color)
+                    }
+                }
                 if let start = initial.run_started_at {
                     HStack {
                         Text("Elapsed"); Spacer()
@@ -44,11 +57,11 @@ struct RunDetail: View {
                         HStack {
                             StateIcon(state:job.conclusion ?? job.status)
                             VStack(alignment:.leading) {
-                                Text(job.name).font(.subheadline.weight(.semibold))
+                                Text(job.name).font(.subheadline.weight(.semibold)).foregroundStyle(GH.text)
                                 if let runner = job.runner_name { Text(runner).font(.caption).foregroundStyle(.secondary) }
                                 if let steps = job.steps, !steps.isEmpty {
                                     let completed = steps.filter{$0.status == "completed"}.count
-                                    ProgressView(value:Double(completed),total:Double(steps.count))
+                                    ProgressView(value:Double(completed),total:Double(steps.count)).tint(StateIcon(state:job.conclusion ?? job.status).color)
                                     Text("\(completed)/\(steps.count) steps completed").font(.caption2).foregroundStyle(.secondary)
                                 }
                             }
@@ -76,7 +89,7 @@ struct RunDetail: View {
                 if initial.active { Button("Cancel run",role:.destructive) { control = "cancel" } }
                 else { Button("Rerun workflow") { control = "rerun" }; if initial.conclusion == "failure" { Button("Retry failed jobs") { control = "rerun-failed-jobs" } } }
             }.disabled(busy)
-        }.navigationTitle("Run #\(initial.run_number)").navigationBarTitleDisplayMode(.inline)
+        }.ghList().navigationTitle("Run #\(initial.run_number)").navigationBarTitleDisplayMode(.inline)
         .task(id:phase) { guard phase == .active else { return }; repeat { await refresh(); if !initial.active { break }; do { try await Task.sleep(for:.seconds(5)) } catch { break } } while !Task.isCancelled }
         .refreshable { await refresh() }
         .confirmationDialog("Confirm workflow action",isPresented:Binding(get:{control != nil},set:{if !$0 { control = nil }}),titleVisibility:.visible) { if let action = control { Button(action == "cancel" ? "Cancel run" : action == "rerun" ? "Rerun workflow" : "Retry failed jobs",role:action == "cancel" ? .destructive : nil) { Task { await execute(action) } } }; Button("Dismiss",role:.cancel) { control = nil } }
@@ -88,7 +101,7 @@ struct RunDetail: View {
                         if ["png","jpg","jpeg","heic"].contains(file.url.pathExtension.lowercased()), let image = UIImage(contentsOfFile:file.url.path) { Image(uiImage:image).resizable().scaledToFit().frame(maxHeight:250) }
                         ShareLink(item:file.url) { Label("Save or open file",systemImage:"square.and.arrow.up") }
                     }
-                }.navigationTitle("Downloaded files").toolbar { Button("Done") { showFiles = false } }
+                }.ghList().navigationTitle("Downloaded files").toolbar { Button("Done") { showFiles = false } }
             }
         }
     }
@@ -104,14 +117,14 @@ struct JobLogView: View {
     @State private var query = ""
     @State private var error: String?
     @State private var loading = true
-    var body: some View { ScrollView { if loading { ProgressView() }; if let error { Text(error).foregroundStyle(.red).padding() }; LazyVStack(alignment:.leading,spacing:3) { ForEach(Array(lines.enumerated()).filter{query.isEmpty || $0.element.localizedCaseInsensitiveContains(query)},id:\.offset) { entry in HStack(alignment:.top,spacing:8) { Text("\(entry.offset+1)").foregroundStyle(.secondary); Text(entry.element).foregroundStyle(entry.element.localizedCaseInsensitiveContains("error") ? Color.red : Color.primary).textSelection(.enabled) }.font(.system(size:11,design:.monospaced)).frame(maxWidth:.infinity,alignment:.leading) } }.padding() }.navigationTitle(job.name).navigationBarTitleDisplayMode(.inline).searchable(text:$query).toolbar { Button("Copy",systemImage:"doc.on.doc") { UIPasteboard.general.string = lines.joined(separator:"\n") }.disabled(lines.isEmpty) }.task { guard let api = store.api else { loading = false; return }; do { let text = try await api.log(repo,job); lines = text.components(separatedBy:.newlines) } catch { self.error = error.localizedDescription }; loading = false } }
+    var body: some View { ScrollView { if loading { ProgressView() }; if let error { Text(error).foregroundStyle(.red).padding() }; LazyVStack(alignment:.leading,spacing:3) { ForEach(Array(lines.enumerated()).filter{query.isEmpty || $0.element.localizedCaseInsensitiveContains(query)},id:\.offset) { entry in HStack(alignment:.top,spacing:8) { Text("\(entry.offset+1)").foregroundStyle(.secondary); Text(entry.element).foregroundStyle(entry.element.localizedCaseInsensitiveContains("error") ? Color.red : Color.primary).textSelection(.enabled) }.font(.system(size:11,design:.monospaced)).frame(maxWidth:.infinity,alignment:.leading) } }.padding() }.background(GH.canvas).ghNavigation().navigationTitle(job.name).navigationBarTitleDisplayMode(.inline).searchable(text:$query).toolbar { Button("Copy",systemImage:"doc.on.doc") { UIPasteboard.general.string = lines.joined(separator:"\n") }.disabled(lines.isEmpty) }.task { guard let api = store.api else { loading = false; return }; do { let text = try await api.log(repo,job); lines = text.components(separatedBy:.newlines) } catch { self.error = error.localizedDescription }; loading = false } }
 }
 struct RunnersView: View {
     @Environment(DashboardStore.self) var store
     let repo: Repository
     @State private var runners: [Runner] = []
     @State private var error: String?
-    var body: some View { List { if let error { Text(error).foregroundStyle(.red) }; ForEach(runners) { runner in HStack { Image(systemName:"desktopcomputer"); VStack(alignment:.leading) { Text(runner.name); Text(runner.os).font(.caption).foregroundStyle(.secondary) }; Spacer(); Text(runner.status == "online" ? (runner.busy ? "Busy" : "Online") : "Offline").foregroundStyle(runner.status == "online" ? (runner.busy ? Color.orange : .green) : .secondary) } }; if runners.isEmpty && error == nil { Text("No registered repository runners") } }.navigationTitle("Runners").task { await load() }.refreshable { await load() } }
+    var body: some View { List { if let error { Text(error).foregroundStyle(.red) }; ForEach(runners) { runner in HStack { Image(systemName:"desktopcomputer"); VStack(alignment:.leading) { Text(runner.name); Text(runner.os).font(.caption).foregroundStyle(.secondary) }; Spacer(); Text(runner.status == "online" ? (runner.busy ? "Busy" : "Online") : "Offline").foregroundStyle(runner.status == "online" ? (runner.busy ? Color.orange : .green) : .secondary) } }; if runners.isEmpty && error == nil { Text("No registered repository runners") } }.ghList().navigationTitle("Runners").task { await load() }.refreshable { await load() } }
     func load() async { guard let api = store.api else { return }; do { runners = try await api.runners(repo); error = nil } catch { self.error = error.localizedDescription } }
 }
 struct DispatchView: View {
@@ -124,6 +137,6 @@ struct DispatchView: View {
     @State private var inputs = "{}"
     @State private var error: String?
     @State private var busy = false
-    var body: some View { NavigationStack { Form { Picker("Workflow",selection:$selected) { Text("Select").tag(nil as Int64?); ForEach(workflows) { Text($0.name).tag(Optional($0.id)) } }; TextField("Branch or tag",text:$ref).textInputAutocapitalization(.never).autocorrectionDisabled(); Section("Inputs (JSON object of strings)") { TextEditor(text:$inputs).font(.system(.body,design:.monospaced)).frame(minHeight:100); Text("Workflow must support workflow_dispatch. GitHub validates required inputs.").font(.caption).foregroundStyle(.secondary) }; if let error { Text(error).foregroundStyle(.red) }; Button("Dispatch") { Task { await dispatch() } }.disabled(selected == nil || ref.isEmpty || busy) }.navigationTitle("Run workflow").toolbar { Button("Close") { dismiss() } }.task { ref = repo.default_branch; guard let api = store.api else { return }; do { workflows = try await api.workflows(repo).filter{$0.state == "active"} } catch { self.error = error.localizedDescription } } } }
+    var body: some View { NavigationStack { Form { Picker("Workflow",selection:$selected) { Text("Select").tag(nil as Int64?); ForEach(workflows) { Text($0.name).tag(Optional($0.id)) } }; TextField("Branch or tag",text:$ref).textInputAutocapitalization(.never).autocorrectionDisabled(); Section("Inputs (JSON object of strings)") { TextEditor(text:$inputs).font(.system(.body,design:.monospaced)).frame(minHeight:100); Text("Workflow must support workflow_dispatch. GitHub validates required inputs.").font(.caption).foregroundStyle(.secondary) }; if let error { Text(error).foregroundStyle(.red) }; Button("Dispatch") { Task { await dispatch() } }.disabled(selected == nil || ref.isEmpty || busy) }.ghList().navigationTitle("Run workflow").toolbar { Button("Close") { dismiss() } }.task { ref = repo.default_branch; guard let api = store.api else { return }; do { workflows = try await api.workflows(repo).filter{$0.state == "active"} } catch { self.error = error.localizedDescription } } } }
     func dispatch() async { guard let api = store.api, let workflow = workflows.first(where:{$0.id == selected}) else { return }; busy = true; defer { busy = false }; do { let values = try JSONDecoder().decode([String:String].self,from:Data(inputs.utf8)); try await api.dispatch(repo,workflow,ref:ref,inputs:values); await store.refresh(); dismiss() } catch { self.error = error.localizedDescription } }
 }

@@ -22,7 +22,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: NyerahWorks
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         TARGETED_DEVICE_FAMILY: 1
-        MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: 0.2.0
+        CURRENT_PROJECT_VERSION: 2
     scheme:
       gatherCoverageData: false
