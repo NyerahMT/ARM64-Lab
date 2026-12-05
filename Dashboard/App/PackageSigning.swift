@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import SafariServices
 import Security
 import UniformTypeIdentifiers
 import ZIPFoundation
@@ -94,6 +95,7 @@ struct SigningSettings: View {
     @State private var pending: ImportKind?
     @State private var password = ""
     @State private var tlsPassword = ""
+    @State private var installerHostname = LocalInstaller.configuredHostname
     @State private var message: String?
     @State private var team: String?
     @State private var revision = 0
@@ -123,7 +125,20 @@ struct SigningSettings: View {
                 }.ghCard()
                 GHHeader(title: "Local HTTPS installation")
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Installation requires a separate trusted TLS server identity for 127.0.0.1. Import your own TLS PKCS#12 and install its CA in iOS trust settings. Do not reuse the Apple signing certificate.").font(.footnote).foregroundStyle(GH.muted)
+                    Text("The IPA stays on your phone. Use the existing IP address, localhost, or your own hostname resolving only to loopback. The TLS identity must cover the selected address or hostname.").font(.footnote).foregroundStyle(GH.muted)
+                    Text("Installer hostname").font(.subheadline.weight(.semibold))
+                    TextField("127.0.0.1 or localhost", text: $installerHostname)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).ghField()
+                    Button("Save hostname") {
+                        do {
+                            let host = try LocalInstaller.validatedHostname(installerHostname)
+                            UserDefaults.standard.set(host, forKey: LocalInstaller.hostnameKey)
+                            installerHostname = host
+                            message = "Hostname saved. Trust and loopback resolution will be checked at installation."; failure = false
+                        } catch { message = error.localizedDescription; failure = true }
+                    }.buttonStyle(GHActionStyle())
+                    Text("Your original TLS identity works only for its listed names. For localhost, reissue the leaf certificate with DNS:localhost and IP:127.0.0.1; keep the existing CA if it remains secure. Never use a shared private key.").font(.caption).foregroundStyle(GH.muted)
+                    GHRule()
                     importRow("TLS server identity (.p12)", key: "tls", kind: .tls)
                     SecureField("TLS identity password", text: $tlsPassword).ghField()
                     Button("Save TLS password") {
@@ -224,6 +239,8 @@ struct PackageSigningView: View {
     @State private var installer: LocalInstaller?
     @State private var confirm = false
     @State private var previousDiagnostics = ""
+    @State private var browserURL: URL?
+    @State private var showBrowser = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -264,6 +281,9 @@ struct PackageSigningView: View {
                         Button("Retry with fresh server") {
                             Task { await install(restarting: true) }
                         }.buttonStyle(GHActionStyle()).disabled(busy)
+                        Button("Try browser install link") {
+                            Task { await install(restarting: true, browser: true) }
+                        }.buttonStyle(GHActionStyle()).disabled(busy)
                         Button("Stop local installer") {
                             installer.stop()
                             previousDiagnostics = installer.diagnostics()
@@ -281,8 +301,12 @@ struct PackageSigningView: View {
             }.ghScreen()
         }.background(GH.canvas).ghNavigation().navigationTitle("Package").navigationBarTitleDisplayMode(.inline)
             .task { do { metadata = try IPAMetadata.read(ipa) } catch { self.error = error.localizedDescription } }
+            .sheet(isPresented: $showBrowser) {
+                if let browserURL { InstallerBrowser(url: browserURL).ignoresSafeArea() }
+            }
             .confirmationDialog("Install this signed package?", isPresented: $confirm, titleVisibility: .visible) {
                 Button("Install / update") { Task { await install() } }
+                Button("Open browser install link") { Task { await install(browser: true) } }
                 Button("Cancel", role: .cancel) {}
             } message: { Text("iOS checks the signature and provisioning profile. Keep the dashboard open until the installation finishes.") }
     }
@@ -292,7 +316,7 @@ struct PackageSigningView: View {
         do { signed = try await Task.detached(priority: .userInitiated) { try LocalSigning.sign(ipa) }.value }
         catch { self.error = error.localizedDescription }
     }
-    @MainActor private func install(restarting: Bool = false) async {
+    @MainActor private func install(restarting: Bool = false, browser: Bool = false) async {
         guard let signed, !busy else { return }
         error = nil; busy = true
         defer { busy = false }
@@ -305,10 +329,26 @@ struct PackageSigningView: View {
         do {
             let service = try await LocalInstaller.start(ipa: signed)
             installer = service
+            if browser {
+                service.markHandoff(method: "browser link")
+                browserURL = service.landingURL
+                showBrowser = true
+                message = "Tap Install / update in the browser page. Return here to check diagnostics."
+                return
+            }
             service.markHandoff()
             let opened = await UIApplication.shared.open(service.installURL)
             if !opened { service.stop(); previousDiagnostics = service.diagnostics(); installer = nil; throw APIError.message("iOS declined the installation URL. You can still export the signed IPA.") }
             message = "Installation requested. Stay here while iOS downloads the package. The diagnostics below report incoming requests and transfer progress; iOS determines installation success."
         } catch { self.error = error.localizedDescription; message = "Installation did not start. The signed IPA is still available for export." }
     }
+}
+
+
+private struct InstallerBrowser: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        SFSafariViewController(url: url)
+    }
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }

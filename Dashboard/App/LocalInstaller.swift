@@ -2,6 +2,7 @@ import Foundation
 import Network
 import Security
 import UIKit
+import Darwin
 
 // Serve only the explicitly selected signed IPA and its manifest. Bind to loopback,
 // use a per-session unguessable path, and let iOS validate TLS normally.
@@ -9,6 +10,7 @@ final class LocalInstaller: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "com.nyerahworks.ota")
     private let ipa: URL
+    private let hostname: String
     private let metadata: IPAMetadata
     private let nonce = UUID().uuidString
     private var port: UInt16 = 0
@@ -24,8 +26,49 @@ final class LocalInstaller: @unchecked Sendable {
     @MainActor private static var current: LocalInstaller?
     @MainActor private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
-    var manifestURL: URL { URL(string: "https://127.0.0.1:\(port)/\(nonce)/manifest.plist")! }
-    var packageURL: URL { URL(string: "https://127.0.0.1:\(port)/\(nonce)/app.ipa")! }
+    static let hostnameKey = "localInstallerHostname"
+    static var configuredHostname: String {
+        UserDefaults.standard.string(forKey: hostnameKey) ?? "127.0.0.1"
+    }
+    static func validatedHostname(_ input: String) throws -> String {
+        let host = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty, host.count <= 253, host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ label in
+            !label.isEmpty && label.count <= 63 && !label.hasPrefix("-") && !label.hasSuffix("-") &&
+            label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+        }) else { throw APIError.message("Enter only a hostname, such as localhost or a domain you control. Do not include a URL, port or path.") }
+        return host
+    }
+    private static func verifyLoopback(_ hostname: String) throws {
+        if hostname == "127.0.0.1" || hostname == "localhost" { return }
+        var result: UnsafeMutablePointer<addrinfo>?
+        let code = getaddrinfo(hostname, nil, nil, &result)
+        guard code == 0, let first = result else { throw APIError.message("The installer hostname did not resolve. Configure its DNS to point only to loopback.") }
+        defer { freeaddrinfo(first) }
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        var hasIPv4 = false
+        while let entry = cursor {
+            let info = entry.pointee
+            if info.ai_family == AF_INET || info.ai_family == AF_INET6 {
+                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let status = getnameinfo(info.ai_addr, info.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST)
+                guard status == 0 else { throw APIError.message("Unable to validate the resolved address.") }
+                let address = String(cString: buffer)
+                guard address == "127.0.0.1" || address == "::1" else { throw APIError.message("Installer hostname resolves outside this phone. Only loopback DNS records are permitted.") }
+                if address == "127.0.0.1" { hasIPv4 = true }
+            }
+            cursor = info.ai_next
+        }
+        guard hasIPv4 else { throw APIError.message("The installer hostname requires an IPv4 A record of 127.0.0.1.") }
+    }
+    private func endpoint(_ file: String) -> URL {
+        var parts = URLComponents()
+        parts.scheme = "https"; parts.host = hostname; parts.port = Int(port)
+        parts.path = "/\(nonce)/\(file)"
+        return parts.url!
+    }
+    var manifestURL: URL { endpoint("manifest.plist") }
+    var packageURL: URL { endpoint("app.ipa") }
+    var landingURL: URL { endpoint("install.html") }
     private func note(_ message: String) {
         logLock.lock(); defer { logLock.unlock() }
         let time = Date().formatted(date: .omitted, time: .standard)
@@ -34,7 +77,7 @@ final class LocalInstaller: @unchecked Sendable {
     }
     func diagnostics() -> String {
         logLock.lock(); defer { logLock.unlock() }
-        return (["Listener: \(stopped ? "Stopped" : "Running")",
+        return (["Listener: \(stopped ? "Stopped" : "Running")", "HTTPS hostname: \(hostname)",
                  "Manifest requests: \(manifestRequests) · IPA requests: \(packageRequests)",
                  "IPA bytes sent: \(ByteCountFormatter.string(fromByteCount: Int64(clamping: receivedBytes), countStyle: .file))"] + events).joined(separator: "\n")
     }
@@ -45,9 +88,9 @@ final class LocalInstaller: @unchecked Sendable {
     @MainActor func stop() {
         if Self.current === self { Self.stopCurrent() }
     }
-    func markHandoff() {
+    func markHandoff(method: String = "Direct") {
         logLock.lock(); handedOff = true; manifestRequests = 0; packageRequests = 0; receivedBytes = 0; logLock.unlock()
-        note("Requesting iOS installation")
+        note("Requesting iOS installation via \(method)")
     }
     private func recordRequest(package: Bool, method: String) {
         logLock.lock()
@@ -57,10 +100,20 @@ final class LocalInstaller: @unchecked Sendable {
         note("\(isInstaller ? "After handoff" : "Preflight"): \(method) \(package ? "IPA" : "manifest")")
     }
     var installURL: URL {
-        var c = URLComponents()
-        c.scheme = "itms-services"; c.host = ""; c.path = "/"
-        c.queryItems = [URLQueryItem(name: "action", value: "download-manifest"), URLQueryItem(name: "url", value: manifestURL.absoluteString)]
-        return c.url!
+        // Use Apple's documented no-path URL form; encode the nested manifest URL once.
+        let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        let encoded = manifestURL.absoluteString.addingPercentEncoding(withAllowedCharacters: unreserved)!
+        return URL(string: "itms-services://?action=download-manifest&url=\(encoded)")!
+    }
+    private var landingPage: Data {
+        let href = installURL.absoluteString.replacingOccurrences(of: "&", with: "&amp;")
+        return Data("""
+        <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>NyerahWorks local installation</title>
+        <style>body{font:17px -apple-system,sans-serif;background:#0d1117;color:#e6edf3;padding:24px;max-width:480px;margin:auto}a{display:block;padding:16px;border-radius:9px;background:#238636;color:white;text-align:center;text-decoration:none;font-weight:600}p{color:#a0aab6;line-height:1.5}</style>
+        <h1>Install signed app</h1><p>This package is hosted on your phone. iOS will validate its signature and provisioning profile.</p>
+        <a href="\(href)">Install / update</a><p>Return to the dashboard to see delivery diagnostics.</p></html>
+        """.utf8)
     }
     static func tlsIdentity(data: Data, password: String) throws -> SecIdentity {
         var items: CFArray?
@@ -73,8 +126,9 @@ final class LocalInstaller: @unchecked Sendable {
         }
         return value as! SecIdentity
     }
-    private init(ipa: URL, identity: SecIdentity) throws {
+    private init(ipa: URL, identity: SecIdentity, hostname: String) throws {
         self.ipa = ipa
+        self.hostname = hostname
         metadata = try IPAMetadata.read(ipa)
         let tls = NWProtocolTLS.Options()
         guard let local = sec_identity_create(identity) else { throw APIError.message("Cannot create TLS identity.") }
@@ -89,12 +143,16 @@ final class LocalInstaller: @unchecked Sendable {
               let password = String(data: secret, encoding: .utf8) else {
             throw APIError.message("Configure the local HTTPS identity in Signing & installation settings first.")
         }
-        let service = try LocalInstaller(ipa: ipa, identity: tlsIdentity(data: data, password: password))
+        let hostname = try validatedHostname(configuredHostname)
+        try await Task.detached(priority: .userInitiated) { try verifyLoopback(hostname) }.value
+        guard current == nil else { throw APIError.message("Another installer started during hostname validation.") }
+        let service = try LocalInstaller(ipa: ipa, identity: tlsIdentity(data: data, password: password), hostname: hostname)
         current = service
         do {
             try await service.listen()
             // Test real system trust, not a custom certificate-validation bypass.
-            let session = URLSession(configuration: .ephemeral)
+            let session = URLSession(configuration: .ephemeral, delegate: LocalPreflightRedirectGuard(), delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
             var request = URLRequest(url: service.manifestURL)
             request.timeoutInterval = 10
             request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -107,7 +165,10 @@ final class LocalInstaller: @unchecked Sendable {
             let (signature, packageResponse) = try await session.data(for: probe)
             guard (packageResponse as? HTTPURLResponse)?.statusCode == 206,
                   signature == Data([0x50, 0x4b, 0x03, 0x04]) else { throw APIError.message("Local HTTPS package range preflight failed.") }
-            service.note("System HTTPS trust, manifest and IPA range preflight passed")
+            let landing = URLRequest(url: service.landingURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            let (page, landingResponse) = try await session.data(for: landing)
+            guard (landingResponse as? HTTPURLResponse)?.statusCode == 200, page == service.landingPage else { throw APIError.message("Local installation page preflight failed.") }
+            service.note("HTTPS trust, manifest, IPA range and installation page preflight passed for \(hostname)")
             service.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Install signed IPA") {
                 Task { @MainActor in
                     guard current === service else { return }
@@ -121,7 +182,7 @@ final class LocalInstaller: @unchecked Sendable {
             return service
         } catch {
             service.stop()
-            throw APIError.message("Local installation could not start: \(error.localizedDescription). Confirm the TLS certificate is trusted and valid for 127.0.0.1.")
+            throw APIError.message("Local installation could not start: \(error.localizedDescription). Confirm the TLS certificate is trusted and covers \(hostname) in its subject alternative names.")
         }
     }
     @MainActor static func stopCurrent() {
@@ -152,8 +213,8 @@ final class LocalInstaller: @unchecked Sendable {
                         do {
                             guard let port = self.listener.port?.rawValue else { throw APIError.message("Missing local port.") }
                             self.port = port
-                            self.note("Loopback HTTPS listener ready on port \(port)")
-                            let packageURL = "https://127.0.0.1:\(port)/\(self.nonce)/app.ipa"
+                            self.note("Loopback HTTPS listener ready on port \(port), hostname \(self.hostname)")
+                            let packageURL = self.packageURL.absoluteString
                             let item: [String: Any] = [
                                 "assets": [["kind": "software-package", "url": packageURL]],
                                 "metadata": ["bundle-identifier": self.metadata.identifier, "bundle-version": self.metadata.version, "kind": "software", "title": self.metadata.title]
@@ -216,6 +277,9 @@ final class LocalInstaller: @unchecked Sendable {
         if path == "/\(nonce)/manifest.plist" {
             recordRequest(package: false, method: String(first[0]))
             reply(c, status: "200 OK", mime: "text/xml", data: manifest, head: head)
+        } else if path == "/\(nonce)/install.html" {
+            note("Installation page requested")
+            reply(c, status: "200 OK", mime: "text/html; charset=utf-8", data: landingPage, head: head)
         } else if path == "/\(nonce)/app.ipa" {
             recordRequest(package: true, method: String(first[0]))
             serveIPA(c, headers: lines, head: head)
@@ -286,5 +350,13 @@ final class LocalInstaller: @unchecked Sendable {
                 self.stream(c, handle: handle, remaining: remaining - UInt64(chunk.count))
             })
         } catch { note("IPA read failed: \(error.localizedDescription)"); try? handle.close(); c.cancel() }
+    }
+}
+
+
+// Preflight may not follow redirects to another host, even if DNS was misconfigured.
+private final class LocalPreflightRedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
