@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Security
 import UniformTypeIdentifiers
 import ZIPFoundation
@@ -91,7 +92,6 @@ struct SigningSettings: View {
         var id: String { rawValue }
     }
     @State private var pending: ImportKind?
-    @State private var importing = false
     @State private var password = ""
     @State private var tlsPassword = ""
     @State private var message: String?
@@ -144,26 +144,39 @@ struct SigningSettings: View {
                 }
             }.ghScreen()
         }.background(GH.canvas).ghNavigation().navigationTitle("Signing & installation").navigationBarTitleDisplayMode(.inline)
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
-                do {
-                    guard let url = try result.get().first, let kind = pending else { return }
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    let data = try Data(contentsOf: url)
-                    guard !data.isEmpty, data.count <= 10 * 1024 * 1024 else { throw APIError.message("Invalid credential file size.") }
-                    let ext = url.pathExtension.lowercased()
-                    guard kind == .profile ? ext == "mobileprovision" : ["p12", "pfx"].contains(ext) else { throw APIError.message("Wrong file type for this credential.") }
-                    try SigningVault.write(kind.rawValue, data)
-                    team = nil; message = "Imported \(url.lastPathComponent)"; failure = false; revision += 1
-                } catch { message = error.localizedDescription; failure = true }
-                pending = nil
+            .sheet(item: $pending) { kind in
+                CredentialPicker(kind: kind) { result in
+                    pending = nil
+                    switch result {
+                    case .success(let url): importCredential(url, kind: kind)
+                    case .failure(let error): message = error.localizedDescription; failure = true
+                    }
+                } onCancel: { pending = nil }
+                    .ignoresSafeArea()
             }
             .task { team = try? SigningVault.validate() }
+    }
+    private func importCredential(_ url: URL, kind: ImportKind) {
+        do {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let ext = url.pathExtension.lowercased()
+            guard kind == .profile ? ext == "mobileprovision" : ["p12", "pfx"].contains(ext) else {
+                throw APIError.message(kind == .profile ? "Select a .mobileprovision file." : "Select a .p12 or .pfx file.")
+            }
+            let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard info.isRegularFile == true, let size = info.fileSize, size > 0, size <= 10 * 1024 * 1024 else {
+                throw APIError.message("Invalid credential file size or type.")
+            }
+            let data = try Data(contentsOf: url)
+            try SigningVault.write(kind.rawValue, data)
+            team = nil; message = "Imported \(url.lastPathComponent)"; failure = false; revision += 1
+        } catch { message = error.localizedDescription; failure = true }
     }
     private func importRow(_ title: String, key: String, kind: ImportKind) -> some View {
         let present = SigningVault.read(key) != nil
         return Button {
-            pending = kind; importing = true
+            pending = kind
         } label: {
             HStack {
                 Text(title).foregroundStyle(GH.text)
@@ -172,6 +185,33 @@ struct SigningSettings: View {
                     .foregroundStyle(present ? GH.green : GH.blue)
             }.font(.subheadline).frame(minHeight: 44).id(revision)
         }.buttonStyle(.plain)
+    }
+}
+private struct CredentialPicker: UIViewControllerRepresentable {
+    let kind: SigningSettings.ImportKind
+    let onPick: (Result<URL, Error>) -> Void
+    let onCancel: () -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick, onCancel: onCancel) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let extensions = kind == .profile ? ["mobileprovision"] : ["p12", "pfx"]
+        let types = extensions.compactMap { UTType(filenameExtension: $0) } + [.item, .data, .content]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (Result<URL, Error>) -> Void
+        let onCancel: () -> Void
+        init(onPick: @escaping (Result<URL, Error>) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick; self.onCancel = onCancel
+        }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else { onCancel(); return }
+            onPick(.success(url))
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { onCancel() }
     }
 }
 struct PackageSigningView: View {
