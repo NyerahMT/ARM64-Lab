@@ -14,10 +14,39 @@ final class LocalInstaller: @unchecked Sendable {
     private var port: UInt16 = 0
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var manifest = Data()
+    private let logLock = NSLock()
+    private var events: [String] = []
+    private var handedOff = false
+    private var receivedBytes: UInt64 = 0
+    private var manifestRequests = 0
+    private var packageRequests = 0
     @MainActor private static var current: LocalInstaller?
     @MainActor private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     var manifestURL: URL { URL(string: "https://127.0.0.1:\(port)/\(nonce)/manifest.plist")! }
+    var packageURL: URL { URL(string: "https://127.0.0.1:\(port)/\(nonce)/app.ipa")! }
+    private func note(_ message: String) {
+        logLock.lock(); defer { logLock.unlock() }
+        let time = Date().formatted(date: .omitted, time: .standard)
+        events.append("\(time)  \(message)")
+        if events.count > 100 { events.removeFirst(events.count - 100) }
+    }
+    func diagnostics() -> String {
+        logLock.lock(); defer { logLock.unlock() }
+        return (["Manifest requests: \(manifestRequests) · IPA requests: \(packageRequests)",
+                 "IPA bytes sent: \(ByteCountFormatter.string(fromByteCount: Int64(clamping: receivedBytes), countStyle: .file))"] + events).joined(separator: "\n")
+    }
+    func markHandoff() {
+        logLock.lock(); handedOff = true; manifestRequests = 0; packageRequests = 0; receivedBytes = 0; logLock.unlock()
+        note("Requesting iOS installation")
+    }
+    private func recordRequest(package: Bool, method: String) {
+        logLock.lock()
+        let isInstaller = handedOff
+        if isInstaller { if package { packageRequests += 1 } else { manifestRequests += 1 } }
+        logLock.unlock()
+        note("\(isInstaller ? "After handoff" : "Preflight"): \(method) \(package ? "IPA" : "manifest")")
+    }
     var installURL: URL {
         var c = URLComponents()
         c.scheme = "itms-services"; c.host = ""; c.path = "/"
@@ -59,10 +88,19 @@ final class LocalInstaller: @unchecked Sendable {
             let session = URLSession(configuration: .ephemeral)
             var request = URLRequest(url: service.manifestURL)
             request.timeoutInterval = 10
-            let (_, response) = try await session.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw APIError.message("Local HTTPS preflight failed.") }
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (manifestBytes, response) = try await session.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let plist = try PropertyListSerialization.propertyList(from: manifestBytes, format: nil) as? [String: Any],
+                  let items = plist["items"] as? [[String: Any]], !items.isEmpty else { throw APIError.message("Local HTTPS manifest preflight failed.") }
+            var probe = URLRequest(url: service.packageURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            probe.setValue("bytes=0-3", forHTTPHeaderField: "Range")
+            let (signature, packageResponse) = try await session.data(for: probe)
+            guard (packageResponse as? HTTPURLResponse)?.statusCode == 206,
+                  signature == Data([0x50, 0x4b, 0x03, 0x04]) else { throw APIError.message("Local HTTPS package range preflight failed.") }
+            service.note("System HTTPS trust, manifest and IPA range preflight passed")
             service.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Install signed IPA") {
-                Task { @MainActor in LocalInstaller.stopCurrent() }
+                Task { @MainActor in service.note("iOS ended background execution"); LocalInstaller.stopCurrent() }
             }
             service.queue.asyncAfter(deadline: .now() + 600) {
                 Task { @MainActor in if current === service { stopCurrent() } }
@@ -76,6 +114,7 @@ final class LocalInstaller: @unchecked Sendable {
     @MainActor static func stopCurrent() {
         guard let service = current else { return }
         current = nil
+        service.note("Listener stopped")
         service.queue.async {
             service.listener.cancel()
             for connection in service.connections.values { connection.cancel() }
@@ -91,12 +130,16 @@ final class LocalInstaller: @unchecked Sendable {
             queue.async {
                 var finished = false
                 self.listener.stateUpdateHandler = { state in
-                    guard !finished else { return }
+                    if finished {
+                        if case .failed(let error) = state { self.note("Listener failed: \(error.localizedDescription)") }
+                        return
+                    }
                     switch state {
                     case .ready:
                         do {
                             guard let port = self.listener.port?.rawValue else { throw APIError.message("Missing local port.") }
                             self.port = port
+                            self.note("Loopback HTTPS listener ready on port \(port)")
                             let packageURL = "https://127.0.0.1:\(port)/\(self.nonce)/app.ipa"
                             let item: [String: Any] = [
                                 "assets": [["kind": "software-package", "url": packageURL]],
@@ -112,11 +155,17 @@ final class LocalInstaller: @unchecked Sendable {
                 }
                 self.listener.newConnectionHandler = { [weak self] connection in
                     guard let self else { connection.cancel(); return }
+                    self.note("Incoming TCP connection")
                     let id = ObjectIdentifier(connection)
                     self.connections[id] = connection
                     connection.stateUpdateHandler = { [weak self] state in
                         switch state {
-                        case .cancelled, .failed: self?.connections.removeValue(forKey: id)
+                        case .ready: self?.note("TLS connection ready")
+                        case .failed(let error):
+                            self?.note("Connection failed: \(error.localizedDescription)")
+                            self?.connections.removeValue(forKey: id)
+                        case .cancelled: self?.connections.removeValue(forKey: id)
+                        case .waiting(let error): self?.note("Connection waiting: \(error.localizedDescription)")
                         default: break
                         }
                     }
@@ -132,7 +181,8 @@ final class LocalInstaller: @unchecked Sendable {
     }
     private func receive(_ connection: NWConnection, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, complete, error in
-            guard let self, error == nil else { connection.cancel(); return }
+            guard let self else { connection.cancel(); return }
+            if let error { self.note("Receive failed: \(error.localizedDescription)"); connection.cancel(); return }
             var bytes = buffer
             if let data { bytes.append(data) }
             guard bytes.count <= 32768 else { self.reply(connection, status: "431 Request Header Fields Too Large", mime: "text/plain", data: Data()); return }
@@ -151,8 +201,10 @@ final class LocalInstaller: @unchecked Sendable {
         let head = first[0] == "HEAD"
         let path = String(first[1])
         if path == "/\(nonce)/manifest.plist" {
-            reply(c, status: "200 OK", mime: "application/xml", data: manifest, head: head)
+            recordRequest(package: false, method: String(first[0]))
+            reply(c, status: "200 OK", mime: "text/xml", data: manifest, head: head)
         } else if path == "/\(nonce)/app.ipa" {
+            recordRequest(package: true, method: String(first[0]))
             serveIPA(c, headers: lines, head: head)
         } else {
             reply(c, status: "404 Not Found", mime: "text/plain", data: Data())
@@ -164,7 +216,19 @@ final class LocalInstaller: @unchecked Sendable {
     private func reply(_ c: NWConnection, status: String, mime: String, data: Data, head: Bool = false) {
         var bytes = responseHeader(status, mime, UInt64(data.count))
         if !head { bytes.append(data) }
-        c.send(content: bytes, completion: .contentProcessed { _ in c.cancel() })
+        c.send(content: bytes, completion: .contentProcessed { [weak self] error in
+            guard let self else { c.cancel(); return }
+            if let error { self.note("Response failed: \(error.localizedDescription)"); c.cancel(); return }
+            self.finish(c)
+        })
+    }
+    private func finish(_ c: NWConnection) {
+        // Finish the stream rather than cancelling while the TLS response is still being delivered.
+        c.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
+            if let error { self?.note("Response shutdown: \(error.localizedDescription)") }
+            // Allow the peer to consume the response and close its connection.
+            self?.queue.asyncAfter(deadline: .now() + 2) { c.cancel() }
+        })
     }
     private func serveIPA(_ c: NWConnection, headers: [String], head: Bool) {
         do {
@@ -189,19 +253,25 @@ final class LocalInstaller: @unchecked Sendable {
             let count = end - start + 1
             let extra = "Accept-Ranges: bytes\r\n" + (partial ? "Content-Range: bytes \(start)-\(end)/\(total)\r\n" : "")
             c.send(content: responseHeader(partial ? "206 Partial Content" : "200 OK", "application/octet-stream", count, extra: extra), completion: .contentProcessed { [weak self] error in
-                guard let self, error == nil, !head else { try? handle.close(); c.cancel(); return }
+                guard let self else { try? handle.close(); c.cancel(); return }
+                if let error { self.note("IPA response header failed: \(error.localizedDescription)"); try? handle.close(); c.cancel(); return }
+                if head { try? handle.close(); self.finish(c); return }
                 self.stream(c, handle: handle, remaining: count)
             })
         } catch { reply(c, status: "500 Internal Server Error", mime: "text/plain", data: Data()) }
     }
     private func stream(_ c: NWConnection, handle: FileHandle, remaining: UInt64) {
-        guard remaining > 0 else { try? handle.close(); c.cancel(); return }
+        guard remaining > 0 else { try? handle.close(); note("IPA response completed"); finish(c); return }
         do {
             guard let chunk = try handle.read(upToCount: Int(min(remaining, 256 * 1024))), !chunk.isEmpty else { try? handle.close(); c.cancel(); return }
             c.send(content: chunk, completion: .contentProcessed { [weak self] error in
-                guard let self, error == nil else { try? handle.close(); c.cancel(); return }
+                guard let self else { try? handle.close(); c.cancel(); return }
+                if let error { self.note("IPA send failed: \(error.localizedDescription)"); try? handle.close(); c.cancel(); return }
+                self.logLock.lock()
+                if self.handedOff { self.receivedBytes += UInt64(chunk.count) }
+                self.logLock.unlock()
                 self.stream(c, handle: handle, remaining: remaining - UInt64(chunk.count))
             })
-        } catch { try? handle.close(); c.cancel() }
+        } catch { note("IPA read failed: \(error.localizedDescription)"); try? handle.close(); c.cancel() }
     }
 }

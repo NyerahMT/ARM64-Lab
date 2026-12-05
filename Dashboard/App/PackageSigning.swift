@@ -223,6 +223,7 @@ struct PackageSigningView: View {
     @State private var message: String?
     @State private var installer: LocalInstaller?
     @State private var confirm = false
+    @State private var previousDiagnostics = ""
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -252,8 +253,33 @@ struct PackageSigningView: View {
                 }
                 if let message { Text(message).font(.footnote).foregroundStyle(GH.muted).ghCard() }
                 if let error { GHNotice(message: error) }
-                if installer != nil {
-                    Button("Stop local installer") { LocalInstaller.stopCurrent(); installer = nil; message = "Installer stopped." }.buttonStyle(GHActionStyle())
+                if let installer {
+                    VStack(alignment: .leading, spacing: 12) {
+                        GHHeader(title: "Installation diagnostics")
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            let output = installer.diagnostics()
+                            Text(output).font(.system(.caption, design: .monospaced)).foregroundStyle(GH.muted).textSelection(.enabled)
+                        }
+                        Button("Copy diagnostic log") { UIPasteboard.general.string = installer.diagnostics() }.buttonStyle(GHActionStyle())
+                        Button("Retry iOS handoff") {
+                            Task {
+                                installer.markHandoff()
+                                let opened = await UIApplication.shared.open(installer.installURL)
+                                message = opened ? "Installation requested. Check the diagnostics for incoming requests." : "iOS declined the installation URL."
+                            }
+                        }.buttonStyle(GHActionStyle())
+                        Button("Stop local installer") {
+                            LocalInstaller.stopCurrent()
+                            previousDiagnostics = installer.diagnostics()
+                            self.installer = nil; message = "Installer stopped."
+                        }.buttonStyle(GHActionStyle())
+                    }.ghCard()
+                } else if !previousDiagnostics.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        GHHeader(title: "Previous installation")
+                        Text(previousDiagnostics).font(.system(.caption, design: .monospaced)).foregroundStyle(GH.muted).textSelection(.enabled)
+                        Button("Copy diagnostic log") { UIPasteboard.general.string = previousDiagnostics }.buttonStyle(GHActionStyle())
+                    }.ghCard()
                 }
             }.ghScreen()
         }.background(GH.canvas).ghNavigation().navigationTitle("Package").navigationBarTitleDisplayMode(.inline)
@@ -276,9 +302,10 @@ struct PackageSigningView: View {
         do {
             let service = try await LocalInstaller.start(ipa: signed)
             installer = service
+            service.markHandoff()
             let opened = await UIApplication.shared.open(service.installURL)
             if !opened { LocalInstaller.stopCurrent(); installer = nil; throw APIError.message("iOS declined the installation URL. You can still export the signed IPA.") }
-            message = "Installation requested. iOS controls the result; return to the Home Screen to confirm. The dashboard cannot enumerate or delete installed apps."
+            message = "Installation requested. Stay here while iOS downloads the package. The diagnostics below report incoming requests and transfer progress; iOS determines installation success."
         } catch { self.error = error.localizedDescription }
     }
 }
