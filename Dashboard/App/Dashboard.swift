@@ -1,5 +1,6 @@
 import SwiftUI
 import Observation
+import UIKit
 
 @MainActor @Observable final class DashboardStore {
     var api: GitHub?
@@ -10,6 +11,15 @@ import Observation
     var error: String?
     var refreshing = false
     var lastRefresh: Date?
+    // Store-owned state survives card reordering and automatic refresh.
+    var quickRunID: Int64?
+    var quickBusy = false
+    var quickMessage: String?
+    var quickError: String?
+    var quickSession: LocalInstaller?
+    var quickSigned: URL?
+    var quickAttempt: Int?
+    var quickRepoID: Int64?
     @ObservationIgnored private let refreshGate = RefreshGate()
     @ObservationIgnored private let discoveryGate = RefreshGate()
     init() { let token = Vault.read(); if !token.isEmpty { api = GitHub(token:token) } }
@@ -58,6 +68,85 @@ import Observation
                 }
             }
             if self.api === api && self.issues.isEmpty { self.lastRefresh = Date() }
+        }
+    }
+    func clearQuickInstall() {
+        guard !quickBusy else { return }
+        quickSession?.stop()
+        quickSession = nil
+        if let signed = quickSigned { try? FileManager.default.removeItem(at: signed.deletingLastPathComponent()) }
+        quickSigned = nil; quickRunID = nil; quickRepoID = nil; quickAttempt = nil
+        quickMessage = nil; quickError = nil
+    }
+    func quickInstall(_ repo: Repository, _ run: Run) async {
+        guard !quickBusy, let api, run.status == "completed", run.conclusion == "success" else { return }
+        if let previous = quickSession {
+            let status = previous.deliverySnapshot()
+            // Do not interrupt an in-flight delivery to install a different app.
+            guard status.stopped || status.complete else {
+                quickError = "An installation is still awaiting delivery. Use Stop on its run before starting another."
+                return
+            }
+        }
+        clearQuickInstall()
+        quickRunID = run.id; quickRepoID = repo.id; quickAttempt = run.run_attempt ?? 1
+        quickBusy = true; quickMessage = "Checking artifacts…"
+        defer { quickBusy = false }
+        do {
+            let current = try await api.run(repo, run.id)
+            guard current.status == "completed", current.conclusion == "success",
+                  (current.run_attempt ?? 1) == (run.run_attempt ?? 1), self.api === api else {
+                throw APIError.message("This run changed. Refresh and select the successful build again.")
+            }
+            let available = try await api.artifacts(repo, run.id).filter { !$0.expired }
+            let named = available.filter { $0.name.lowercased().contains("ipa") }
+            // Prefer an explicitly named IPA artifact. Never guess between multiple packages.
+            let candidates = named.isEmpty ? available : named
+            guard !candidates.isEmpty else { throw APIError.message("No downloadable artifacts are available for this run.") }
+            guard candidates.count == 1, let artifact = candidates.first else {
+                throw APIError.message("Multiple possible artifacts. Open the run to choose the IPA.")
+            }
+            _ = try SigningVault.identity()
+            guard self.api === api else { throw APIError.message("GitHub account changed.") }
+            quickMessage = "Downloading \(artifact.name)…"
+            let archive = try await api.download(repo, artifact)
+            quickMessage = "Extracting and verifying…"
+            let files = try await Task.detached(priority: .userInitiated) {
+                try ArtifactFiles.unpack(archive, artifact: artifact)
+            }.value
+            // ArtifactFiles creates a unique Exports directory for every download.
+            let temporaryRoot = FileManager.default.temporaryDirectory.appendingPathComponent("Exports", isDirectory: true).standardizedFileURL
+            let extractionRoot = files.first.flatMap { file -> URL? in
+                let prefix = temporaryRoot.path + "/"
+                let path = file.url.standardizedFileURL.path
+                guard path.hasPrefix(prefix), let name = path.dropFirst(prefix.count).split(separator: "/").first,
+                      UUID(uuidString: String(name)) != nil else { return nil }
+                return temporaryRoot.appendingPathComponent(String(name), isDirectory: true)
+            }
+            defer { if let extractionRoot { try? FileManager.default.removeItem(at: extractionRoot) } }
+            let packages = files.filter { $0.url.pathExtension.lowercased() == "ipa" }
+            guard packages.count == 1, let package = packages.first else {
+                throw APIError.message(packages.isEmpty ? "This artifact contains no IPA. Open the run to download its files." : "This artifact contains multiple IPAs. Open the run to choose one.")
+            }
+            guard self.api === api else { throw APIError.message("GitHub account changed.") }
+            quickMessage = "Signing \(package.url.lastPathComponent)…"
+            let signed = try await Task.detached(priority: .userInitiated) {
+                try LocalSigning.sign(package.url)
+            }.value
+            quickSigned = signed
+            guard self.api === api else { throw APIError.message("GitHub account changed.") }
+            quickMessage = "Preparing installation…"
+            let service = try await LocalInstaller.start(ipa: signed, online: LocalInstaller.onlineEnabled)
+            quickSession = service
+            guard self.api === api else { service.stop(); throw APIError.message("GitHub account changed.") }
+            service.markHandoff(method: "dashboard download")
+            let opened = await UIApplication.shared.open(service.installURL)
+            guard opened else { service.stop(); throw APIError.message("iOS declined the installation request. Open the run for manual installation.") }
+            quickMessage = "Installation requested. Confirm in iOS."
+        } catch {
+            quickSession?.stop()
+            quickError = error.localizedDescription
+            quickMessage = nil
         }
     }
     func accept(_ run: Run, for repo: Repository) {
@@ -165,6 +254,20 @@ struct DashboardView: View {
                         }.ghPanel()
                     } else {
                         overview
+                        if let id = store.quickRunID, let repoID = store.quickRepoID,
+                           !store.visible.contains(where: { repo in
+                               guard repo.id == repoID else { return false }
+                               let runs = store.latest[repo.id] ?? []
+                               let active = runs.filter(\.active)
+                               let shown = active.isEmpty ? Array(runs.prefix(1)) : active
+                               return shown.contains { $0.id == id && ($0.run_attempt ?? 1) == store.quickAttempt }
+                           }) {
+                            HStack {
+                                Text(store.quickError ?? store.quickMessage ?? "Installation session").font(.caption).foregroundStyle(GH.muted)
+                                Spacer()
+                                Button("Stop / clear") { store.clearQuickInstall() }.font(.caption).disabled(store.quickBusy)
+                            }.ghCard()
+                        }
                         HStack {
                             GHHeader(title: "Repositories", detail: "\(store.visible.count) pinned")
                             Button { settings = true } label: { Image(systemName: "slider.horizontal.3").frame(width: 32, height: 32) }.accessibilityLabel("Manage repositories")
@@ -223,6 +326,57 @@ struct DashboardView: View {
             }
         }.ghPanel()
     }
+    private func quickDownloadRow(_ repo: Repository, _ run: Run) -> some View {
+        let selected = store.quickRunID == run.id && store.quickRepoID == repo.id && store.quickAttempt == (run.run_attempt ?? 1)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 10) {
+                Button { Task { await store.quickInstall(repo, run) } } label: {
+                    HStack(spacing: 7) {
+                        if selected && store.quickBusy { ProgressView().controlSize(.small).tint(GH.text) }
+                        else { Image(systemName: "arrow.down.circle") }
+                        Text(selected && store.quickBusy ? "Preparing…" : "Download")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(GH.text)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(GH.green.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
+                    .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(GH.green.opacity(0.45), lineWidth: 1).allowsHitTesting(false) }
+                }.buttonStyle(.plain).disabled(store.quickBusy)
+                    .accessibilityLabel("Download and install \(repo.name) run \(run.run_number)")
+                if selected && !store.quickBusy && store.quickSession != nil {
+                    Button { store.clearQuickInstall() } label: {
+                        Image(systemName: "stop.circle").font(.title3).foregroundStyle(GH.muted).frame(width: 44, height: 44)
+                    }.buttonStyle(.plain).accessibilityLabel("Stop installation server")
+                }
+            }
+            if selected {
+                if let error = store.quickError {
+                    Text(error).font(.caption).foregroundStyle(GH.red).fixedSize(horizontal: false, vertical: true)
+                    NavigationLink { RunDetail(repo: repo, initial: run) } label: {
+                        Label("Open artifacts", systemImage: "archivebox").font(.caption.weight(.medium)).foregroundStyle(GH.blue)
+                    }.buttonStyle(.plain)
+                } else if let service = store.quickSession {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        let delivery = service.deliverySnapshot()
+                        VStack(alignment: .leading, spacing: 5) {
+                            if delivery.complete {
+                                Label("Package sent. Check Home Screen.", systemImage: "checkmark.circle").foregroundStyle(GH.green)
+                            } else if delivery.stopped {
+                                Text("Installer stopped. Tap Download to retry.").foregroundStyle(GH.muted)
+                            } else if delivery.sent > 0 {
+                                ProgressView(value: Double(min(delivery.sent, delivery.total)), total: Double(max(1, delivery.total))).tint(GH.green)
+                                Text("Sending \(ByteCountFormatter.string(fromByteCount: Int64(clamping: delivery.sent), countStyle: .file))").foregroundStyle(GH.muted)
+                            } else {
+                                Text(store.quickMessage ?? "Waiting for iOS…").foregroundStyle(GH.muted)
+                            }
+                        }.font(.caption)
+                    }
+                } else if let message = store.quickMessage {
+                    Text(message).font(.caption).foregroundStyle(GH.muted).lineLimit(2)
+                }
+            }
+        }.padding(.horizontal, 14).padding(.bottom, 12)
+    }
     private func repositoryCard(_ repo: Repository) -> some View {
         let runs = store.latest[repo.id] ?? []
         let active = runs.filter(\.active)
@@ -240,6 +394,7 @@ struct DashboardView: View {
             GHRule()
             ForEach(shown) { run in
                 NavigationLink { RunDetail(repo: repo, initial: run) } label: { RunRow(run: run) }.buttonStyle(GHRowStyle())
+                if run.status == "completed" && run.conclusion == "success" { quickDownloadRow(repo, run) }
                 GHRule()
             }
             if let issue = store.issues[repo.id] {

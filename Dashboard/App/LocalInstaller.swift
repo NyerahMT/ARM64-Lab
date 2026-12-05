@@ -25,6 +25,7 @@ final class LocalInstaller: @unchecked Sendable {
     private var receivedBytes: UInt64 = 0
     private var manifestRequests = 0
     private var packageRequests = 0
+    private var fullDeliveryCompleted = false
     @MainActor private static var current: LocalInstaller?
     @MainActor private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
@@ -152,6 +153,11 @@ final class LocalInstaller: @unchecked Sendable {
                  "Manifest requests: \(manifestRequests) · IPA requests: \(packageRequests)",
                  "IPA bytes sent: \(ByteCountFormatter.string(fromByteCount: Int64(clamping: receivedBytes), countStyle: .file))"] + events).joined(separator: "\n")
     }
+    func deliverySnapshot() -> (sent: UInt64, total: UInt64, complete: Bool, stopped: Bool) {
+        let size = (try? FileManager.default.attributesOfItem(atPath: ipa.path)[.size] as? NSNumber)?.uint64Value ?? 0
+        logLock.lock(); defer { logLock.unlock() }
+        return (receivedBytes, size, fullDeliveryCompleted, stopped)
+    }
     private func markStopped() {
         logLock.lock(); stopped = true; logLock.unlock()
         note("Listener stopped")
@@ -160,7 +166,7 @@ final class LocalInstaller: @unchecked Sendable {
         if Self.current === self { Self.stopCurrent() }
     }
     func markHandoff(method: String = "Direct") {
-        logLock.lock(); handedOff = true; manifestRequests = 0; packageRequests = 0; receivedBytes = 0; logLock.unlock()
+        logLock.lock(); handedOff = true; manifestRequests = 0; packageRequests = 0; receivedBytes = 0; fullDeliveryCompleted = false; logLock.unlock()
         note("Requesting iOS installation via \(method)")
     }
     private func recordRequest(package: Bool, method: String) {
@@ -424,12 +430,18 @@ final class LocalInstaller: @unchecked Sendable {
                 guard let self else { try? handle.close(); c.cancel(); return }
                 if let error { self.note("IPA response header failed: \(error.localizedDescription)"); try? handle.close(); c.cancel(); return }
                 if head { try? handle.close(); self.finish(c); return }
-                self.stream(c, handle: handle, remaining: count)
+                self.stream(c, handle: handle, remaining: count, fullPackage: start == 0 && count == total)
             })
         } catch { reply(c, status: "500 Internal Server Error", mime: "text/plain", data: Data()) }
     }
-    private func stream(_ c: NWConnection, handle: FileHandle, remaining: UInt64) {
-        guard remaining > 0 else { try? handle.close(); note("IPA response completed"); finish(c); return }
+    private func stream(_ c: NWConnection, handle: FileHandle, remaining: UInt64, fullPackage: Bool) {
+        guard remaining > 0 else {
+            try? handle.close()
+            logLock.lock()
+            if handedOff && fullPackage { fullDeliveryCompleted = true }
+            logLock.unlock()
+            note("IPA response completed"); finish(c); return
+        }
         do {
             guard let chunk = try handle.read(upToCount: Int(min(remaining, 256 * 1024))), !chunk.isEmpty else { try? handle.close(); c.cancel(); return }
             c.send(content: chunk, completion: .contentProcessed { [weak self] error in
@@ -438,7 +450,7 @@ final class LocalInstaller: @unchecked Sendable {
                 self.logLock.lock()
                 if self.handedOff { self.receivedBytes += UInt64(chunk.count) }
                 self.logLock.unlock()
-                self.stream(c, handle: handle, remaining: remaining - UInt64(chunk.count))
+                self.stream(c, handle: handle, remaining: remaining - UInt64(chunk.count), fullPackage: fullPackage)
             })
         } catch { note("IPA read failed: \(error.localizedDescription)"); try? handle.close(); c.cancel() }
     }

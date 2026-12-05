@@ -62,3 +62,17 @@ Wi-Fi, or force loopback if compatible. No TLS identity is needed in online
 mode. The previous fully local HTTPS mode remains optional. The external
 service can change the manifest on a subsequent request, so use a service you
 trust. Device compatibility and signature acceptance are not guaranteed.
+
+
+## Dashboard quick installation (v0.7.0)
+
+Successful completed runs display a Download action on the home screen.
+The action rechecks the run and its attempt, downloads the unique IPA
+artifact, verifies the archive digest when supplied, extracts and signs on
+device, validates the manifest and requests Apple's native installation
+dialog. It uses the existing configured installation method and credentials.
+No additional app confirmation is presented. The action is intentionally
+ambiguous-artifact safe: when multiple potential packages exist, or the
+artifact contains no IPA, the user is directed to run details. One quick
+installation runs at a time. Inline progress reports server-side delivery,
+not confirmed installation. Use trusted Wi-Fi with online delivery.
