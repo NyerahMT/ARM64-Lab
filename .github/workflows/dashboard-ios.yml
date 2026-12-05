@@ -1,0 +1,43 @@
+name: Dashboard iOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [dashboard-ios]
+    paths: ['Dashboard/**', '.github/workflows/dashboard-ios.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: Dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build unsigned iOS application
+        run: |
+          set -o pipefail
+          xcodebuild -project NyerahDashboard.xcodeproj -scheme NyerahDashboard -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build | tee build.log
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/NyerahDashboard.app Payload/
+          /usr/bin/zip -qry NyerahDashboard.ipa Payload
+          unzip -t NyerahDashboard.ipa
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: NyerahDashboard-ipa
+          path: Dashboard/NyerahDashboard.ipa
+          if-no-files-found: error
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-build-log
+          path: Dashboard/build.log
+          if-no-files-found: ignore
