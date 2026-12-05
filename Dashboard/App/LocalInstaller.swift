@@ -17,6 +17,7 @@ final class LocalInstaller: @unchecked Sendable {
     private let logLock = NSLock()
     private var events: [String] = []
     private var handedOff = false
+    private var stopped = false
     private var receivedBytes: UInt64 = 0
     private var manifestRequests = 0
     private var packageRequests = 0
@@ -33,8 +34,16 @@ final class LocalInstaller: @unchecked Sendable {
     }
     func diagnostics() -> String {
         logLock.lock(); defer { logLock.unlock() }
-        return (["Manifest requests: \(manifestRequests) · IPA requests: \(packageRequests)",
+        return (["Listener: \(stopped ? "Stopped" : "Running")",
+                 "Manifest requests: \(manifestRequests) · IPA requests: \(packageRequests)",
                  "IPA bytes sent: \(ByteCountFormatter.string(fromByteCount: Int64(clamping: receivedBytes), countStyle: .file))"] + events).joined(separator: "\n")
+    }
+    private func markStopped() {
+        logLock.lock(); stopped = true; logLock.unlock()
+        note("Listener stopped")
+    }
+    @MainActor func stop() {
+        if Self.current === self { Self.stopCurrent() }
     }
     func markHandoff() {
         logLock.lock(); handedOff = true; manifestRequests = 0; packageRequests = 0; receivedBytes = 0; logLock.unlock()
@@ -100,21 +109,25 @@ final class LocalInstaller: @unchecked Sendable {
                   signature == Data([0x50, 0x4b, 0x03, 0x04]) else { throw APIError.message("Local HTTPS package range preflight failed.") }
             service.note("System HTTPS trust, manifest and IPA range preflight passed")
             service.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Install signed IPA") {
-                Task { @MainActor in service.note("iOS ended background execution"); LocalInstaller.stopCurrent() }
+                Task { @MainActor in
+                    guard current === service else { return }
+                    service.note("iOS ended background execution")
+                    stopCurrent()
+                }
             }
             service.queue.asyncAfter(deadline: .now() + 600) {
                 Task { @MainActor in if current === service { stopCurrent() } }
             }
             return service
         } catch {
-            stopCurrent()
+            service.stop()
             throw APIError.message("Local installation could not start: \(error.localizedDescription). Confirm the TLS certificate is trusted and valid for 127.0.0.1.")
         }
     }
     @MainActor static func stopCurrent() {
         guard let service = current else { return }
         current = nil
-        service.note("Listener stopped")
+        service.markStopped()
         service.queue.async {
             service.listener.cancel()
             for connection in service.connections.values { connection.cancel() }

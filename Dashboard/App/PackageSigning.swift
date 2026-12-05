@@ -261,20 +261,17 @@ struct PackageSigningView: View {
                             Text(output).font(.system(.caption, design: .monospaced)).foregroundStyle(GH.muted).textSelection(.enabled)
                         }
                         Button("Copy diagnostic log") { UIPasteboard.general.string = installer.diagnostics() }.buttonStyle(GHActionStyle())
-                        Button("Retry iOS handoff") {
-                            Task {
-                                installer.markHandoff()
-                                let opened = await UIApplication.shared.open(installer.installURL)
-                                message = opened ? "Installation requested. Check the diagnostics for incoming requests." : "iOS declined the installation URL."
-                            }
-                        }.buttonStyle(GHActionStyle())
+                        Button("Retry with fresh server") {
+                            Task { await install(restarting: true) }
+                        }.buttonStyle(GHActionStyle()).disabled(busy)
                         Button("Stop local installer") {
-                            LocalInstaller.stopCurrent()
+                            installer.stop()
                             previousDiagnostics = installer.diagnostics()
                             self.installer = nil; message = "Installer stopped."
-                        }.buttonStyle(GHActionStyle())
+                        }.buttonStyle(GHActionStyle()).disabled(busy)
                     }.ghCard()
-                } else if !previousDiagnostics.isEmpty {
+                }
+                if !previousDiagnostics.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         GHHeader(title: "Previous installation")
                         Text(previousDiagnostics).font(.system(.caption, design: .monospaced)).foregroundStyle(GH.muted).textSelection(.enabled)
@@ -295,17 +292,23 @@ struct PackageSigningView: View {
         do { signed = try await Task.detached(priority: .userInitiated) { try LocalSigning.sign(ipa) }.value }
         catch { self.error = error.localizedDescription }
     }
-    @MainActor private func install() async {
-        guard let signed else { return }
+    @MainActor private func install(restarting: Bool = false) async {
+        guard let signed, !busy else { return }
         error = nil; busy = true
         defer { busy = false }
+        if restarting, let previous = installer {
+            previous.stop()
+            previousDiagnostics = previous.diagnostics()
+            installer = nil
+        }
+        message = "Starting a fresh HTTPS listener and checking both endpoints…"
         do {
             let service = try await LocalInstaller.start(ipa: signed)
             installer = service
             service.markHandoff()
             let opened = await UIApplication.shared.open(service.installURL)
-            if !opened { LocalInstaller.stopCurrent(); installer = nil; throw APIError.message("iOS declined the installation URL. You can still export the signed IPA.") }
+            if !opened { service.stop(); previousDiagnostics = service.diagnostics(); installer = nil; throw APIError.message("iOS declined the installation URL. You can still export the signed IPA.") }
             message = "Installation requested. Stay here while iOS downloads the package. The diagnostics below report incoming requests and transfer progress; iOS determines installation success."
-        } catch { self.error = error.localizedDescription }
+        } catch { self.error = error.localizedDescription; message = "Installation did not start. The signed IPA is still available for export." }
     }
 }
