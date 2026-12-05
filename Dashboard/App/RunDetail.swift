@@ -206,7 +206,15 @@ struct ExportSheet: View {
                             if ["png","jpg","jpeg","heic"].contains(file.url.pathExtension.lowercased()), let image = UIImage(contentsOfFile: file.url.path) {
                                 Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 250).frame(maxWidth: .infinity).clipShape(RoundedRectangle(cornerRadius: 8))
                             }
-                            ShareLink(item: file.url) { Label("Save or open file", systemImage: "square.and.arrow.up") }.buttonStyle(GHActionStyle(prominent: true))
+                            if file.url.pathExtension.lowercased() == "ipa" {
+                                NavigationLink { PackageSigningView(ipa: file.url) } label: {
+                                    Label("Sign & install", systemImage: "checkmark.shield")
+                                        .font(.subheadline.weight(.semibold)).foregroundStyle(Color.white)
+                                        .frame(maxWidth: .infinity, minHeight: 44)
+                                        .background(Color(red: 35/255, green: 134/255, blue: 54/255), in: RoundedRectangle(cornerRadius: 8))
+                                }.buttonStyle(.plain)
+                            }
+                            ShareLink(item: file.url) { Label("Save or open original file", systemImage: "square.and.arrow.up") }.buttonStyle(GHActionStyle())
                         }.ghCard()
                     }
                 }.ghScreen()

@@ -234,6 +234,17 @@ struct SettingsView: View {
                     GHHeader(title: "GitHub account")
                     account
                     if let error { GHNotice(message: error) }
+                    GHHeader(title: "IPA signing")
+                    NavigationLink { SigningSettings() } label: {
+                        HStack(spacing: 12) {
+                            GHIconTile(icon: "checkmark.shield", color: GH.green)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Signing & installation").font(.subheadline.weight(.semibold)).foregroundStyle(GH.text)
+                                Text("Certificates, profiles and local installer").font(.caption).foregroundStyle(GH.muted)
+                            }
+                            Spacer(); GHChevron()
+                        }.padding(14)
+                    }.buttonStyle(GHRowStyle()).ghPanel()
                     GHHeader(title: "Pinned repositories", detail: "\(store.pinned.count) selected")
                     GHSearch(query: $search, prompt: "Find repositories")
                     if filtered.isEmpty { GHEmpty(icon: "book.closed", title: "No repositories", message: store.api == nil ? "Connect your GitHub account first." : "No matching accessible repositories.").ghPanel() }

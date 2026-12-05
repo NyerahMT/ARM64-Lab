@@ -6,6 +6,9 @@ packages:
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git
     from: 0.9.19
+  RorkSign:
+    url: https://github.com/rorkai/rork-sign.git
+    revision: 3afffc807c7d4174e5da6d6a2bb217909d89cf1e
 targets:
   NyerahDashboard:
     type: application
@@ -13,6 +16,8 @@ targets:
     sources: [App]
     dependencies:
       - package: ZIPFoundation
+      - package: RorkSign
+        product: RorkSign
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nyerahworks.dashboard
@@ -22,7 +27,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: NyerahWorks
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         TARGETED_DEVICE_FAMILY: 1
-        MARKETING_VERSION: 0.3.0
-        CURRENT_PROJECT_VERSION: 3
+        MARKETING_VERSION: 0.4.0
+        CURRENT_PROJECT_VERSION: 4
     scheme:
       gatherCoverageData: false

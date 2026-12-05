@@ -1,0 +1,244 @@
+import SwiftUI
+import Security
+import UniformTypeIdentifiers
+import ZIPFoundation
+import RorkSign
+
+enum SigningVault {
+    private static func query(_ key: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.nyerahworks.dashboard.signing",
+         kSecAttrAccount as String: key]
+    }
+    static func read(_ key: String) -> Data? {
+        var q = query(key)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess else { return nil }
+        return item as? Data
+    }
+    static func write(_ key: String, _ data: Data) throws {
+        let q = query(key)
+        let status = SecItemUpdate(q as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound else { throw APIError.message("Keychain error \(status)") }
+        var attributes = q
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let added = SecItemAdd(attributes as CFDictionary, nil)
+        guard added == errSecSuccess else { throw APIError.message("Keychain error \(added)") }
+    }
+    static func remove(_ key: String) { SecItemDelete(query(key) as CFDictionary) }
+    static func identity() throws -> (Data, Data, String) {
+        guard let key = read("p12"), let profile = read("profile"), let secret = read("password"),
+              let password = String(data: secret, encoding: .utf8) else {
+            throw APIError.message("Import your signing certificate, profile and password in Settings.")
+        }
+        return (key, profile, password)
+    }
+    static func validate() throws -> String {
+        let (key, profile, password) = try identity()
+        return try RorkSigner.validatedTeamIdentifier(provisioningProfileData: profile, credentialData: key, password: password)
+    }
+}
+struct IPAMetadata {
+    let identifier: String
+    let version: String
+    let title: String
+    static func read(_ url: URL) throws -> IPAMetadata {
+        let archive = try Archive(url: url, accessMode: .read)
+        guard let entry = archive.first(where: { item in
+            let pieces = item.path.split(separator: "/")
+            return pieces.count == 3 && pieces[0] == "Payload" && pieces[1].hasSuffix(".app") && pieces[2] == "Info.plist" && item.type == .file
+        }), entry.uncompressedSize < 4 * 1024 * 1024 else { throw APIError.message("No valid root application Info.plist found.") }
+        var bytes = Data()
+        _ = try archive.extract(entry) { bytes.append($0) }
+        guard let info = try PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+              let id = info["CFBundleIdentifier"] as? String, !id.isEmpty else { throw APIError.message("Missing application identifier.") }
+        return IPAMetadata(identifier: id, version: info["CFBundleVersion"] as? String ?? "1", title: info["CFBundleDisplayName"] as? String ?? info["CFBundleName"] as? String ?? id)
+    }
+}
+enum LocalSigning {
+    static func sign(_ ipa: URL) throws -> URL {
+        let (key, profile, password) = try SigningVault.identity()
+        _ = try RorkSigner.validatedTeamIdentifier(provisioningProfileData: profile, credentialData: key, password: password)
+        let original = try IPAMetadata.read(ipa)
+        let decoded = try RorkSigner.decodeProvisioningProfile(profile)
+        guard let allowed = decoded.authorizedBundleIdentifier,
+              allowed == original.identifier || (allowed.hasSuffix("*") && original.identifier.hasPrefix(String(allowed.dropLast()))) else {
+            throw APIError.message("This profile does not authorize \(original.identifier). Import a compatible profile. The bundle identifier will not be changed.")
+        }
+        let identity = try SigningIdentity(pkcs12Data: key, password: password)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Signed/\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        let output = root.appendingPathComponent(ipa.deletingPathExtension().lastPathComponent + "-signed.ipa")
+        do {
+            _ = try RorkSigner.signIPA(at: ipa, outputURL: output, identity: identity,
+                options: AppSigningOptions(bundleIdentifier: original.identifier, rootProvisioningProfile: profile))
+            let result = try IPAMetadata.read(output)
+            guard result.identifier == original.identifier else { throw APIError.message("Signed bundle identifier differs from original.") }
+            return output
+        } catch {
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+}
+struct SigningSettings: View {
+    enum ImportKind: String, Identifiable {
+        case p12, profile, tls
+        var id: String { rawValue }
+    }
+    @State private var pending: ImportKind?
+    @State private var importing = false
+    @State private var password = ""
+    @State private var tlsPassword = ""
+    @State private var message: String?
+    @State private var team: String?
+    @State private var revision = 0
+    @State private var failure = false
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                GHPageTitle(title: "Signing", subtitle: "Your certificates and private keys stay on this device.")
+                GHHeader(title: "Apple signing identity")
+                VStack(alignment: .leading, spacing: 14) {
+                    importRow("Signing certificate (.p12)", key: "p12", kind: .p12)
+                    GHRule()
+                    importRow("Provisioning profile", key: "profile", kind: .profile)
+                    SecureField("Certificate password", text: $password).ghField()
+                    Button("Save password and validate") {
+                        do {
+                            try SigningVault.write("password", Data(password.utf8)); password = ""
+                            team = try SigningVault.validate()
+                            message = "Signing identity matches profile."; failure = false
+                        } catch { message = error.localizedDescription; failure = true; team = nil }
+                    }.buttonStyle(GHActionStyle(prominent: true))
+                    if let team { Label("Team \(team)", systemImage: "checkmark.shield").font(.subheadline).foregroundStyle(GH.green) }
+                    Button("Remove signing credentials", role: .destructive) {
+                        ["p12", "profile", "password"].forEach(SigningVault.remove)
+                        team = nil; message = nil; revision += 1
+                    }.buttonStyle(GHActionStyle(destructive: true))
+                }.ghCard()
+                GHHeader(title: "Local HTTPS installation")
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Installation requires a separate trusted TLS server identity for 127.0.0.1. Import your own TLS PKCS#12 and install its CA in iOS trust settings. Do not reuse the Apple signing certificate.").font(.footnote).foregroundStyle(GH.muted)
+                    importRow("TLS server identity (.p12)", key: "tls", kind: .tls)
+                    SecureField("TLS identity password", text: $tlsPassword).ghField()
+                    Button("Save TLS password") {
+                        do {
+                            guard let tls = SigningVault.read("tls") else { throw APIError.message("Import a TLS identity first.") }
+                            _ = try LocalInstaller.tlsIdentity(data: tls, password: tlsPassword)
+                            try SigningVault.write("tlsPassword", Data(tlsPassword.utf8)); tlsPassword = ""
+                            message = "TLS identity imported. iOS trust still needs verification."; failure = false
+                        } catch { message = error.localizedDescription; failure = true }
+                    }.buttonStyle(GHActionStyle())
+                    Button("Remove TLS identity", role: .destructive) {
+                        SigningVault.remove("tls"); SigningVault.remove("tlsPassword"); revision += 1
+                    }.buttonStyle(GHActionStyle(destructive: true))
+                }.ghCard()
+                if let message {
+                    if failure { GHNotice(message: message) }
+                    else { Label(message, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(GH.green).ghCard() }
+                }
+            }.ghScreen()
+        }.background(GH.canvas).ghNavigation().navigationTitle("Signing & installation").navigationBarTitleDisplayMode(.inline)
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+                do {
+                    guard let url = try result.get().first, let kind = pending else { return }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let data = try Data(contentsOf: url)
+                    guard !data.isEmpty, data.count <= 10 * 1024 * 1024 else { throw APIError.message("Invalid credential file size.") }
+                    let ext = url.pathExtension.lowercased()
+                    guard kind == .profile ? ext == "mobileprovision" : ["p12", "pfx"].contains(ext) else { throw APIError.message("Wrong file type for this credential.") }
+                    try SigningVault.write(kind.rawValue, data)
+                    team = nil; message = "Imported \(url.lastPathComponent)"; failure = false; revision += 1
+                } catch { message = error.localizedDescription; failure = true }
+                pending = nil
+            }
+            .task { team = try? SigningVault.validate() }
+    }
+    private func importRow(_ title: String, key: String, kind: ImportKind) -> some View {
+        let present = SigningVault.read(key) != nil
+        return Button {
+            pending = kind; importing = true
+        } label: {
+            HStack {
+                Text(title).foregroundStyle(GH.text)
+                Spacer()
+                Label(present ? "Replace" : "Import", systemImage: present ? "checkmark.circle" : "arrow.down.doc")
+                    .foregroundStyle(present ? GH.green : GH.blue)
+            }.font(.subheadline).frame(minHeight: 44).id(revision)
+        }.buttonStyle(.plain)
+    }
+}
+struct PackageSigningView: View {
+    let ipa: URL
+    @State private var metadata: IPAMetadata?
+    @State private var signed: URL?
+    @State private var busy = false
+    @State private var error: String?
+    @State private var message: String?
+    @State private var installer: LocalInstaller?
+    @State private var confirm = false
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                GHPageTitle(title: "Sign & install", subtitle: ipa.lastPathComponent)
+                if let metadata {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(metadata.title, systemImage: "iphone").font(.headline)
+                        Text(metadata.identifier).font(.caption.monospaced()).foregroundStyle(GH.muted)
+                        Text("Build \(metadata.version)").font(.caption).foregroundStyle(GH.muted)
+                        GHRule()
+                        Text("The existing bundle identifier is preserved. Compatible installations update in place; existing app data is not intentionally deleted.").font(.footnote).foregroundStyle(GH.muted)
+                    }.ghCard()
+                }
+                NavigationLink { SigningSettings() } label: {
+                    HStack { GHIconTile(icon: "checkmark.shield", color: GH.green); Text("Signing credentials").foregroundStyle(GH.text); Spacer(); GHChevron() }.padding(14)
+                }.buttonStyle(GHRowStyle()).ghPanel()
+                Button {
+                    Task { await sign() }
+                } label: {
+                    if busy { ProgressView().tint(.white) } else { Label(signed == nil ? "Sign IPA" : "Sign again", systemImage: "signature") }
+                }.buttonStyle(GHActionStyle(prominent: true)).disabled(busy || metadata == nil || installer != nil)
+                if let signed {
+                    Label("Signed package ready", systemImage: "checkmark.circle.fill").foregroundStyle(GH.green).font(.subheadline)
+                    Button { confirm = true } label: { Label("Install / update", systemImage: "arrow.down.app") }
+                        .buttonStyle(GHActionStyle(prominent: true)).disabled(busy || installer != nil)
+                    ShareLink(item: signed) { Label("Export signed IPA", systemImage: "square.and.arrow.up") }.buttonStyle(GHActionStyle())
+                }
+                if let message { Text(message).font(.footnote).foregroundStyle(GH.muted).ghCard() }
+                if let error { GHNotice(message: error) }
+                if installer != nil {
+                    Button("Stop local installer") { LocalInstaller.stopCurrent(); installer = nil; message = "Installer stopped." }.buttonStyle(GHActionStyle())
+                }
+            }.ghScreen()
+        }.background(GH.canvas).ghNavigation().navigationTitle("Package").navigationBarTitleDisplayMode(.inline)
+            .task { do { metadata = try IPAMetadata.read(ipa) } catch { self.error = error.localizedDescription } }
+            .confirmationDialog("Install this signed package?", isPresented: $confirm, titleVisibility: .visible) {
+                Button("Install / update") { Task { await install() } }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("iOS checks the signature and provisioning profile. Keep the dashboard open until the installation finishes.") }
+    }
+    @MainActor private func sign() async {
+        busy = true; error = nil; message = nil; signed = nil
+        defer { busy = false }
+        do { signed = try await Task.detached(priority: .userInitiated) { try LocalSigning.sign(ipa) }.value }
+        catch { self.error = error.localizedDescription }
+    }
+    @MainActor private func install() async {
+        guard let signed else { return }
+        error = nil; busy = true
+        defer { busy = false }
+        do {
+            let service = try await LocalInstaller.start(ipa: signed)
+            installer = service
+            let opened = await UIApplication.shared.open(service.installURL)
+            if !opened { LocalInstaller.stopCurrent(); installer = nil; throw APIError.message("iOS declined the installation URL. You can still export the signed IPA.") }
+            message = "Installation requested. iOS controls the result; return to the Home Screen to confirm. The dashboard cannot enumerate or delete installed apps."
+        } catch { self.error = error.localizedDescription }
+    }
+}
