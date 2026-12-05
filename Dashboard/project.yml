@@ -14,6 +14,14 @@ targets:
     type: application
     platform: iOS
     sources: [App]
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: NyerahWorks
+        UILaunchScreen: {}
+        NSLocalNetworkUsageDescription: Serve a selected signed app to the iOS installer on your private Wi-Fi network.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
     dependencies:
       - package: ZIPFoundation
       - package: RorkSign
@@ -26,8 +34,9 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: NyerahWorks
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Serve a selected signed app to the iOS installer on your private Wi-Fi network."
         TARGETED_DEVICE_FAMILY: 1
-        MARKETING_VERSION: 0.5.3
-        CURRENT_PROJECT_VERSION: 8
+        MARKETING_VERSION: 0.6.0
+        CURRENT_PROJECT_VERSION: 9
     scheme:
       gatherCoverageData: false

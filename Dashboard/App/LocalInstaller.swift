@@ -11,6 +11,8 @@ final class LocalInstaller: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.nyerahworks.ota")
     private let ipa: URL
     private let hostname: String
+    private let online: Bool
+    private var remoteManifest: URL?
     private let metadata: IPAMetadata
     private let nonce = UUID().uuidString
     private var port: UInt16 = 0
@@ -26,7 +28,76 @@ final class LocalInstaller: @unchecked Sendable {
     @MainActor private static var current: LocalInstaller?
     @MainActor private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
+    static let onlineKey = "onlineInstallerEnabled"
+    static let onlineLoopbackKey = "onlineInstallerLoopback"
+    static let manifestServerKey = "onlineManifestServer"
+    static var onlineEnabled: Bool { UserDefaults.standard.object(forKey: onlineKey) as? Bool ?? true }
+    static var onlineLoopback: Bool { UserDefaults.standard.bool(forKey: onlineLoopbackKey) }
+    static var manifestServer: String { UserDefaults.standard.string(forKey: manifestServerKey) ?? "https://api.palera.in" }
     static let hostnameKey = "localInstallerHostname"
+
+    static func validatedManifestServer(_ input: String) throws -> URL {
+        guard var parts = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
+              parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              parts.path.isEmpty || parts.path == "/" || parts.path == "/genPlist" else {
+            throw APIError.message("Use an HTTPS server origin or its /genPlist endpoint.")
+        }
+        parts.path = "/genPlist"
+        guard let url = parts.url else { throw APIError.message("Invalid manifest server URL.") }
+        return url
+    }
+    private static func wifiIPv4() -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(first) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            let info = entry.pointee
+            if let address = info.ifa_addr,
+               String(cString: info.ifa_name) == "en0",
+               address.pointee.sa_family == UInt8(AF_INET),
+               (info.ifa_flags & UInt32(IFF_UP)) != 0 {
+                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(address, socklen_t(address.pointee.sa_len), &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: buffer)
+                    let octets = ip.split(separator: ".").compactMap { UInt8($0) }
+                    // Restrict unencrypted delivery to private Wi-Fi, not cellular or publicly routed interfaces.
+                    if octets.count == 4 && (octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1])) || (octets[0] == 192 && octets[1] == 168)) { return ip }
+                }
+            }
+            cursor = info.ifa_next
+        }
+        return nil
+    }
+    private func onlineManifestURL() throws -> URL {
+        let base = try Self.validatedManifestServer(Self.manifestServer)
+        guard var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw APIError.message("Invalid manifest endpoint.") }
+        parts.queryItems = [
+            URLQueryItem(name: "bundleid", value: metadata.identifier),
+            URLQueryItem(name: "name", value: metadata.title),
+            URLQueryItem(name: "version", value: metadata.version),
+            URLQueryItem(name: "fetchurl", value: packageURL.absoluteString)
+        ]
+        guard let url = parts.url else { throw APIError.message("Unable to encode manifest request.") }
+        return url
+    }
+    private func validateOnlineManifest(_ bytes: Data) throws {
+        guard bytes.count <= 128 * 1024,
+              let root = try PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+              let items = root["items"] as? [[String: Any]], items.count == 1,
+              let item = items.first,
+              let assets = item["assets"] as? [[String: Any]], assets.count == 1,
+              let asset = assets.first, asset["kind"] as? String == "software-package",
+              asset["url"] as? String == packageURL.absoluteString,
+              let values = item["metadata"] as? [String: Any],
+              values["bundle-identifier"] as? String == metadata.identifier,
+              values["bundle-version"] as? String == metadata.version,
+              values["kind"] as? String == "software",
+              values["title"] as? String == metadata.title else {
+            throw APIError.message("Manifest service returned unexpected metadata or a different package URL. Installation stopped.")
+        }
+    }
     static var configuredHostname: String {
         UserDefaults.standard.string(forKey: hostnameKey) ?? "127.0.0.1"
     }
@@ -62,11 +133,11 @@ final class LocalInstaller: @unchecked Sendable {
     }
     private func endpoint(_ file: String) -> URL {
         var parts = URLComponents()
-        parts.scheme = "https"; parts.host = hostname; parts.port = Int(port)
+        parts.scheme = online ? "http" : "https"; parts.host = hostname; parts.port = Int(port)
         parts.path = "/\(nonce)/\(file)"
         return parts.url!
     }
-    var manifestURL: URL { endpoint("manifest.plist") }
+    var manifestURL: URL { remoteManifest ?? endpoint("manifest.plist") }
     var packageURL: URL { endpoint("app.ipa") }
     var landingURL: URL { endpoint("install.html") }
     private func note(_ message: String) {
@@ -77,7 +148,7 @@ final class LocalInstaller: @unchecked Sendable {
     }
     func diagnostics() -> String {
         logLock.lock(); defer { logLock.unlock() }
-        return (["Listener: \(stopped ? "Stopped" : "Running")", "HTTPS hostname: \(hostname)",
+        return (["Listener: \(stopped ? "Stopped" : "Running")", "Delivery: \(online ? "Online manifest / local HTTP" : "Local HTTPS")", "Package host: \(hostname)",
                  "Manifest requests: \(manifestRequests) · IPA requests: \(packageRequests)",
                  "IPA bytes sent: \(ByteCountFormatter.string(fromByteCount: Int64(clamping: receivedBytes), countStyle: .file))"] + events).joined(separator: "\n")
     }
@@ -126,49 +197,68 @@ final class LocalInstaller: @unchecked Sendable {
         }
         return value as! SecIdentity
     }
-    private init(ipa: URL, identity: SecIdentity, hostname: String) throws {
+    private init(ipa: URL, identity: SecIdentity?, hostname: String, online: Bool) throws {
         self.ipa = ipa
         self.hostname = hostname
+        self.online = online
         metadata = try IPAMetadata.read(ipa)
-        let tls = NWProtocolTLS.Options()
-        guard let local = sec_identity_create(identity) else { throw APIError.message("Cannot create TLS identity.") }
-        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, local)
-        let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
-        params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host("127.0.0.1"), port: .any)
+        let params: NWParameters
+        if let identity {
+            let tls = NWProtocolTLS.Options()
+            guard let local = sec_identity_create(identity) else { throw APIError.message("Cannot create TLS identity.") }
+            sec_protocol_options_set_local_identity(tls.securityProtocolOptions, local)
+            params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        } else {
+            params = NWParameters.tcp
+        }
+        params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(online ? hostname : "127.0.0.1"), port: .any)
         listener = try NWListener(using: params)
     }
-    @MainActor static func start(ipa: URL) async throws -> LocalInstaller {
+    @MainActor static func start(ipa: URL, online: Bool = false) async throws -> LocalInstaller {
         guard current == nil else { throw APIError.message("Stop the previous local installer first.") }
-        guard let data = SigningVault.read("tls"), let secret = SigningVault.read("tlsPassword"),
-              let password = String(data: secret, encoding: .utf8) else {
-            throw APIError.message("Configure the local HTTPS identity in Signing & installation settings first.")
+        let hostname: String
+        let identity: SecIdentity?
+        if online {
+            _ = try validatedManifestServer(manifestServer)
+            hostname = onlineLoopback ? "127.0.0.1" : (wifiIPv4() ?? "127.0.0.1")
+            identity = nil
+        } else {
+            guard let data = SigningVault.read("tls"), let secret = SigningVault.read("tlsPassword"),
+                  let password = String(data: secret, encoding: .utf8) else {
+                throw APIError.message("Configure the local HTTPS identity in Signing & installation settings first.")
+            }
+            hostname = try validatedHostname(configuredHostname)
+            try await Task.detached(priority: .userInitiated) { try verifyLoopback(hostname) }.value
+            identity = try tlsIdentity(data: data, password: password)
         }
-        let hostname = try validatedHostname(configuredHostname)
-        try await Task.detached(priority: .userInitiated) { try verifyLoopback(hostname) }.value
-        guard current == nil else { throw APIError.message("Another installer started during hostname validation.") }
-        let service = try LocalInstaller(ipa: ipa, identity: tlsIdentity(data: data, password: password), hostname: hostname)
+        guard current == nil else { throw APIError.message("Another installer started during validation.") }
+        let service = try LocalInstaller(ipa: ipa, identity: identity, hostname: hostname, online: online)
         current = service
         do {
             try await service.listen()
-            // Test real system trust, not a custom certificate-validation bypass.
             let session = URLSession(configuration: .ephemeral, delegate: LocalPreflightRedirectGuard(), delegateQueue: nil)
             defer { session.finishTasksAndInvalidate() }
-            var request = URLRequest(url: service.manifestURL)
-            request.timeoutInterval = 10
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            let (manifestBytes, response) = try await session.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let plist = try PropertyListSerialization.propertyList(from: manifestBytes, format: nil) as? [String: Any],
-                  let items = plist["items"] as? [[String: Any]], !items.isEmpty else { throw APIError.message("Local HTTPS manifest preflight failed.") }
             var probe = URLRequest(url: service.packageURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
             probe.setValue("bytes=0-3", forHTTPHeaderField: "Range")
             let (signature, packageResponse) = try await session.data(for: probe)
             guard (packageResponse as? HTTPURLResponse)?.statusCode == 206,
-                  signature == Data([0x50, 0x4b, 0x03, 0x04]) else { throw APIError.message("Local HTTPS package range preflight failed.") }
+                  signature == Data([0x50, 0x4b, 0x03, 0x04]) else { throw APIError.message("Local package range preflight failed.") }
+            service.note("Local IPA range preflight passed")
+            if online { service.remoteManifest = try service.onlineManifestURL() }
+            let request = URLRequest(url: service.manifestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            let (manifestBytes, response) = try await session.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw APIError.message("Manifest server returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0).") }
+            if online {
+                try service.validateOnlineManifest(manifestBytes)
+                service.note("Remote HTTPS manifest verified; package URL and metadata match")
+            } else {
+                guard let plist = try PropertyListSerialization.propertyList(from: manifestBytes, format: nil) as? [String: Any],
+                      let items = plist["items"] as? [[String: Any]], !items.isEmpty else { throw APIError.message("Local HTTPS manifest preflight failed.") }
+            }
             let landing = URLRequest(url: service.landingURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
             let (page, landingResponse) = try await session.data(for: landing)
             guard (landingResponse as? HTTPURLResponse)?.statusCode == 200, page == service.landingPage else { throw APIError.message("Local installation page preflight failed.") }
-            service.note("HTTPS trust, manifest, IPA range and installation page preflight passed for \(hostname)")
+            service.note("Manifest and installation page preflight passed")
             service.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Install signed IPA") {
                 Task { @MainActor in
                     guard current === service else { return }
@@ -176,13 +266,14 @@ final class LocalInstaller: @unchecked Sendable {
                     stopCurrent()
                 }
             }
-            service.queue.asyncAfter(deadline: .now() + 600) {
+            service.queue.asyncAfter(deadline: .now() + (online ? 180 : 600)) {
                 Task { @MainActor in if current === service { stopCurrent() } }
             }
             return service
         } catch {
             service.stop()
-            throw APIError.message("Local installation could not start: \(error.localizedDescription). Confirm the TLS certificate is trusted and covers \(hostname) in its subject alternative names.")
+            let advice = online ? "Check Wi-Fi, local network permission and the manifest service. The signed file is still available." : "Confirm TLS trust and that the certificate covers \(hostname)."
+            throw APIError.message("Installation preflight failed: \(error.localizedDescription). \(advice)")
         }
     }
     @MainActor static func stopCurrent() {
@@ -213,7 +304,7 @@ final class LocalInstaller: @unchecked Sendable {
                         do {
                             guard let port = self.listener.port?.rawValue else { throw APIError.message("Missing local port.") }
                             self.port = port
-                            self.note("Loopback HTTPS listener ready on port \(port), hostname \(self.hostname)")
+                            self.note("\(self.online ? "Local HTTP" : "Loopback HTTPS") listener ready on port \(port), host \(self.hostname)")
                             let packageURL = self.packageURL.absoluteString
                             let item: [String: Any] = [
                                 "assets": [["kind": "software-package", "url": packageURL]],
@@ -234,7 +325,7 @@ final class LocalInstaller: @unchecked Sendable {
                     self.connections[id] = connection
                     connection.stateUpdateHandler = { [weak self] state in
                         switch state {
-                        case .ready: self?.note("TLS connection ready")
+                        case .ready: if let self { self.note(self.online ? "HTTP connection ready" : "TLS connection ready") }
                         case .failed(let error):
                             self?.note("Connection failed: \(error.localizedDescription)")
                             self?.connections.removeValue(forKey: id)
@@ -274,7 +365,7 @@ final class LocalInstaller: @unchecked Sendable {
         }
         let head = first[0] == "HEAD"
         let path = String(first[1])
-        if path == "/\(nonce)/manifest.plist" {
+        if !online && path == "/\(nonce)/manifest.plist" {
             recordRequest(package: false, method: String(first[0]))
             reply(c, status: "200 OK", mime: "text/xml", data: manifest, head: head)
         } else if path == "/\(nonce)/install.html" {

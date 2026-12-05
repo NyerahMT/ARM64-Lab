@@ -38,3 +38,27 @@ If both handoff methods still show zero post-handoff manifest requests,
 fully local OTA installation remains unsupported or blocked on this device.
 Export the signed IPA or use a conventional, trusted HTTPS deployment server
 that you control. No upload to a third-party installer is implemented.
+
+
+## Online manifest installation (v0.6.0)
+
+The default now uses the public GET /genPlist protocol documented by
+https://github.com/palera1n/plistworker (bundleid, name, version, fetchurl).
+The Swift implementation is independent of Feather's GPL source; no Feather
+code or dependency is incorporated. Default endpoint https://api.palera.in
+is configurable. Third-party client permission/availability is not guaranteed.
+Before iOS handoff the client checks the remote plist exactly matches the
+selected IPA URL, app name, bundle ID and build version; redirects are refused.
+The remote service receives only these metadata and the temporary package URL;
+it does not receive the IPA or signing credentials. iOS fetches the manifest
+again at install time, and independently verifies signatures and provisioning.
+
+The temporary HTTP listener binds only to the phone's RFC1918 Wi-Fi IPv4 address
+or loopback (if forced or no private Wi-Fi address is present). The URL includes
+a random nonce. It serves the selected signed IPA and local installation page
+only, expires after three minutes or iOS background expiration, and can be
+stopped manually. HTTP does not encrypt the package on the LAN; use trusted
+Wi-Fi, or force loopback if compatible. No TLS identity is needed in online
+mode. The previous fully local HTTPS mode remains optional. The external
+service can change the manifest on a subsequent request, so use a service you
+trust. Device compatibility and signature acceptance are not guaranteed.

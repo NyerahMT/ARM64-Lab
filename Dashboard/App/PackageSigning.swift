@@ -96,6 +96,9 @@ struct SigningSettings: View {
     @State private var password = ""
     @State private var tlsPassword = ""
     @State private var installerHostname = LocalInstaller.configuredHostname
+    @State private var onlineEnabled = LocalInstaller.onlineEnabled
+    @State private var onlineLoopback = LocalInstaller.onlineLoopback
+    @State private var manifestServer = LocalInstaller.manifestServer
     @State private var message: String?
     @State private var team: String?
     @State private var revision = 0
@@ -123,7 +126,26 @@ struct SigningSettings: View {
                         team = nil; message = nil; revision += 1
                     }.buttonStyle(GHActionStyle(destructive: true))
                 }.ghCard()
-                GHHeader(title: "Local HTTPS installation")
+                GHHeader(title: "Online installation")
+                VStack(alignment: .leading, spacing: 14) {
+                    Toggle("Use online manifest (recommended)", isOn: $onlineEnabled)
+                        .tint(GH.green).onChange(of: onlineEnabled) { _, value in UserDefaults.standard.set(value, forKey: LocalInstaller.onlineKey) }
+                    Text("Compatible with the Feather-style manifest protocol. Signing stays on-device; the HTTPS service receives the app name, bundle ID, build version and temporary local package URL. No certificate, token or IPA is uploaded.").font(.footnote).foregroundStyle(GH.muted)
+                    TextField("https://api.palera.in", text: $manifestServer)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).ghField()
+                    Button("Save manifest server") {
+                        do {
+                            let url = try LocalInstaller.validatedManifestServer(manifestServer)
+                            manifestServer = url.absoluteString
+                            UserDefaults.standard.set(manifestServer, forKey: LocalInstaller.manifestServerKey)
+                            message = "Manifest server saved."; failure = false
+                        } catch { message = error.localizedDescription; failure = true }
+                    }.buttonStyle(GHActionStyle())
+                    Toggle("Force loopback instead of Wi-Fi address", isOn: $onlineLoopback)
+                        .tint(GH.blue).onChange(of: onlineLoopback) { _, value in UserDefaults.standard.set(value, forKey: LocalInstaller.onlineLoopbackKey) }
+                    Text("Wi-Fi mode serves only the selected IPA over unencrypted HTTP on your private network for up to three minutes. Use trusted Wi-Fi. Loopback restricts access to this phone but may not work on all iOS versions.").font(.caption).foregroundStyle(GH.muted)
+                }.ghCard()
+                GHHeader(title: "Local HTTPS installation (optional)")
                 VStack(alignment: .leading, spacing: 14) {
                     Text("The IPA stays on your phone. Use the existing IP address, localhost, or your own hostname resolving only to loopback. The TLS identity must cover the selected address or hostname.").font(.footnote).foregroundStyle(GH.muted)
                     Text("Installer hostname").font(.subheadline.weight(.semibold))
@@ -273,6 +295,7 @@ struct PackageSigningView: View {
                 if let installer {
                     VStack(alignment: .leading, spacing: 12) {
                         GHHeader(title: "Installation diagnostics")
+                        if LocalInstaller.onlineEnabled { Text("Online manifests are fetched remotely; local IPA requests and bytes sent are the relevant counters.").font(.caption).foregroundStyle(GH.muted) }
                         TimelineView(.periodic(from: .now, by: 1)) { _ in
                             let output = installer.diagnostics()
                             Text(output).font(.system(.caption, design: .monospaced)).foregroundStyle(GH.muted).textSelection(.enabled)
@@ -305,10 +328,12 @@ struct PackageSigningView: View {
                 if let browserURL { InstallerBrowser(url: browserURL).ignoresSafeArea() }
             }
             .confirmationDialog("Install this signed package?", isPresented: $confirm, titleVisibility: .visible) {
-                Button("Install / update") { Task { await install() } }
+                Button(LocalInstaller.onlineEnabled ? "Install using online manifest" : "Install using local HTTPS") { Task { await install() } }
                 Button("Open browser install link") { Task { await install(browser: true) } }
                 Button("Cancel", role: .cancel) {}
-            } message: { Text("iOS checks the signature and provisioning profile. Keep the dashboard open until the installation finishes.") }
+            } message: {
+                Text(LocalInstaller.onlineEnabled ? "The configured HTTPS manifest service receives app metadata and a temporary local URL. The IPA is served over local HTTP, not uploaded. Use trusted Wi-Fi. iOS validates the app signature." : "iOS checks the signature and provisioning profile. Keep the dashboard open until installation finishes.")
+            }
     }
     @MainActor private func sign() async {
         busy = true; error = nil; message = nil; signed = nil
@@ -325,9 +350,9 @@ struct PackageSigningView: View {
             previousDiagnostics = previous.diagnostics()
             installer = nil
         }
-        message = "Starting a fresh HTTPS listener and checking both endpoints…"
+        message = LocalInstaller.onlineEnabled ? "Starting local HTTP delivery and verifying the online manifest…" : "Starting a fresh HTTPS listener and checking both endpoints…"
         do {
-            let service = try await LocalInstaller.start(ipa: signed)
+            let service = try await LocalInstaller.start(ipa: signed, online: LocalInstaller.onlineEnabled)
             installer = service
             if browser {
                 service.markHandoff(method: "browser link")
@@ -336,7 +361,7 @@ struct PackageSigningView: View {
                 message = "Tap Install / update in the browser page. Return here to check diagnostics."
                 return
             }
-            service.markHandoff()
+            service.markHandoff(method: LocalInstaller.onlineEnabled ? "online manifest" : "local HTTPS")
             let opened = await UIApplication.shared.open(service.installURL)
             if !opened { service.stop(); previousDiagnostics = service.diagnostics(); installer = nil; throw APIError.message("iOS declined the installation URL. You can still export the signed IPA.") }
             message = "Installation requested. Stay here while iOS downloads the package. The diagnostics below report incoming requests and transfer progress; iOS determines installation success."
