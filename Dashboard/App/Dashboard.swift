@@ -18,8 +18,10 @@ import Observation
     }
     func disconnect() throws { try Vault.save(""); api = nil; repositories = []; latest = [:]; issues = [:] }
     func toggle(_ repo: Repository) { if pinned.contains(repo.id) { pinned.remove(repo.id) } else { pinned.insert(repo.id) }; UserDefaults.standard.set(pinned.map { NSNumber(value:$0) },forKey:"pins") }
-    var visible: [Repository] { repositories.filter { pinned.contains($0.id) }.sorted { a,b in
-        func rank(_ r: Repository) -> Int { let runs = latest[r.id] ?? []; if runs.contains(where:{$0.status == "in_progress"}) { return 0 }; if runs.contains(where:{$0.active}) { return 1 }; return runs.first?.conclusion == "failure" ? 2 : 3 }
+    var visible: [Repository] {
+        let snapshot = latest
+        return repositories.filter { pinned.contains($0.id) }.sorted { a,b in
+        func rank(_ r: Repository) -> Int { let runs = snapshot[r.id] ?? []; if runs.contains(where:{$0.status == "in_progress"}) { return 0 }; if runs.contains(where:{$0.active}) { return 1 }; return runs.first?.conclusion == "failure" ? 2 : 3 }
         return rank(a) == rank(b) ? a.name.localizedStandardCompare(b.name) == .orderedAscending : rank(a) < rank(b)
     } }
     func discover() async { guard let api else { return }; do { let repos = try await api.repositories(); guard self.api === api else { return }; repositories = repos; error = nil } catch { if !Task.isCancelled { self.error = error.localizedDescription } } }
