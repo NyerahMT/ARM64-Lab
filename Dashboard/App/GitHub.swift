@@ -122,6 +122,10 @@ actor GitHub {
         }
     }
     func runs(_ repo: Repository, page: Int = 1) async throws -> [Run] { let p: RunPage = try await get("/repos/\(repo.full_name)/actions/runs?per_page=30&page=\(page)"); return p.workflow_runs }
+    func dashboardReleaseRuns(_ repo: Repository) async throws -> [Run] {
+        let result: RunPage = try await get("/repos/\(repo.full_name)/actions/workflows/dashboard-ios.yml/runs?branch=dashboard-ios&status=success&per_page=10")
+        return result.workflow_runs
+    }
     func run(_ repo: Repository, _ id: Int64) async throws -> Run { try await get("/repos/\(repo.full_name)/actions/runs/\(id)") }
     func jobs(_ repo: Repository, _ id: Int64) async throws -> [Job] {
         var all: [Job] = []; var page = 1

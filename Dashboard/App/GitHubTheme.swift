@@ -14,58 +14,104 @@ enum GH {
     static let radius: CGFloat = 12
     static let inset: CGFloat = 16
 }
-extension View {
-    func ghPanel() -> some View {
-        self.frame(maxWidth: .infinity, alignment: .leading)
-            .background(GH.surface, in: RoundedRectangle(cornerRadius: GH.radius))
-            .clipShape(RoundedRectangle(cornerRadius: GH.radius))
-            .overlay { RoundedRectangle(cornerRadius: GH.radius).strokeBorder(GH.border, lineWidth: 1).allowsHitTesting(false) }
+
+struct AppPalette {
+    let tactile: Bool
+    var canvas: Color { tactile ? Color(red: 0.037, green: 0.04, blue: 0.049) : GH.canvas }
+    var surface: Color { tactile ? ControlMaterial.bottom : GH.surface }
+    var raised: Color { tactile ? ControlMaterial.top : GH.raised }
+    var border: Color { tactile ? Color.white.opacity(0.085) : GH.border }
+    var field: Color { tactile ? ControlMaterial.recess : GH.canvas }
+    var text: Color { tactile ? ControlMaterial.ink : GH.text }
+    var muted: Color { tactile ? ControlMaterial.secondary : GH.muted }
+    var accent: Color { tactile ? ControlMaterial.blue : GH.blue }
+}
+private struct AppPaletteKey: EnvironmentKey {
+    static let defaultValue = AppPalette(tactile: true)
+}
+extension EnvironmentValues {
+    var appPalette: AppPalette {
+        get { self[AppPaletteKey.self] }
+        set { self[AppPaletteKey.self] = newValue }
     }
+}
+
+private struct AppPanel: ViewModifier {
+    @Environment(\.appPalette) private var palette
+    func body(content: Content) -> some View {
+        content.frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
+    }
+}
+private struct AppNavigation: ViewModifier {
+    @Environment(\.appPalette) private var palette
+    func body(content: Content) -> some View {
+        content.toolbarBackground(palette.canvas, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+    }
+}
+private struct AppField: ViewModifier {
+    @Environment(\.appPalette) private var palette
+    func body(content: Content) -> some View {
+        content.padding(12).background(palette.field, in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
+    }
+}
+private struct AppCanvas: ViewModifier {
+    @Environment(\.appPalette) private var palette
+    func body(content: Content) -> some View {
+        content.background(palette.canvas.ignoresSafeArea())
+    }
+}
+
+extension View {
+    func ghPanel() -> some View { modifier(AppPanel()) }
+    func appCanvas() -> some View { modifier(AppCanvas()) }
     func ghCard() -> some View { padding(GH.inset).ghPanel() }
     func ghPill() -> some View {
         font(.caption.weight(.medium)).foregroundStyle(GH.muted)
             .padding(.horizontal, 8).padding(.vertical, 4)
             .overlay { Capsule().strokeBorder(GH.border, lineWidth: 1).allowsHitTesting(false) }
     }
-    func ghNavigation() -> some View {
-        toolbarBackground(GH.canvas, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarColorScheme(.dark, for: .navigationBar)
-    }
+    func ghNavigation() -> some View { modifier(AppNavigation()) }
     func ghScreen() -> some View {
         frame(maxWidth: 680).padding(.horizontal, GH.inset).padding(.top, 12).padding(.bottom, 32)
             .frame(maxWidth: .infinity)
     }
     func ghList() -> some View {
-        listStyle(.insetGrouped).scrollContentBackground(.hidden).background(GH.canvas).ghNavigation()
+        listStyle(.insetGrouped).scrollContentBackground(.hidden).appCanvas().ghNavigation()
     }
-    func ghField() -> some View {
-        padding(12).background(GH.canvas, in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(GH.border, lineWidth: 1).allowsHitTesting(false) }
-    }
+    func ghField() -> some View { modifier(AppField()) }
+
 }
 struct GHRule: View {
-    var body: some View { Rectangle().fill(GH.border).frame(height: 1).accessibilityHidden(true) }
+    @Environment(\.appPalette) private var palette
+    var body: some View { Rectangle().fill(palette.border).frame(height: 1).accessibilityHidden(true) }
 }
 struct GHHeader: View {
+    @Environment(\.appPalette) private var palette
     let title: String
     var detail: String? = nil
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(title).font(.headline).foregroundStyle(GH.text)
+            Text(title).font(.headline).foregroundStyle(palette.text)
             Spacer()
-            if let detail { Text(detail).font(.caption).foregroundStyle(GH.muted) }
+            if let detail { Text(detail).font(.caption).foregroundStyle(palette.muted) }
         }.accessibilityAddTraits(.isHeader)
     }
 }
 struct GHPageTitle: View {
+    @Environment(\.appPalette) private var palette
     let title: String
     let subtitle: String
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.largeTitle.weight(.semibold)).foregroundStyle(GH.text)
+            Text(title).font(.largeTitle.weight(.semibold)).foregroundStyle(palette.text)
                 .accessibilityAddTraits(.isHeader)
-            Text(subtitle).font(.subheadline).foregroundStyle(GH.muted).fixedSize(horizontal: false, vertical: true)
+            Text(subtitle).font(.subheadline).foregroundStyle(palette.muted).fixedSize(horizontal: false, vertical: true)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -94,89 +140,108 @@ struct GHStatus: View {
     }
 }
 struct GHEmpty: View {
+    @Environment(\.appPalette) private var palette
     let icon: String
     let title: String
     let message: String
     var body: some View {
         VStack(spacing: 10) {
-            GHIconTile(icon: icon, color: GH.muted, size: 46)
-            Text(title).font(.headline).foregroundStyle(GH.text)
-            Text(message).font(.subheadline).foregroundStyle(GH.muted).multilineTextAlignment(.center)
+            GHIconTile(icon: icon, color: palette.muted, size: 46)
+            Text(title).font(.headline).foregroundStyle(palette.text)
+            Text(message).font(.subheadline).foregroundStyle(palette.muted).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
         }.frame(maxWidth: .infinity).padding(.vertical, 24).padding(.horizontal, 16)
     }
 }
 struct GHNotice: View {
+    @Environment(\.appPalette) private var palette
     let message: String
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.circle").foregroundStyle(GH.red)
-            Text(message).font(.footnote).foregroundStyle(GH.text).textSelection(.enabled)
+            Text(message).font(.footnote).foregroundStyle(palette.text).textSelection(.enabled)
         }.ghCard()
     }
 }
 struct GHLoading: View {
+    @Environment(\.appPalette) private var palette
     let title: String
     var body: some View {
         HStack(spacing: 10) {
-            ProgressView().tint(GH.muted)
-            Text(title).font(.subheadline).foregroundStyle(GH.muted)
+            ProgressView().tint(palette.muted)
+            Text(title).font(.subheadline).foregroundStyle(palette.muted)
         }.frame(maxWidth: .infinity).padding(24)
     }
 }
 struct GHActionStyle: ButtonStyle {
+    @Environment(\.appPalette) private var palette
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var prominent = false
     var destructive = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.subheadline.weight(.semibold))
-            .foregroundStyle(destructive ? GH.red : prominent ? Color.white : GH.text)
+            .foregroundStyle(destructive ? GH.red : prominent ? Color.white : palette.text)
             .frame(maxWidth: .infinity, minHeight: 44)
             .padding(.horizontal, 12)
-            .background(prominent ? Color(red: 35/255, green: 134/255, blue: 54/255) : GH.raised, in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(GH.border, lineWidth: 1).allowsHitTesting(false) }
-            .opacity(!enabled ? 0.45 : configuration.isPressed ? 0.72 : 1)
+            .background {
+                if palette.tactile && !prominent {
+                    ControlMaterial.face(radius: 8, pressed: configuration.isPressed)
+                } else {
+                    RoundedRectangle(cornerRadius: 8).fill(prominent ? (palette.tactile ? Color(red: 0.14, green: 0.39, blue: 0.26) : Color(red: 35/255, green: 134/255, blue: 54/255)) : palette.raised)
+                }
+            }
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
+            .opacity(!enabled ? 0.45 : configuration.isPressed ? 0.82 : 1)
+            .scaleEffect(palette.tactile && !reduceMotion && configuration.isPressed ? 0.988 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, pressed in if pressed && enabled && palette.tactile { ControlHaptic.tap() } }
     }
 }
 struct GHRowStyle: ButtonStyle {
+    @Environment(\.appPalette) private var palette
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.contentShape(Rectangle())
-            .background(configuration.isPressed ? GH.raised : Color.clear)
+            .background(configuration.isPressed ? palette.raised : Color.clear)
+            .onChange(of: configuration.isPressed) { _, pressed in if pressed && palette.tactile { ControlHaptic.tap() } }
     }
 }
 struct GHChevron: View {
-    var body: some View { Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(GH.muted).accessibilityHidden(true) }
+    @Environment(\.appPalette) private var palette
+    var body: some View { Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(palette.muted).accessibilityHidden(true) }
 }
 struct GHMetric: View {
+    @Environment(\.appPalette) private var palette
     let value: Int
     let title: String
     let icon: String
     let color: Color
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label(title, systemImage: icon).font(.caption.weight(.medium)).foregroundStyle(GH.muted)
+            Label(title, systemImage: icon).font(.caption.weight(.medium)).foregroundStyle(palette.muted)
                 .lineLimit(1).minimumScaleFactor(0.8)
             Text(value.formatted()).font(.system(.title, design: .rounded).weight(.semibold).monospacedDigit())
-                .foregroundStyle(value == 0 ? GH.text : color)
+                .foregroundStyle(value == 0 ? palette.text : color)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
         .accessibilityElement(children: .combine)
     }
 }
 struct GHSearch: View {
+    @Environment(\.appPalette) private var palette
     @Binding var query: String
     let prompt: String
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass").foregroundStyle(GH.muted)
+            Image(systemName: "magnifyingglass").foregroundStyle(palette.muted)
             TextField(prompt, text: $query).font(.subheadline)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
             if !query.isEmpty {
-                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(GH.muted).frame(width: 30, height: 30) }
+                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(palette.muted).frame(width: 30, height: 30) }
                     .buttonStyle(.plain).accessibilityLabel("Clear search")
             }
         }.padding(.horizontal, 12).frame(minHeight: 44)
-            .background(GH.surface, in: RoundedRectangle(cornerRadius: 9))
-            .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(GH.border, lineWidth: 1).allowsHitTesting(false) }
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 9))
+            .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
     }
 }
 
@@ -201,17 +266,18 @@ struct GHSearch: View {
     }
 }
 struct GHFreshness: View {
+    @Environment(\.appPalette) private var palette
     let date: Date?
     var busy: Bool = false
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             HStack(spacing: 5) {
-                if busy { ProgressView().controlSize(.mini).tint(GH.muted) }
+                if busy { ProgressView().controlSize(.mini).tint(palette.muted) }
                 if let date {
                     let seconds = max(0, Int(context.date.timeIntervalSince(date)))
                     Text(seconds < 60 ? "Checked \(seconds)s ago" : "Checked \(seconds / 60)m ago")
                 } else { Text(busy ? "Checking…" : "Not yet checked") }
-            }.font(.caption2.monospacedDigit()).foregroundStyle(GH.muted)
+            }.font(.caption2.monospacedDigit()).foregroundStyle(palette.muted)
         }
     }
 }

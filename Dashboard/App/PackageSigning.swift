@@ -88,6 +88,7 @@ enum LocalSigning {
     }
 }
 struct SigningSettings: View {
+    @Environment(\.appPalette) private var palette
     enum ImportKind: String, Identifiable {
         case p12, profile, tls
         var id: String { rawValue }
@@ -130,7 +131,7 @@ struct SigningSettings: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Toggle("Use online manifest (recommended)", isOn: $onlineEnabled)
                         .tint(GH.green).onChange(of: onlineEnabled) { _, value in UserDefaults.standard.set(value, forKey: LocalInstaller.onlineKey) }
-                    Text("Compatible with the Feather-style manifest protocol. Signing stays on-device; the HTTPS service receives the app name, bundle ID, build version and temporary local package URL. No certificate, token or IPA is uploaded.").font(.footnote).foregroundStyle(GH.muted)
+                    Text("Compatible with the Feather-style manifest protocol. Signing stays on-device; the HTTPS service receives the app name, bundle ID, build version and temporary local package URL. No certificate, token or IPA is uploaded.").font(.footnote).foregroundStyle(palette.muted)
                     TextField("https://api.palera.in", text: $manifestServer)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).ghField()
                     Button("Save manifest server") {
@@ -142,12 +143,12 @@ struct SigningSettings: View {
                         } catch { message = error.localizedDescription; failure = true }
                     }.buttonStyle(GHActionStyle())
                     Toggle("Force loopback instead of Wi-Fi address", isOn: $onlineLoopback)
-                        .tint(GH.blue).onChange(of: onlineLoopback) { _, value in UserDefaults.standard.set(value, forKey: LocalInstaller.onlineLoopbackKey) }
-                    Text("Wi-Fi mode serves only the selected IPA over unencrypted HTTP on your private network for up to three minutes. Use trusted Wi-Fi. Loopback restricts access to this phone but may not work on all iOS versions.").font(.caption).foregroundStyle(GH.muted)
+                        .tint(palette.accent).onChange(of: onlineLoopback) { _, value in UserDefaults.standard.set(value, forKey: LocalInstaller.onlineLoopbackKey) }
+                    Text("Wi-Fi mode serves only the selected IPA over unencrypted HTTP on your private network for up to three minutes. Use trusted Wi-Fi. Loopback restricts access to this phone but may not work on all iOS versions.").font(.caption).foregroundStyle(palette.muted)
                 }.ghCard()
                 GHHeader(title: "Local HTTPS installation (optional)")
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("The IPA stays on your phone. Use the existing IP address, localhost, or your own hostname resolving only to loopback. The TLS identity must cover the selected address or hostname.").font(.footnote).foregroundStyle(GH.muted)
+                    Text("The IPA stays on your phone. Use the existing IP address, localhost, or your own hostname resolving only to loopback. The TLS identity must cover the selected address or hostname.").font(.footnote).foregroundStyle(palette.muted)
                     Text("Installer hostname").font(.subheadline.weight(.semibold))
                     TextField("127.0.0.1 or localhost", text: $installerHostname)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).ghField()
@@ -159,7 +160,7 @@ struct SigningSettings: View {
                             message = "Hostname saved. Trust and loopback resolution will be checked at installation."; failure = false
                         } catch { message = error.localizedDescription; failure = true }
                     }.buttonStyle(GHActionStyle())
-                    Text("Your original TLS identity works only for its listed names. For localhost, reissue the leaf certificate with DNS:localhost and IP:127.0.0.1; keep the existing CA if it remains secure. Never use a shared private key.").font(.caption).foregroundStyle(GH.muted)
+                    Text("Your original TLS identity works only for its listed names. For localhost, reissue the leaf certificate with DNS:localhost and IP:127.0.0.1; keep the existing CA if it remains secure. Never use a shared private key.").font(.caption).foregroundStyle(palette.muted)
                     GHRule()
                     importRow("TLS server identity (.p12)", key: "tls", kind: .tls)
                     SecureField("TLS identity password", text: $tlsPassword).ghField()
@@ -180,7 +181,7 @@ struct SigningSettings: View {
                     else { Label(message, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(GH.green).ghCard() }
                 }
             }.ghScreen()
-        }.background(GH.canvas).ghNavigation().navigationTitle("Signing & installation").navigationBarTitleDisplayMode(.inline)
+        }.background(palette.canvas).ghNavigation().navigationTitle("Signing & installation").navigationBarTitleDisplayMode(.inline)
             .sheet(item: $pending) { kind in
                 CredentialPicker(kind: kind) { result in
                     pending = nil
@@ -216,10 +217,10 @@ struct SigningSettings: View {
             pending = kind
         } label: {
             HStack {
-                Text(title).foregroundStyle(GH.text)
+                Text(title).foregroundStyle(palette.text)
                 Spacer()
                 Label(present ? "Replace" : "Import", systemImage: present ? "checkmark.circle" : "arrow.down.doc")
-                    .foregroundStyle(present ? GH.green : GH.blue)
+                    .foregroundStyle(present ? GH.green : palette.accent)
             }.font(.subheadline).frame(minHeight: 44).id(revision)
         }.buttonStyle(.plain)
     }
@@ -252,6 +253,7 @@ private struct CredentialPicker: UIViewControllerRepresentable {
     }
 }
 struct PackageSigningView: View {
+    @Environment(\.appPalette) private var palette
     let ipa: URL
     @State private var metadata: IPAMetadata?
     @State private var signed: URL?
@@ -270,14 +272,14 @@ struct PackageSigningView: View {
                 if let metadata {
                     VStack(alignment: .leading, spacing: 10) {
                         Label(metadata.title, systemImage: "iphone").font(.headline)
-                        Text(metadata.identifier).font(.caption.monospaced()).foregroundStyle(GH.muted)
-                        Text("Build \(metadata.version)").font(.caption).foregroundStyle(GH.muted)
+                        Text(metadata.identifier).font(.caption.monospaced()).foregroundStyle(palette.muted)
+                        Text("Build \(metadata.version)").font(.caption).foregroundStyle(palette.muted)
                         GHRule()
-                        Text("The existing bundle identifier is preserved. Compatible installations update in place; existing app data is not intentionally deleted.").font(.footnote).foregroundStyle(GH.muted)
+                        Text("The existing bundle identifier is preserved. Compatible installations update in place; existing app data is not intentionally deleted.").font(.footnote).foregroundStyle(palette.muted)
                     }.ghCard()
                 }
                 NavigationLink { SigningSettings() } label: {
-                    HStack { GHIconTile(icon: "checkmark.shield", color: GH.green); Text("Signing credentials").foregroundStyle(GH.text); Spacer(); GHChevron() }.padding(14)
+                    HStack { GHIconTile(icon: "checkmark.shield", color: GH.green); Text("Signing credentials").foregroundStyle(palette.text); Spacer(); GHChevron() }.padding(14)
                 }.buttonStyle(GHRowStyle()).ghPanel()
                 Button {
                     Task { await sign() }
@@ -290,15 +292,15 @@ struct PackageSigningView: View {
                         .buttonStyle(GHActionStyle(prominent: true)).disabled(busy || installer != nil)
                     ShareLink(item: signed) { Label("Export signed IPA", systemImage: "square.and.arrow.up") }.buttonStyle(GHActionStyle())
                 }
-                if let message { Text(message).font(.footnote).foregroundStyle(GH.muted).ghCard() }
+                if let message { Text(message).font(.footnote).foregroundStyle(palette.muted).ghCard() }
                 if let error { GHNotice(message: error) }
                 if let installer {
                     VStack(alignment: .leading, spacing: 12) {
                         GHHeader(title: "Installation diagnostics")
-                        if LocalInstaller.onlineEnabled { Text("Online manifests are fetched remotely; local IPA requests and bytes sent are the relevant counters.").font(.caption).foregroundStyle(GH.muted) }
+                        if LocalInstaller.onlineEnabled { Text("Online manifests are fetched remotely; local IPA requests and bytes sent are the relevant counters.").font(.caption).foregroundStyle(palette.muted) }
                         TimelineView(.periodic(from: .now, by: 1)) { _ in
                             let output = installer.diagnostics()
-                            Text(output).font(.system(.caption, design: .monospaced)).foregroundStyle(GH.muted).textSelection(.enabled)
+                            Text(output).font(.system(.caption, design: .monospaced)).foregroundStyle(palette.muted).textSelection(.enabled)
                         }
                         Button("Copy diagnostic log") { UIPasteboard.general.string = installer.diagnostics() }.buttonStyle(GHActionStyle())
                         Button("Retry with fresh server") {
@@ -317,12 +319,12 @@ struct PackageSigningView: View {
                 if !previousDiagnostics.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         GHHeader(title: "Previous installation")
-                        Text(previousDiagnostics).font(.system(.caption, design: .monospaced)).foregroundStyle(GH.muted).textSelection(.enabled)
+                        Text(previousDiagnostics).font(.system(.caption, design: .monospaced)).foregroundStyle(palette.muted).textSelection(.enabled)
                         Button("Copy diagnostic log") { UIPasteboard.general.string = previousDiagnostics }.buttonStyle(GHActionStyle())
                     }.ghCard()
                 }
             }.ghScreen()
-        }.background(GH.canvas).ghNavigation().navigationTitle("Package").navigationBarTitleDisplayMode(.inline)
+        }.background(palette.canvas).ghNavigation().navigationTitle("Package").navigationBarTitleDisplayMode(.inline)
             .task { do { metadata = try IPAMetadata.read(ipa) } catch { self.error = error.localizedDescription } }
             .sheet(isPresented: $showBrowser) {
                 if let browserURL { InstallerBrowser(url: browserURL).ignoresSafeArea() }

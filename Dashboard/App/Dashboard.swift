@@ -79,6 +79,7 @@ import UIKit
         quickMessage = nil; quickError = nil
     }
     func quickInstall(_ repo: Repository, _ run: Run) async {
+        let updatingDashboard = DashboardUpdate.isDashboard(repo, run)
         guard !quickBusy, let api, run.status == "completed", run.conclusion == "success" else { return }
         if let previous = quickSession {
             let status = previous.deliverySnapshot()
@@ -99,9 +100,9 @@ import UIKit
                 throw APIError.message("This run changed. Refresh and select the successful build again.")
             }
             let available = try await api.artifacts(repo, run.id).filter { !$0.expired }
-            let named = available.filter { $0.name.lowercased().contains("ipa") }
+            let named = available.filter { updatingDashboard ? $0.name == DashboardUpdate.artifact : $0.name.lowercased().contains("ipa") }
             // Prefer an explicitly named IPA artifact. Never guess between multiple packages.
-            let candidates = named.isEmpty ? available : named
+            let candidates = updatingDashboard ? named : named.isEmpty ? available : named
             guard !candidates.isEmpty else { throw APIError.message("No downloadable artifacts are available for this run.") }
             guard candidates.count == 1, let artifact = candidates.first else {
                 throw APIError.message("Multiple possible artifacts. Open the run to choose the IPA.")
@@ -129,20 +130,22 @@ import UIKit
                 throw APIError.message(packages.isEmpty ? "This artifact contains no IPA. Open the run to download its files." : "This artifact contains multiple IPAs. Open the run to choose one.")
             }
             guard self.api === api else { throw APIError.message("GitHub account changed.") }
+            if updatingDashboard { try DashboardUpdate.validate(package.url) }
             quickMessage = "Signing \(package.url.lastPathComponent)…"
             let signed = try await Task.detached(priority: .userInitiated) {
                 try LocalSigning.sign(package.url)
             }.value
             quickSigned = signed
+            if updatingDashboard { try DashboardUpdate.validate(signed) }
             guard self.api === api else { throw APIError.message("GitHub account changed.") }
             quickMessage = "Preparing installation…"
             let service = try await LocalInstaller.start(ipa: signed, online: LocalInstaller.onlineEnabled)
             quickSession = service
             guard self.api === api else { service.stop(); throw APIError.message("GitHub account changed.") }
-            service.markHandoff(method: "dashboard download")
+            service.markHandoff(method: updatingDashboard ? "dashboard self-update" : "dashboard download")
             let opened = await UIApplication.shared.open(service.installURL)
             guard opened else { service.stop(); throw APIError.message("iOS declined the installation request. Open the run for manual installation.") }
-            quickMessage = "Installation requested. Confirm in iOS."
+            quickMessage = updatingDashboard ? "Update requested. Confirm in iOS." : "Installation requested. Confirm in iOS."
         } catch {
             quickSession?.stop()
             quickError = error.localizedDescription
@@ -189,14 +192,15 @@ struct StateIcon: View {
     }
 }
 struct RunRow: View {
+    @Environment(\.appPalette) private var palette
     let run: Run
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             StateIcon(state: run.state).frame(width: 22).padding(.top, 3)
             VStack(alignment: .leading, spacing: 7) {
                 Text(run.display_title ?? run.title).font(.subheadline.weight(.semibold))
-                    .foregroundStyle(GH.text).lineLimit(3)
-                Text("\(run.title) #\(run.run_number)").font(.caption).foregroundStyle(GH.muted).lineLimit(2)
+                    .foregroundStyle(palette.text).lineLimit(3)
+                Text("\(run.title) #\(run.run_number)").font(.caption).foregroundStyle(palette.muted).lineLimit(2)
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 9) { branch; state; Spacer(minLength: 2); age }
                     VStack(alignment: .leading, spacing: 5) { branch; HStack { state; Spacer(); age } }
@@ -210,8 +214,8 @@ struct RunRow: View {
         if let branch = run.head_branch {
             Label(branch, systemImage: "arrow.triangle.branch")
                 .font(.caption.monospaced()).lineLimit(1)
-                .foregroundStyle(GH.blue).padding(.horizontal, 7).padding(.vertical, 4)
-                .background(GH.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+                .foregroundStyle(palette.accent).padding(.horizontal, 7).padding(.vertical, 4)
+                .background(palette.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
         }
     }
     private var state: some View {
@@ -222,7 +226,7 @@ struct RunRow: View {
         Group {
             if run.active, let start = run.run_started_at, run.status == "in_progress" { Text(start, style: .timer).monospacedDigit() }
             else { Text(run.created_at, style: .relative) }
-        }.font(.caption2).foregroundStyle(GH.muted).lineLimit(1)
+        }.font(.caption2).foregroundStyle(palette.muted).lineLimit(1)
     }
 }
 
@@ -243,6 +247,7 @@ private struct RunLinkLoadKey: Hashable {
 }
 
 struct DashboardView: View {
+    @Environment(\.appPalette) private var palette
     @Environment(DashboardStore.self) var store
     @Environment(\.scenePhase) var phase
     @State private var settings = false
@@ -340,7 +345,7 @@ struct DashboardView: View {
                                return shown.contains { $0.id == id && ($0.run_attempt ?? 1) == store.quickAttempt }
                            }) {
                             HStack {
-                                Text(store.quickError ?? store.quickMessage ?? "Installation session").font(.caption).foregroundStyle(GH.muted)
+                                Text(store.quickError ?? store.quickMessage ?? "Installation session").font(.caption).foregroundStyle(palette.muted)
                                 Spacer()
                                 Button("Stop / clear") { store.clearQuickInstall() }.font(.caption).disabled(store.quickBusy)
                             }.ghCard()
@@ -375,7 +380,7 @@ struct DashboardView: View {
                         }.accessibilityLabel("Design Lab, \(design.name)")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button { if design == .tactile { ControlHaptic.tap() }; settings = true } label: { Image(systemName: "gearshape").foregroundStyle(GH.text) }.accessibilityLabel("Settings")
+                        Button { if design == .tactile { ControlHaptic.tap() }; settings = true } label: { Image(systemName: "gearshape").foregroundStyle(palette.text) }.accessibilityLabel("Settings")
                     }
                 }
                 .ghNavigation()
@@ -502,7 +507,7 @@ struct DashboardView: View {
                 HStack(spacing: 6) {
                     Circle().fill(store.issues.isEmpty ? GH.green : GH.yellow).frame(width: 7, height: 7)
                     Text(store.refreshing ? "Refreshing" : store.issues.isEmpty ? "Auto-refresh" : "Partial refresh")
-                        .font(.caption.weight(.medium)).foregroundStyle(GH.text)
+                        .font(.caption.weight(.medium)).foregroundStyle(palette.text)
                 }
                 Spacer()
                 GHFreshness(date: store.lastRefresh, busy: store.refreshing)
@@ -511,7 +516,7 @@ struct DashboardView: View {
             GHRule()
             HStack(spacing: 0) {
                 GHMetric(value: activeCount, title: "Active runs", icon: "circle.dotted", color: GH.yellow)
-                Rectangle().fill(GH.border).frame(width: 1, height: 48)
+                Rectangle().fill(palette.border).frame(width: 1, height: 48)
                 GHMetric(value: failedCount, title: "Failed repos", icon: "xmark.circle", color: GH.red)
             }
         }.ghPanel()
@@ -522,12 +527,12 @@ struct DashboardView: View {
             HStack(spacing: 10) {
                 Button { Task { await store.quickInstall(repo, run) } } label: {
                     HStack(spacing: 7) {
-                        if selected && store.quickBusy { ProgressView().controlSize(.small).tint(GH.text) }
+                        if selected && store.quickBusy { ProgressView().controlSize(.small).tint(palette.text) }
                         else { Image(systemName: "arrow.down.circle") }
-                        Text(selected && store.quickBusy ? "Preparing…" : "Download")
+                        Text(selected && store.quickBusy ? "Preparing…" : DashboardUpdate.isDashboard(repo, run) ? "Update app" : "Download")
                     }
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(GH.text)
+                    .foregroundStyle(palette.text)
                     .frame(maxWidth: .infinity, minHeight: 40)
                     .background(GH.green.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
                     .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(GH.green.opacity(0.45), lineWidth: 1).allowsHitTesting(false) }
@@ -535,7 +540,7 @@ struct DashboardView: View {
                     .accessibilityLabel("Download and install \(repo.name) run \(run.run_number)")
                 if selected && !store.quickBusy && store.quickSession != nil {
                     Button { store.clearQuickInstall() } label: {
-                        Image(systemName: "stop.circle").font(.title3).foregroundStyle(GH.muted).frame(width: 44, height: 44)
+                        Image(systemName: "stop.circle").font(.title3).foregroundStyle(palette.muted).frame(width: 44, height: 44)
                     }.buttonStyle(.plain).accessibilityLabel("Stop installation server")
                 }
             }
@@ -543,7 +548,7 @@ struct DashboardView: View {
                 if let error = store.quickError {
                     Text(error).font(.caption).foregroundStyle(GH.red).fixedSize(horizontal: false, vertical: true)
                     NavigationLink(value: DashboardRoute.run(repo, run)) {
-                        Label("Open artifacts", systemImage: "archivebox").font(.caption.weight(.medium)).foregroundStyle(GH.blue)
+                        Label("Open artifacts", systemImage: "archivebox").font(.caption.weight(.medium)).foregroundStyle(palette.accent)
                     }.buttonStyle(.plain)
                 } else if let service = store.quickSession {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -552,17 +557,17 @@ struct DashboardView: View {
                             if delivery.complete {
                                 Label("Package sent. Check Home Screen.", systemImage: "checkmark.circle").foregroundStyle(GH.green)
                             } else if delivery.stopped {
-                                Text("Installer stopped. Tap Download to retry.").foregroundStyle(GH.muted)
+                                Text("Installer stopped. Tap Download to retry.").foregroundStyle(palette.muted)
                             } else if delivery.sent > 0 {
                                 ProgressView(value: Double(min(delivery.sent, delivery.total)), total: Double(max(1, delivery.total))).tint(GH.green)
-                                Text("Sending \(ByteCountFormatter.string(fromByteCount: Int64(clamping: delivery.sent), countStyle: .file))").foregroundStyle(GH.muted)
+                                Text("Sending \(ByteCountFormatter.string(fromByteCount: Int64(clamping: delivery.sent), countStyle: .file))").foregroundStyle(palette.muted)
                             } else {
-                                Text(store.quickMessage ?? "Waiting for iOS…").foregroundStyle(GH.muted)
+                                Text(store.quickMessage ?? "Waiting for iOS…").foregroundStyle(palette.muted)
                             }
                         }.font(.caption)
                     }
                 } else if let message = store.quickMessage {
-                    Text(message).font(.caption).foregroundStyle(GH.muted).lineLimit(2)
+                    Text(message).font(.caption).foregroundStyle(palette.muted).lineLimit(2)
                 }
             }
         }.padding(.horizontal, 14).padding(.bottom, 12)
@@ -624,7 +629,8 @@ struct DashboardView: View {
             HStack(spacing: 8) {
                 Button { Task { await store.quickInstall(repo, run) } } label: {
                     DeploymentFace(selected: selected, busy: store.quickBusy, message: store.quickMessage,
-                                   error: store.quickError, session: selected ? store.quickSession : nil)
+                                   error: store.quickError, session: selected ? store.quickSession : nil,
+                                   selfUpdate: DashboardUpdate.isDashboard(repo, run))
                 }.buttonStyle(ControlPressStyle(weight: .medium))
                     .disabled(store.quickBusy)
                     .accessibilityLabel("Download and install \(repo.name) run \(run.run_number)")
@@ -654,9 +660,9 @@ struct DashboardView: View {
                     .font(.headline).foregroundStyle(design.accent)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(repo.name).font(.system(.headline, design: design.mono ? .monospaced : .default))
-                        .foregroundStyle(GH.text).lineLimit(2)
+                        .foregroundStyle(palette.text).lineLimit(2)
                     Text(repo.private ? "Private repository" : "Public repository")
-                        .font(.caption2).foregroundStyle(GH.muted)
+                        .font(.caption2).foregroundStyle(palette.muted)
                 }
                 Spacer(minLength: 4)
                 NavigationLink(value: DashboardRoute.history(repo)) {
@@ -678,7 +684,7 @@ struct DashboardView: View {
                 Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(GH.red).font(.footnote).padding(12)
             } else if shown.isEmpty {
                 if store.latest[repo.id] == nil { GHLoading(title: "Checking runs…") }
-                else { Text("No recent runs").font(.caption).foregroundStyle(GH.muted).padding(12) }
+                else { Text("No recent runs").font(.caption).foregroundStyle(palette.muted).padding(12) }
             }
         }.labPanel(design)
     }
@@ -690,8 +696,8 @@ struct DashboardView: View {
             HStack(spacing: 10) {
                 GHIconTile(icon: repo.private ? "lock" : "book.closed")
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(repo.name).font(.headline).foregroundStyle(GH.text).lineLimit(1)
-                    Text(active.isEmpty ? "Latest run" : "\(active.count) active").font(.caption).foregroundStyle(GH.muted)
+                    Text(repo.name).font(.headline).foregroundStyle(palette.text).lineLimit(1)
+                    Text(active.isEmpty ? "Latest run" : "\(active.count) active").font(.caption).foregroundStyle(palette.muted)
                 }
                 Spacer(minLength: 4)
                 Text(repo.private ? "Private" : "Public").ghPill()
@@ -707,7 +713,7 @@ struct DashboardView: View {
                 GHRule()
             } else if shown.isEmpty {
                 if store.latest[repo.id] == nil { GHLoading(title: "Checking runs…") }
-                else { Text("No recent runs").font(.subheadline).foregroundStyle(GH.muted).padding(14) }
+                else { Text("No recent runs").font(.subheadline).foregroundStyle(palette.muted).padding(14) }
                 GHRule()
             }
             NavigationLink(value: DashboardRoute.history(repo)) {
@@ -715,12 +721,13 @@ struct DashboardView: View {
                     Label("View all runs", systemImage: "clock.arrow.circlepath").font(.subheadline.weight(.medium))
                     Spacer()
                     GHChevron()
-                }.foregroundStyle(GH.blue).padding(.horizontal, 14).frame(minHeight: 48)
+                }.foregroundStyle(palette.accent).padding(.horizontal, 14).frame(minHeight: 48)
             }.buttonStyle(GHRowStyle())
         }.ghPanel()
     }
 }
 struct SettingsView: View {
+    @Environment(\.appPalette) private var palette
     @Environment(DashboardStore.self) var store
     @Environment(\.dismiss) var dismiss
     @State private var token = ""
@@ -746,8 +753,8 @@ struct SettingsView: View {
                         HStack(spacing: 12) {
                             GHIconTile(icon: "checkmark.shield", color: GH.green)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("Signing & installation").font(.subheadline.weight(.semibold)).foregroundStyle(GH.text)
-                                Text("Certificates, profiles and local installer").font(.caption).foregroundStyle(GH.muted)
+                                Text("Signing & installation").font(.subheadline.weight(.semibold)).foregroundStyle(palette.text)
+                                Text("Certificates, profiles and local installer").font(.caption).foregroundStyle(palette.muted)
                             }
                             Spacer(); GHChevron()
                         }.padding(14)
@@ -763,10 +770,11 @@ struct SettingsView: View {
                             }
                         }.ghPanel()
                     }
+                    DashboardUpdateView()
                     Text("NyerahWorks Dashboard · v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3")")
-                        .font(.caption).foregroundStyle(GH.muted).frame(maxWidth: .infinity)
+                        .font(.caption).foregroundStyle(palette.muted).frame(maxWidth: .infinity)
                 }.ghScreen()
-            }.background(GH.canvas).navigationTitle("Preferences").navigationBarTitleDisplayMode(.inline)
+            }.background(palette.canvas).navigationTitle("Preferences").navigationBarTitleDisplayMode(.inline)
                 .ghNavigation().toolbar { Button("Done") { dismiss() }.fontWeight(.semibold) }
                 .refreshable { await store.discover(force: true); await store.refresh(force: true) }
                 .task { while !Task.isCancelled { await store.discover(); do { try await Task.sleep(for: .seconds(15)) } catch { break } } }
@@ -775,10 +783,10 @@ struct SettingsView: View {
     private var account: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 11) {
-                GHIconTile(icon: "person.crop.circle", color: GH.blue, size: 42)
+                GHIconTile(icon: "person.crop.circle", color: palette.accent, size: 42)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(store.api == nil ? "Not connected" : "Connected to GitHub").font(.subheadline.weight(.semibold)).foregroundStyle(GH.text)
-                    Text(store.api == nil ? "Personal access token" : "\(store.repositories.count) accessible repositories").font(.caption).foregroundStyle(GH.muted)
+                    Text(store.api == nil ? "Not connected" : "Connected to GitHub").font(.subheadline.weight(.semibold)).foregroundStyle(palette.text)
+                    Text(store.api == nil ? "Personal access token" : "\(store.repositories.count) accessible repositories").font(.caption).foregroundStyle(palette.muted)
                 }
                 Spacer()
                 if store.api != nil { Image(systemName: "checkmark.circle.fill").foregroundStyle(GH.green) }
@@ -792,7 +800,7 @@ struct SettingsView: View {
             Link(destination: URL(string: "https://github.com/settings/personal-access-tokens/new")!) {
                 Label("Create fine-grained token", systemImage: "arrow.up.right.square").font(.subheadline)
             }
-            Text("Actions: read/write · Metadata: read · Administration: optional for runners. Your token is stored in Keychain.").font(.footnote).foregroundStyle(GH.muted)
+            Text("Actions: read/write · Metadata: read · Administration: optional for runners. Your token is stored in Keychain.").font(.footnote).foregroundStyle(palette.muted)
             if store.api != nil {
                 GHRule()
                 Button(role: .destructive) { do { try store.disconnect() } catch { self.error = error.localizedDescription } } label: { Label("Disconnect account", systemImage: "rectangle.portrait.and.arrow.right") }.buttonStyle(GHActionStyle(destructive: true))
@@ -803,12 +811,12 @@ struct SettingsView: View {
         HStack(spacing: 12) {
             GHIconTile(icon: repo.private ? "lock" : "book.closed")
             VStack(alignment: .leading, spacing: 3) {
-                Text(repo.name).font(.subheadline.weight(.semibold)).foregroundStyle(GH.text)
-                Text(repo.full_name).font(.caption).foregroundStyle(GH.muted).lineLimit(1)
+                Text(repo.name).font(.subheadline.weight(.semibold)).foregroundStyle(palette.text)
+                Text(repo.full_name).font(.caption).foregroundStyle(palette.muted).lineLimit(1)
             }
             Spacer()
             Image(systemName: store.pinned.contains(repo.id) ? "checkmark.circle.fill" : "circle")
-                .font(.title3).foregroundStyle(store.pinned.contains(repo.id) ? GH.blue : GH.muted)
+                .font(.title3).foregroundStyle(store.pinned.contains(repo.id) ? palette.accent : palette.muted)
         }.padding(12).accessibilityAddTraits(store.pinned.contains(repo.id) ? .isSelected : [])
     }
     private func connect() async {
@@ -818,6 +826,7 @@ struct SettingsView: View {
     }
 }
 struct HistoryView: View {
+    @Environment(\.appPalette) private var palette
     @Environment(DashboardStore.self) var store
     @Environment(\.scenePhase) var phase
     @State private var gate = RefreshGate()
@@ -860,10 +869,10 @@ struct HistoryView: View {
                     Button { Task { await load() } } label: { if busy { ProgressView() } else { Label("Load more runs", systemImage: "arrow.down") } }.buttonStyle(GHActionStyle()).disabled(busy)
                 }
                 NavigationLink(value: DashboardRoute.runners(repo)) {
-                    HStack { GHIconTile(icon: "desktopcomputer"); Text("Self-hosted runners").font(.subheadline.weight(.medium)).foregroundStyle(GH.text); Spacer(); GHChevron() }.padding(12)
+                    HStack { GHIconTile(icon: "desktopcomputer"); Text("Self-hosted runners").font(.subheadline.weight(.medium)).foregroundStyle(palette.text); Spacer(); GHChevron() }.padding(12)
                 }.buttonStyle(GHRowStyle()).ghPanel()
             }.ghScreen()
-        }.background(GH.canvas).ghNavigation().navigationTitle(repo.name).navigationBarTitleDisplayMode(.inline)
+        }.background(palette.canvas).ghNavigation().navigationTitle(repo.name).navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $dispatch, onDismiss: { Task { await refresh(force: true) } }) { DispatchView(repo: repo) }
             .toolbar { Button { Task { await refresh(force: true) } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh runs") }
             .task(id: phase) {

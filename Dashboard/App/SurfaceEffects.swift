@@ -26,13 +26,14 @@ struct DeploymentFace: View {
     let message: String?
     let error: String?
     let session: LocalInstaller?
+    var selfUpdate = false
     var body: some View {
         if selected, let session {
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 let state = session.deliverySnapshot()
                 let fraction = state.total > 0 ? min(1, Double(state.sent) / Double(state.total)) : 0
                 if let error { face("Retry download", icon: "exclamationmark.circle", detail: error, fraction: nil, color: GH.red) }
-                else if state.complete { face("Package delivered", icon: "checkmark.circle", detail: "Check Home Screen · Tap to reinstall", fraction: 1, color: GH.green) }
+                else if state.complete { face("Package delivered", icon: "checkmark.circle", detail: selfUpdate ? "Confirm update in iOS" : "Check Home Screen · Tap to reinstall", fraction: 1, color: GH.green) }
                 else if state.stopped { face("Retry download", icon: "arrow.clockwise", detail: "Installer stopped", fraction: nil, color: ControlMaterial.steel) }
                 else { face(state.sent > 0 ? "Sending package" : "Waiting for iOS", icon: "arrow.down.to.line", detail: state.sent > 0 ? ByteCountFormatter.string(fromByteCount: Int64(clamping: state.sent), countStyle: .file) : "Confirm installation", fraction: state.sent > 0 ? fraction : nil, color: GH.green) }
             }
@@ -41,7 +42,7 @@ struct DeploymentFace: View {
         } else if selected, let error {
             face("Retry download", icon: "exclamationmark.circle", detail: error, fraction: nil, color: GH.red)
         } else {
-            face("Download & install", icon: "arrow.down.to.line", detail: nil, fraction: nil, color: GH.green)
+            face(selfUpdate ? "Update app" : "Download & install", icon: "arrow.down.to.line", detail: nil, fraction: nil, color: GH.green)
         }
     }
     private func face(_ title: String, icon: String, detail: String?, fraction: Double?, color: Color) -> some View {

@@ -144,6 +144,7 @@ extension View {
 }
 
 struct DesignLabPicker: View {
+    @Environment(\.appPalette) private var palette
     @Binding var selected: DashboardStyle
     @AppStorage("controlSurfaceHaptics") private var haptics = true
     @Environment(\.dismiss) private var dismiss
@@ -151,7 +152,7 @@ struct DesignLabPicker: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("Appearance").font(.largeTitle.bold())
+                    GHPageTitle(title: "Appearance", subtitle: "Applies throughout NyerahWorks")
                     VStack(alignment: .leading, spacing: 12) {
                         Toggle("Physical feedback", isOn: $haptics).tint(GH.green)
                     }.padding(12).ghPanel()
@@ -163,19 +164,19 @@ struct DesignLabPicker: View {
                             HStack(spacing: 14) {
                                 LabStyleSwatch(style: style)
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(style.name).font(.headline).foregroundStyle(GH.text)
-                                    Text(style.summary).font(.caption).foregroundStyle(GH.muted).fixedSize(horizontal: false, vertical: true)
+                                    Text(style.name).font(.headline).foregroundStyle(palette.text)
+                                    Text(style.summary).font(.caption).foregroundStyle(palette.muted).fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer(minLength: 2)
                                 Image(systemName: selected == style ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(selected == style ? GH.green : GH.muted)
+                                    .foregroundStyle(selected == style ? GH.green : palette.muted)
                             }.padding(12).labPanel(style)
                         }.buttonStyle(.plain)
                         .accessibilityAddTraits(selected == style ? .isSelected : [])
                     }
                 }.ghScreen()
-            }.background(GH.canvas)
-            .navigationTitle("Appearance").navigationBarTitleDisplayMode(.inline)
+            }.background(palette.canvas)
+            .ghNavigation().navigationTitle("Appearance").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
     }
