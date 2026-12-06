@@ -1,0 +1,71 @@
+name: Synthetic Metal compiler validation
+on:
+  push:
+    branches: [metal-synthetic-validation]
+    paths: ['.github/workflows/metal-synthetic-validation.yml']
+permissions:
+  contents: read
+jobs:
+  apple-compiler:
+    if: github.repository == 'NyerahMT/ARM64-Lab' && github.ref == 'refs/heads/metal-synthetic-validation'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout pinned public compiler only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: aras-p/glsl-optimizer
+          ref: eb0234d1bd31037004d47bb4b8250d0aec9d7c9d
+          persist-credentials: false
+      - name: Build public optimizer and check Apple tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --find metal
+          xcrun --sdk iphoneos --find metallib
+          cmake -S . -B "$RUNNER_TEMP/optimizer" -DBUILD_TESTING=OFF -DGLSLOPT_BUILD_TOOLS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/optimizer" --target glslopt --parallel 4
+      - name: Translate and compile independent synthetic shader families
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/synthetic-metal"
+          cd "$RUNNER_TEMP/synthetic-metal"
+          python3 - <<'PY'
+          from pathlib import Path
+          fixtures={
+              "color.vert": "#version 120\nattribute vec4 position; attribute vec4 color; varying vec4 shade; void main(){gl_Position=position;shade=color;}\n",
+              "color.frag": "#version 120\nvarying vec4 shade; void main(){gl_FragColor=shade;}\n",
+              "texture.vert": "#version 120\nattribute vec4 position; attribute vec2 uv; uniform mat4 transform; varying vec2 texcoord; void main(){gl_Position=transform*position;texcoord=uv;}\n",
+              "texture.frag": "#version 120\nuniform sampler2D image; varying vec2 texcoord; void main(){gl_FragColor=texture2D(image,texcoord);}\n",
+              "array.vert": "#version 120\nattribute vec4 position; uniform vec4 offsets[2]; uniform int selector; varying vec4 shade; void main(){gl_Position=position+offsets[selector];shade=offsets[0];}\n",
+              "array.frag": "#version 120\nuniform vec4 tint; varying vec4 shade; void main(){gl_FragColor=shade*tint;}\n",
+          }
+          for path,source in fixtures.items():Path(path).write_text(source)
+          PY
+          passed=0
+          linked=0
+          for family in color texture array; do
+            for stage in vert frag; do
+              flag=-v; if [[ "$stage" == frag ]]; then flag=-f; fi
+              if "$RUNNER_TEMP/optimizer/glslopt" "$flag" -m "$family.$stage" "$family.$stage.metal" &&
+                 xcrun --sdk iphoneos metal -c "$family.$stage.metal" -o "$family.$stage.air"; then
+                passed=$((passed+1))
+                echo "SYNTHETIC_STAGE_PASS $family $stage"
+              else
+                echo "SYNTHETIC_STAGE_FAIL $family $stage"
+              fi
+            done
+            if [[ -f "$family.vert.air" && -f "$family.frag.air" ]] &&
+               xcrun --sdk iphoneos metallib "$family.vert.air" "$family.frag.air" -o "$family.metallib"; then
+              linked=$((linked+1))
+              echo "SYNTHETIC_LIBRARY_PASS $family"
+            else
+              echo "SYNTHETIC_LIBRARY_FAIL $family"
+            fi
+          done
+          echo "SYNTHETIC_METAL_RESULTS stages=$passed/6 libraries=$linked/3 native_draw_verified=false"
+          test "$passed" = 6 && test "$linked" = 3
