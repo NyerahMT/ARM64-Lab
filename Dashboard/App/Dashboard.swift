@@ -247,6 +247,8 @@ struct DashboardView: View {
     @Environment(\.scenePhase) var phase
     @State private var settings = false
     @State private var query = ""
+    @AppStorage("dashboardDesignStyle") private var design: DashboardStyle = .classic
+    @State private var showDesignLab = false
     @State private var path: [DashboardRoute] = []
     @State private var incomingLink: IncomingRunLink?
     @State private var linkError: String?
@@ -266,7 +268,9 @@ struct DashboardView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
-                    GHPageTitle(title: "Actions", subtitle: "Your repositories, builds and releases.")
+                    if design == .classic {
+                        GHPageTitle(title: "Actions", subtitle: "Your repositories, builds and releases.")
+                    } else { LabPageHeading(style: design) }
                     if openingLink { GHLoading(title: "Opening workflow run…").ghPanel() }
                     if let linkError {
                         VStack(alignment: .leading, spacing: 10) {
@@ -295,7 +299,14 @@ struct DashboardView: View {
                             Button("Choose repositories") { settings = true }.buttonStyle(GHActionStyle(prominent: true)).padding([.horizontal, .bottom], 16)
                         }.ghPanel()
                     } else {
-                        overview
+                        if design == .classic { overview }
+                        else {
+                            LabOverview(style: design, active: activeCount, failed: failedCount,
+                                        repos: store.visible.count, runs: store.visible.flatMap { store.latest[$0.id] ?? [] },
+                                        checked: store.lastRefresh, busy: store.refreshing, partial: !store.issues.isEmpty) {
+                                Task { await store.discover(force: true); await store.refresh(force: true) }
+                            }
+                        }
                         if let id = store.quickRunID, let repoID = store.quickRepoID,
                            !store.visible.contains(where: { repo in
                                guard repo.id == repoID else { return false }
@@ -316,14 +327,20 @@ struct DashboardView: View {
                         }
                         if store.visible.count > 3 { GHSearch(query: $query, prompt: "Find a repository") }
                         if filtered.isEmpty { GHEmpty(icon: "magnifyingglass", title: "No matching repositories", message: "Try another search.").ghPanel() }
-                        ForEach(filtered) { repo in repositoryCard(repo) }
+                        ForEach(filtered) { repo in
+                            if design == .classic { repositoryCard(repo) }
+                            else { experimentalRepositoryCard(repo) }
+                        }
                     }
                 }.ghScreen()
-            }.background(GH.canvas)
+            }.background { LabBackdrop(style: design) }
                 .navigationTitle("NyerahWorks").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Image(systemName: "chevron.left.forwardslash.chevron.right").font(.headline).foregroundStyle(GH.text).accessibilityHidden(true)
+                        Button { showDesignLab = true } label: {
+                            Label("Design Lab", systemImage: "paintpalette").labelStyle(.iconOnly)
+                                .foregroundStyle(design.accent)
+                        }.accessibilityLabel("Design Lab, \(design.name)")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { settings = true } label: { Image(systemName: "gearshape").foregroundStyle(GH.text) }.accessibilityLabel("Settings")
@@ -337,6 +354,7 @@ struct DashboardView: View {
                     case .runners(let repo): RunnersView(repo: repo)
                     }
                 }
+                .sheet(isPresented: $showDesignLab) { DesignLabPicker(selected: $design) }
                 .sheet(isPresented: $settings, onDismiss: { Task { await store.refresh(force: true) } }) { SettingsView() }
                 .refreshable { await store.discover(force: true); await store.refresh(force: true) }
                 .task(id: phase == .active && store.api != nil) {
@@ -476,6 +494,44 @@ struct DashboardView: View {
                 }
             }
         }.padding(.horizontal, 14).padding(.bottom, 12)
+    }
+    private func experimentalRepositoryCard(_ repo: Repository) -> some View {
+        let runs = store.latest[repo.id] ?? []
+        let active = runs.filter(\.active)
+        let shown = active.isEmpty ? Array(runs.prefix(1)) : active
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: repo.private ? "lock" : design == .terminal ? "terminal" : "shippingbox")
+                    .font(.headline).foregroundStyle(design.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(repo.name).font(.system(.headline, design: design.mono ? .monospaced : .default))
+                        .foregroundStyle(GH.text).lineLimit(2)
+                    Text(repo.private ? "Private repository" : "Public repository")
+                        .font(.caption2).foregroundStyle(GH.muted)
+                }
+                Spacer(minLength: 4)
+                NavigationLink(value: DashboardRoute.history(repo)) {
+                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(design.accent).frame(width: 40, height: 40)
+                }.buttonStyle(.plain).accessibilityLabel("View all runs for \(repo.name)")
+            }.padding(12)
+            if design != .graphite {
+                LabHistoryStrip(runs: runs, style: design).padding(.horizontal, 12).padding(.bottom, 10)
+            }
+            Rectangle().fill(design.edge).frame(height: 1)
+            ForEach(shown) { run in
+                NavigationLink(value: DashboardRoute.run(repo, run)) {
+                    LabRunRow(style: design, run: run)
+                }.buttonStyle(GHRowStyle())
+                if run.status == "completed" && run.conclusion == "success" { quickDownloadRow(repo, run) }
+                if run.id != shown.last?.id { Rectangle().fill(design.edge).frame(height: 1) }
+            }
+            if let issue = store.issues[repo.id] {
+                Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(GH.red).font(.footnote).padding(12)
+            } else if shown.isEmpty {
+                if store.latest[repo.id] == nil { GHLoading(title: "Checking runs…") }
+                else { Text("No recent runs").font(.caption).foregroundStyle(GH.muted).padding(12) }
+            }
+        }.labPanel(design)
     }
     private func repositoryCard(_ repo: Repository) -> some View {
         let runs = store.latest[repo.id] ?? []
