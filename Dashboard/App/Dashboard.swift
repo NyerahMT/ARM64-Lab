@@ -247,7 +247,9 @@ struct DashboardView: View {
     @Environment(\.scenePhase) var phase
     @State private var settings = false
     @State private var query = ""
-    @AppStorage("dashboardDesignStyle") private var design: DashboardStyle = .classic
+    @AppStorage("dashboardControlStyle") private var design: DashboardStyle = .tactile
+    @State private var controlFilter: ControlFilter = .all
+    @State private var deliveredSession: ObjectIdentifier?
     @State private var showDesignLab = false
     @State private var path: [DashboardRoute] = []
     @State private var incomingLink: IncomingRunLink?
@@ -263,14 +265,30 @@ struct DashboardView: View {
         let runs = store.latest[repo.id] ?? []
         return !runs.contains(where: \.active) && runs.first?.conclusion == "failure"
     }.count }
-    var filtered: [Repository] { store.visible.filter { query.isEmpty || $0.full_name.localizedCaseInsensitiveContains(query) } }
+    var filtered: [Repository] {
+        store.visible.filter { repo in
+            (query.isEmpty || repo.full_name.localizedCaseInsensitiveContains(query)) &&
+            (design != .tactile || controlFilter.matches(store.latest[repo.id] ?? []))
+        }
+    }
+    private var runObservations: [ControlRunObservation] {
+        store.visible.flatMap { store.latest[$0.id] ?? [] }.map(ControlRunObservation.init)
+            .sorted { $0.key < $1.key }
+    }
+    private var quickFeedbackKey: String {
+        let id = store.quickSession.map { String(describing: ObjectIdentifier($0)) } ?? "none"
+        return "\(phase == .active):\(design.rawValue):\(id)"
+    }
+    private var readyCount: Int {
+        store.visible.filter { ControlFilter.ready.matches(store.latest[$0.id] ?? []) }.count
+    }
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     if design == .classic {
                         GHPageTitle(title: "Actions", subtitle: "Your repositories, builds and releases.")
-                    } else { LabPageHeading(style: design) }
+                    } else if design != .tactile { LabPageHeading(style: design) }
                     if openingLink { GHLoading(title: "Opening workflow run…").ghPanel() }
                     if let linkError {
                         VStack(alignment: .leading, spacing: 10) {
@@ -300,7 +318,13 @@ struct DashboardView: View {
                         }.ghPanel()
                     } else {
                         if design == .classic { overview }
-                        else {
+                        else if design == .tactile {
+                            ControlCommandDeck(active: activeCount, failed: failedCount, ready: readyCount,
+                                               checked: store.lastRefresh, busy: store.refreshing,
+                                               partial: !store.issues.isEmpty, filter: $controlFilter) {
+                                Task { await store.discover(force: true); await store.refresh(force: true) }
+                            }
+                        } else {
                             LabOverview(style: design, active: activeCount, failed: failedCount,
                                         repos: store.visible.count, runs: store.visible.flatMap { store.latest[$0.id] ?? [] },
                                         checked: store.lastRefresh, busy: store.refreshing, partial: !store.issues.isEmpty) {
@@ -308,7 +332,7 @@ struct DashboardView: View {
                             }
                         }
                         if let id = store.quickRunID, let repoID = store.quickRepoID,
-                           !store.visible.contains(where: { repo in
+                           !filtered.contains(where: { repo in
                                guard repo.id == repoID else { return false }
                                let runs = store.latest[repo.id] ?? []
                                let active = runs.filter(\.active)
@@ -325,25 +349,26 @@ struct DashboardView: View {
                             GHHeader(title: "Repositories", detail: "\(store.visible.count) pinned")
                             Button { settings = true } label: { Image(systemName: "slider.horizontal.3").frame(width: 32, height: 32) }.accessibilityLabel("Manage repositories")
                         }
-                        if store.visible.count > 3 { GHSearch(query: $query, prompt: "Find a repository") }
-                        if filtered.isEmpty { GHEmpty(icon: "magnifyingglass", title: "No matching repositories", message: "Try another search.").ghPanel() }
+                        if store.visible.count > 3 || design == .tactile { GHSearch(query: $query, prompt: "Find a repository") }
+                        if filtered.isEmpty { GHEmpty(icon: "magnifyingglass", title: "No matching repositories", message: "Try another filter or search.").ghPanel() }
                         ForEach(filtered) { repo in
                             if design == .classic { repositoryCard(repo) }
+                            else if design == .tactile { controlRepository(repo) }
                             else { experimentalRepositoryCard(repo) }
                         }
                     }
                 }.ghScreen()
-            }.background { LabBackdrop(style: design) }
+            }.background { if design == .tactile { ControlBackdrop() } else { LabBackdrop(style: design) } }
                 .navigationTitle("NyerahWorks").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button { showDesignLab = true } label: {
+                        Button { if design == .tactile { ControlHaptic.tap() }; showDesignLab = true } label: {
                             Label("Design Lab", systemImage: "paintpalette").labelStyle(.iconOnly)
                                 .foregroundStyle(design.accent)
                         }.accessibilityLabel("Design Lab, \(design.name)")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button { settings = true } label: { Image(systemName: "gearshape").foregroundStyle(GH.text) }.accessibilityLabel("Settings")
+                        Button { if design == .tactile { ControlHaptic.tap() }; settings = true } label: { Image(systemName: "gearshape").foregroundStyle(GH.text) }.accessibilityLabel("Settings")
                     }
                 }
                 .ghNavigation()
@@ -376,6 +401,41 @@ struct DashboardView: View {
         // Attach at the stack root so warm and cold launches use the same route.
         .onOpenURL { url in receive(url) }
         .task(id: linkLoadKey) { await openIncomingLink() }
+        .onChange(of: runObservations) { old, new in
+            guard design == .tactile, phase == .active else { return }
+            let prior = Set(old.filter(\.active).map(\.key))
+            let finished = new.filter { prior.contains($0.key) && !$0.active }
+            if finished.contains(where: { $0.conclusion == "failure" || $0.conclusion == "timed_out" }) {
+                ControlHaptic.outcome(false)
+            } else if finished.contains(where: { $0.conclusion == "success" }) {
+                ControlHaptic.outcome(true)
+            }
+        }
+        .onChange(of: store.quickMessage) { _, message in
+            guard design == .tactile, phase == .active, let message else { return }
+            if message.hasPrefix("Signing") || message.hasPrefix("Preparing installation") {
+                ControlHaptic.tap(.rigid)
+            }
+        }
+        .onChange(of: store.quickError) { _, error in
+            if design == .tactile, phase == .active, error != nil { ControlHaptic.outcome(false) }
+        }
+        .task(id: quickFeedbackKey) {
+            guard design == .tactile, phase == .active, let service = store.quickSession else { return }
+            let identity = ObjectIdentifier(service)
+            while !Task.isCancelled {
+                let snapshot = service.deliverySnapshot()
+                if snapshot.complete {
+                    if deliveredSession != identity {
+                        deliveredSession = identity
+                        ControlHaptic.outcome(true) // Package delivery, not installation confirmation.
+                    }
+                    break
+                }
+                if snapshot.stopped { break }
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { break }
+            }
+        }
         .alert("Unable to open run", isPresented: Binding(
             get: { linkError != nil && !path.isEmpty },
             set: { if !$0 { linkError = nil; incomingLink = nil } }
@@ -416,6 +476,8 @@ struct DashboardView: View {
                 throw APIError.message("GitHub returned a different repository or run.")
             }
             settings = false
+            showDesignLab = false
+            if design == .tactile { ControlHaptic.tap(.medium) }
             // Replace the navigation path; Back returns to the dashboard.
             path = [.run(repo, run)]
             openingLink = false; incomingLink = nil
@@ -494,6 +556,107 @@ struct DashboardView: View {
                 }
             }
         }.padding(.horizontal, 14).padding(.bottom, 12)
+    }
+    private func controlRepository(_ repo: Repository) -> some View {
+        let runs = store.latest[repo.id] ?? []
+        let active = runs.filter(\.active)
+        let shown = active.isEmpty ? Array(runs.prefix(1)) : active
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: repo.private ? "lock.fill" : "square.stack")
+                            .font(.caption.weight(.medium)).foregroundStyle(ControlMaterial.steel)
+                        Text(repo.name).font(.headline.weight(.semibold))
+                            .foregroundStyle(ControlMaterial.ink).lineLimit(2)
+                    }
+                    Text(repo.full_name).font(.caption2.monospaced())
+                        .foregroundStyle(ControlMaterial.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                NavigationLink(value: DashboardRoute.history(repo)) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundStyle(ControlMaterial.steel).frame(width: 44, height: 44)
+                }.buttonStyle(ControlPressStyle()).accessibilityLabel("History of \(repo.name)")
+            }
+            ControlHistoryRail(runs: runs)
+            ForEach(shown) { run in
+                NavigationLink(value: DashboardRoute.run(repo, run)) {
+                    ControlRunLane(run: run)
+                }.buttonStyle(ControlPressStyle(raised: false, weight: .medium))
+                if !run.active && run.conclusion == "success" {
+                    controlDownload(repo, run)
+                }
+            }
+            if let issue = store.issues[repo.id] {
+                Label(issue, systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(GH.red)
+            } else if shown.isEmpty {
+                Text(store.latest[repo.id] == nil ? "Checking runs…" : "No recent runs")
+                    .font(.caption).foregroundStyle(ControlMaterial.secondary).padding(.vertical, 8)
+            }
+        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).controlDeck()
+    }
+
+    private func controlDownload(_ repo: Repository, _ run: Run) -> some View {
+        let selected = store.quickRunID == run.id && store.quickRepoID == repo.id && store.quickAttempt == (run.run_attempt ?? 1)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button { Task { await store.quickInstall(repo, run) } } label: {
+                    HStack(spacing: 10) {
+                        if selected && store.quickBusy {
+                            ProgressView().controlSize(.small).tint(ControlMaterial.ink)
+                        } else {
+                            Image(systemName: "arrow.down.to.line").foregroundStyle(GH.green)
+                        }
+                        Text(selected && store.quickBusy ? "Preparing…" : "Download & install")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                            .foregroundStyle(ControlMaterial.secondary)
+                    }.foregroundStyle(ControlMaterial.ink)
+                        .padding(.horizontal, 12).frame(minHeight: 46)
+                }.buttonStyle(ControlPressStyle(weight: .medium)).disabled(store.quickBusy)
+                    .accessibilityLabel("Download and install \(repo.name) run \(run.run_number)")
+                if selected && !store.quickBusy && store.quickSession != nil {
+                    Button { store.clearQuickInstall() } label: {
+                        Image(systemName: "stop.fill").foregroundStyle(ControlMaterial.secondary)
+                            .frame(width: 46, height: 46)
+                    }.buttonStyle(ControlPressStyle()).accessibilityLabel("Stop installer")
+                }
+            }
+            if selected {
+                if let error = store.quickError {
+                    Text(error).font(.caption).foregroundStyle(GH.red)
+                    NavigationLink(value: DashboardRoute.run(repo, run)) {
+                        Label("Open artifacts", systemImage: "archivebox").font(.caption.weight(.medium))
+                            .foregroundStyle(ControlMaterial.blue)
+                    }
+                } else if let service = store.quickSession {
+                    TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                        let delivery = service.deliverySnapshot()
+                        VStack(alignment: .leading, spacing: 6) {
+                            if delivery.complete {
+                                Label("Package delivered · Check Home Screen", systemImage: "checkmark.circle")
+                                    .foregroundStyle(GH.green)
+                            } else if delivery.stopped {
+                                Text("Installer stopped. Download to retry.").foregroundStyle(ControlMaterial.secondary)
+                            } else if delivery.sent > 0 {
+                                ProgressView(value: Double(min(delivery.sent, delivery.total)), total: Double(max(1, delivery.total)))
+                                    .tint(GH.green)
+                                Text("Sending \(ByteCountFormatter.string(fromByteCount: Int64(clamping: delivery.sent), countStyle: .file))")
+                                    .foregroundStyle(ControlMaterial.secondary).monospacedDigit()
+                            } else {
+                                Text(store.quickMessage ?? "Waiting for iOS…").foregroundStyle(ControlMaterial.secondary)
+                            }
+                        }.font(.caption).padding(10).frame(maxWidth: .infinity, alignment: .leading).controlWell()
+                    }
+                } else if let message = store.quickMessage {
+                    Text(message).font(.caption).foregroundStyle(ControlMaterial.secondary)
+                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).controlWell()
+                }
+            }
+        }
     }
     private func experimentalRepositoryCard(_ repo: Repository) -> some View {
         let runs = store.latest[repo.id] ?? []

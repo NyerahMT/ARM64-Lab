@@ -1,10 +1,11 @@
 import SwiftUI
 
 enum DashboardStyle: String, CaseIterable, Identifiable {
-    case classic, graphite, liquid, mission, atlas, terminal, studio
+    case classic, graphite, liquid, mission, atlas, terminal, studio, tactile
     var id: String { rawValue }
     var name: String {
         switch self {
+        case .tactile: "Control Surface"
         case .classic: "Classic"
         case .graphite: "Graphite"
         case .liquid: "Liquid Executive"
@@ -16,6 +17,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     }
     var summary: String {
         switch self {
+        case .tactile: "Physical controls, machined surfaces, recessed run lanes"
         case .classic: "Original GitHub-inspired dashboard"
         case .graphite: "Matte charcoal, editorial typography, precise rows"
         case .liquid: "Selective glass, steel blue, layered depth"
@@ -27,6 +29,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     }
     var icon: String {
         switch self {
+        case .tactile: "slider.horizontal.3"
         case .classic: "list.bullet"
         case .graphite: "rectangle.split.1x2"
         case .liquid: "square.on.square"
@@ -38,6 +41,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     }
     var accent: Color {
         switch self {
+        case .tactile: Color(red: 0.55, green: 0.74, blue: 0.95)
         case .classic: GH.blue
         case .graphite: Color(red: 0.74, green: 0.82, blue: 0.93)
         case .liquid: Color(red: 0.43, green: 0.73, blue: 1)
@@ -49,6 +53,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     }
     var canvas: Color {
         switch self {
+        case .tactile: Color(red: 0.043, green: 0.047, blue: 0.055)
         case .classic: GH.canvas
         case .graphite: Color(white: 0.065)
         case .liquid: Color(red: 0.035, green: 0.055, blue: 0.085)
@@ -60,6 +65,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     }
     var panel: Color {
         switch self {
+        case .tactile: Color(red: 0.10, green: 0.115, blue: 0.14)
         case .classic: GH.surface
         case .graphite: Color(white: 0.10)
         case .liquid: Color(red: 0.09, green: 0.12, blue: 0.17)
@@ -71,6 +77,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     }
     var corner: CGFloat {
         switch self {
+        case .tactile: 11
         case .classic: 12
         case .graphite: 8
         case .liquid: 22
@@ -138,6 +145,7 @@ extension View {
 
 struct DesignLabPicker: View {
     @Binding var selected: DashboardStyle
+    @AppStorage("controlSurfaceHaptics") private var haptics = true
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
@@ -145,7 +153,8 @@ struct DesignLabPicker: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("Design Lab").font(.largeTitle.bold())
                     Text("Change the dashboard instantly. Same runs, same installer, same credentials.").foregroundStyle(GH.muted).font(.subheadline)
-                    ForEach(DashboardStyle.allCases) { style in
+                    Toggle("Physical feedback", isOn: $haptics).tint(GH.green).padding(12).ghPanel()
+                    ForEach([DashboardStyle.tactile, .classic]) { style in
                         Button {
                             selected = style
                             dismiss()
