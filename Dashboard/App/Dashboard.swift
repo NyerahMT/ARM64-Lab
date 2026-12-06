@@ -249,6 +249,14 @@ struct DashboardView: View {
     @State private var query = ""
     @AppStorage("dashboardControlStyle") private var design: DashboardStyle = .tactile
     @State private var controlFilter: ControlFilter = .all
+    @StateObject private var surfaceMotion = SurfaceMotion()
+    @AppStorage("controlSurfaceReflections") private var reflections = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    private var motionEnabled: Bool {
+        design == .tactile && reflections && !reduceMotion && !reduceTransparency &&
+        phase == .active && path.isEmpty && !settings && !showDesignLab
+    }
     @State private var deliveredSession: ObjectIdentifier?
     @State private var showDesignLab = false
     @State private var path: [DashboardRoute] = []
@@ -285,7 +293,7 @@ struct DashboardView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
+                LazyVStack(alignment: .leading, spacing: design == .tactile ? 13 : 20) {
                     if design == .classic {
                         GHPageTitle(title: "Actions", subtitle: "Your repositories, builds and releases.")
                     } else if design != .tactile { LabPageHeading(style: design) }
@@ -349,7 +357,7 @@ struct DashboardView: View {
                             GHHeader(title: "Repositories", detail: "\(store.visible.count) pinned")
                             Button { settings = true } label: { Image(systemName: "slider.horizontal.3").frame(width: 32, height: 32) }.accessibilityLabel("Manage repositories")
                         }
-                        if store.visible.count > 3 || design == .tactile { GHSearch(query: $query, prompt: "Find a repository") }
+                        if store.visible.count > 3 || !query.isEmpty { GHSearch(query: $query, prompt: "Find a repository") }
                         if filtered.isEmpty { GHEmpty(icon: "magnifyingglass", title: "No matching repositories", message: "Try another filter or search.").ghPanel() }
                         ForEach(filtered) { repo in
                             if design == .classic { repositoryCard(repo) }
@@ -359,6 +367,13 @@ struct DashboardView: View {
                     }
                 }.ghScreen()
             }.background { if design == .tactile { ControlBackdrop() } else { LabBackdrop(style: design) } }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if design == .tactile {
+                        SurfaceHeader(checked: store.lastRefresh, partial: !store.issues.isEmpty,
+                                      busy: store.refreshing, connected: store.api != nil, motion: surfaceMotion,
+                                      appearance: { showDesignLab = true }, settings: { settings = true })
+                    }
+                }
                 .navigationTitle("NyerahWorks").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -372,12 +387,15 @@ struct DashboardView: View {
                     }
                 }
                 .ghNavigation()
+                .toolbar(design == .tactile ? .hidden : .visible, for: .navigationBar)
                 .navigationDestination(for: DashboardRoute.self) { route in
-                    switch route {
-                    case .history(let repo): HistoryView(repo: repo)
-                    case .run(let repo, let run): RunDetail(repo: repo, initial: run)
-                    case .runners(let repo): RunnersView(repo: repo)
-                    }
+                    Group {
+                        switch route {
+                        case .history(let repo): HistoryView(repo: repo)
+                        case .run(let repo, let run): RunDetail(repo: repo, initial: run)
+                        case .runners(let repo): RunnersView(repo: repo)
+                        }
+                    }.toolbar(.visible, for: .navigationBar)
                 }
                 .sheet(isPresented: $showDesignLab) { DesignLabPicker(selected: $design) }
                 .sheet(isPresented: $settings, onDismiss: { Task { await store.refresh(force: true) } }) { SettingsView() }
@@ -400,6 +418,9 @@ struct DashboardView: View {
         }
         // Attach at the stack root so warm and cold launches use the same route.
         .onOpenURL { url in receive(url) }
+        .onChange(of: motionEnabled, initial: true) { _, enabled in surfaceMotion.setEnabled(enabled) }
+        .onAppear { surfaceMotion.setEnabled(motionEnabled) }
+        .onDisappear { surfaceMotion.setEnabled(false) }
         .task(id: linkLoadKey) { await openIncomingLink() }
         .onChange(of: runObservations) { old, new in
             guard design == .tactile, phase == .active else { return }
@@ -579,7 +600,7 @@ struct DashboardView: View {
                         .foregroundStyle(ControlMaterial.steel).frame(width: 44, height: 44)
                 }.buttonStyle(ControlPressStyle()).accessibilityLabel("History of \(repo.name)")
             }
-            ControlHistoryRail(runs: runs)
+            ControlHistoryRail(runs: runs) { run in path.append(.run(repo, run)) }
             ForEach(shown) { run in
                 NavigationLink(value: DashboardRoute.run(repo, run)) {
                     ControlRunLane(run: run)
@@ -595,7 +616,12 @@ struct DashboardView: View {
                 Text(store.latest[repo.id] == nil ? "Checking runs…" : "No recent runs")
                     .font(.caption).foregroundStyle(ControlMaterial.secondary).padding(.vertical, 8)
             }
-        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).controlDeck()
+        }.padding(active.isEmpty ? 11 : 15)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .controlPlate(radius: 12, elevated: !active.isEmpty)
+            .overlay {
+                if !active.isEmpty { SurfaceReflection(motion: surfaceMotion, radius: 12, strength: 0.6) }
+            }
     }
 
     private func controlDownload(_ repo: Repository, _ run: Run) -> some View {
@@ -615,7 +641,8 @@ struct DashboardView: View {
                         Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                             .foregroundStyle(ControlMaterial.secondary)
                     }.foregroundStyle(ControlMaterial.ink)
-                        .padding(.horizontal, 12).frame(minHeight: 46)
+                        .padding(.horizontal, 14).frame(minHeight: 50)
+                        .overlay { SurfaceReflection(motion: surfaceMotion, radius: 9, strength: 0.85) }
                 }.buttonStyle(ControlPressStyle(weight: .medium)).disabled(store.quickBusy)
                     .accessibilityLabel("Download and install \(repo.name) run \(run.run_number)")
                 if selected && !store.quickBusy && store.quickSession != nil {

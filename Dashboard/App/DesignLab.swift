@@ -146,6 +146,7 @@ extension View {
 struct DesignLabPicker: View {
     @Binding var selected: DashboardStyle
     @AppStorage("controlSurfaceHaptics") private var haptics = true
+    @AppStorage("controlSurfaceReflections") private var reflections = true
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
@@ -153,7 +154,12 @@ struct DesignLabPicker: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("Design Lab").font(.largeTitle.bold())
                     Text("Change the dashboard instantly. Same runs, same installer, same credentials.").foregroundStyle(GH.muted).font(.subheadline)
-                    Toggle("Physical feedback", isOn: $haptics).tint(GH.green).padding(12).ghPanel()
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle("Physical feedback", isOn: $haptics).tint(GH.green)
+                        GHRule()
+                        Toggle("Orientation reflections", isOn: $reflections).tint(GH.green)
+                        Text("Subtle lighting follows phone orientation only on the foreground dashboard. Reduce Motion and Reduce Transparency disable it.").font(.caption).foregroundStyle(GH.muted)
+                    }.padding(12).ghPanel()
                     ForEach([DashboardStyle.tactile, .classic]) { style in
                         Button {
                             selected = style

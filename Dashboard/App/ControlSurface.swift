@@ -1,12 +1,14 @@
 import SwiftUI
 import UIKit
+import CoreMotion
+import Combine
 
 // A small, fixed material system. Depth comes from actual layer separation,
 // contact shadows, pressed geometry and edge highlights, not neon outlines.
 enum ControlMaterial {
-    static let top = Color(red: 0.155, green: 0.168, blue: 0.19)
-    static let bottom = Color(red: 0.078, green: 0.085, blue: 0.10)
-    static let recess = Color(red: 0.045, green: 0.05, blue: 0.06)
+    static let top = Color(red: 0.115, green: 0.125, blue: 0.142)
+    static let bottom = Color(red: 0.085, green: 0.092, blue: 0.105)
+    static let recess = Color(red: 0.058, green: 0.063, blue: 0.073)
     static let ink = Color(red: 0.91, green: 0.93, blue: 0.95)
     static let secondary = Color(red: 0.63, green: 0.66, blue: 0.70)
     static let steel = Color(red: 0.71, green: 0.78, blue: 0.87)
@@ -18,11 +20,11 @@ enum ControlMaterial {
                                  startPoint: .top, endPoint: .bottom))
             .overlay {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(LinearGradient(colors: [.white.opacity(pressed ? 0.055 : 0.18),
-                                                           .white.opacity(0.045), .black.opacity(0.85)],
+                    .strokeBorder(LinearGradient(colors: [.white.opacity(pressed ? 0.045 : 0.13),
+                                                           .white.opacity(0.035), .black.opacity(0.38)],
                                                  startPoint: .top, endPoint: .bottom), lineWidth: 1)
             }
-            .shadow(color: .black.opacity(pressed ? 0.2 : 0.7), radius: pressed ? 1 : 6, x: 0, y: pressed ? 1 : 5)
+            .shadow(color: .black.opacity(pressed ? 0.12 : 0.40), radius: pressed ? 1 : 5, x: 0, y: pressed ? 1 : 3)
     }
 
     static func well(radius: CGFloat) -> some View {
@@ -46,6 +48,10 @@ enum ControlMaterial {
         generator.prepare()
         generator.impactOccurred()
     }
+    static func selection() {
+        guard enabled, UIApplication.shared.applicationState == .active else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
     static func outcome(_ success: Bool) {
         guard enabled, UIApplication.shared.applicationState == .active else { return }
         UINotificationFeedbackGenerator().notificationOccurred(success ? .success : .error)
@@ -66,10 +72,10 @@ struct ControlPressStyle: ButtonStyle {
                 if raised { ControlMaterial.face(radius: 9, pressed: pressed) }
                 else { RoundedRectangle(cornerRadius: 7).fill(.white.opacity(pressed ? 0.065 : 0)) }
             }
-            .scaleEffect(pressed && !reduceMotion ? 0.982 : 1)
+            .scaleEffect(pressed && !reduceMotion ? (raised ? 0.985 : 0.994) : 1)
             .offset(y: pressed && raised && !reduceMotion ? 2 : 0)
             .opacity(enabled ? 1 : 0.48)
-            .animation(reduceMotion ? nil : .spring(response: 0.23, dampingFraction: 0.77), value: pressed)
+            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.89), value: pressed)
             .onChange(of: pressed) { _, down in
                 if down { ControlHaptic.tap(weight) }
             }
@@ -79,6 +85,17 @@ struct ControlPressStyle: ButtonStyle {
 extension View {
     func controlDeck(radius: CGFloat = 13) -> some View {
         background { ControlMaterial.face(radius: radius) }
+    }
+    func controlPlate(radius: CGFloat = 12, elevated: Bool = false) -> some View {
+        background {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(elevated ? ControlMaterial.top : ControlMaterial.bottom)
+                .overlay {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(.white.opacity(elevated ? 0.11 : 0.065), lineWidth: 0.75)
+                }
+                .shadow(color: .black.opacity(elevated ? 0.28 : 0.10), radius: elevated ? 8 : 2, x: 0, y: elevated ? 4 : 1)
+        }
     }
     func controlWell(radius: CGFloat = 8) -> some View {
         background { ControlMaterial.well(radius: radius) }
@@ -96,11 +113,112 @@ extension View {
     }
 }
 
+// One foreground-only sensor stream. Only the reflection views observe its
+// values; navigation, run rows and the GitHub polling store do not.
+@MainActor final class SurfaceMotion: ObservableObject {
+    @Published private(set) var direction: CGPoint = .zero
+    private let manager = CMMotionManager()
+    private var baseline: CGPoint?
+    private var generation = 0
+
+    func setEnabled(_ enabled: Bool) {
+        if !enabled {
+            generation += 1
+            manager.stopDeviceMotionUpdates()
+            baseline = nil
+            if direction != .zero { direction = .zero }
+            return
+        }
+        guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
+        generation += 1
+        let token = generation
+        manager.deviceMotionUpdateInterval = 1.0 / 24.0
+        manager.startDeviceMotionUpdates(to: .main) { [weak self] sample, _ in
+            guard let gravity = sample?.gravity else { return }
+            let point = CGPoint(x: gravity.x, y: gravity.y)
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token, self.manager.isDeviceMotionActive else { return }
+                if self.baseline == nil { self.baseline = point }
+                let base = self.baseline ?? point
+                let target = CGPoint(x: max(-1, min(1, (point.x - base.x) * 2.5)),
+                                     y: max(-1, min(1, (point.y - base.y) * 2.5)))
+                let next = CGPoint(x: self.direction.x * 0.78 + target.x * 0.22,
+                                   y: self.direction.y * 0.78 + target.y * 0.22)
+                if abs(next.x - self.direction.x) + abs(next.y - self.direction.y) > 0.006 {
+                    self.direction = next
+                }
+            }
+        }
+    }
+}
+
+struct SurfaceReflection: View {
+    @ObservedObject var motion: SurfaceMotion
+    var radius: CGFloat = 13
+    var strength: Double = 1
+    var body: some View {
+        let center = UnitPoint(x: 0.40 + motion.direction.x * 0.24,
+                               y: 0.07 + motion.direction.y * 0.12)
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .fill(RadialGradient(colors: [.white.opacity(0.085 * strength), .clear],
+                                 center: center, startRadius: 0, endRadius: 165))
+            .overlay {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.13 * strength), .clear, .clear],
+                                                 startPoint: center, endPoint: .bottomTrailing), lineWidth: 1)
+            }
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+struct SurfaceHeader: View {
+    let checked: Date?
+    let partial: Bool
+    let busy: Bool
+    let connected: Bool
+    let motion: SurfaceMotion
+    let appearance: () -> Void
+    let settings: () -> Void
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("NyerahWorks").font(.system(.headline, design: .default).weight(.semibold))
+                    .tracking(-0.5).foregroundStyle(ControlMaterial.ink)
+                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 5) {
+                    Circle().fill(!connected ? GH.muted : partial ? GH.yellow : checked == nil ? GH.muted : GH.green)
+                        .frame(width: 6, height: 6)
+                    Text(!connected ? "Disconnected" : partial ? "Partial sync" : checked == nil ? "Connecting" : "Connected")
+                        .font(.caption2).foregroundStyle(ControlMaterial.secondary)
+                    if connected { GHFreshness(date: checked, busy: busy) }
+                }.lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button(action: appearance) {
+                Image(systemName: "slider.horizontal.3").font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(ControlMaterial.steel).frame(width: 44, height: 44)
+            }.buttonStyle(ControlPressStyle()).accessibilityLabel("Appearance")
+            Button(action: settings) {
+                Image(systemName: "gearshape").font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(ControlMaterial.steel).frame(width: 44, height: 44)
+            }.buttonStyle(ControlPressStyle()).accessibilityLabel("Settings")
+        }
+        .padding(9).padding(.leading, 5)
+        .background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 13))
+        .controlCommandGlass()
+        .overlay { SurfaceReflection(motion: motion, strength: 0.65) }
+        .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
+        .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 5)
+        .frame(maxWidth: 680)
+        .frame(maxWidth: .infinity)
+    }
+}
+
 struct ControlBackdrop: View {
     var body: some View {
         ZStack {
             Color(red: 0.037, green: 0.04, blue: 0.049)
-            LinearGradient(colors: [.white.opacity(0.038), .clear, .black.opacity(0.22)],
+            LinearGradient(colors: [.white.opacity(0.021), .clear, .black.opacity(0.22)],
                            startPoint: .top, endPoint: .bottom)
             Canvas { context, size in
                 // Sparse deterministic surface grain; no live animation or sensor polling.
@@ -111,7 +229,7 @@ struct ControlBackdrop: View {
                         path.addEllipse(in: CGRect(x: x + Double(shift), y: y, width: 0.65, height: 0.65))
                     }
                 }
-                context.fill(path, with: .color(.white.opacity(0.027)))
+                context.fill(path, with: .color(.white.opacity(0.014)))
             }
         }.ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
     }
@@ -142,24 +260,6 @@ struct ControlCommandDeck: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("NyerahWorks").font(.system(.title2, design: .default).weight(.semibold))
-                        .tracking(-0.8).foregroundStyle(ControlMaterial.ink)
-                    Text("WORKFLOW OPERATIONS").font(.system(.caption2, design: .monospaced).weight(.medium))
-                        .tracking(1.6).foregroundStyle(ControlMaterial.secondary)
-                }
-                Spacer(minLength: 6)
-                VStack(alignment: .trailing, spacing: 5) {
-                    HStack(spacing: 5) {
-                        Circle().fill(partial ? GH.yellow : checked == nil ? GH.muted : GH.green)
-                            .frame(width: 6, height: 6)
-                        Text(partial ? "Partial" : checked == nil ? "Connecting" : "Online")
-                            .font(.caption.weight(.medium))
-                    }.foregroundStyle(ControlMaterial.ink)
-                    GHFreshness(date: checked, busy: busy)
-                }
-            }
             HStack(spacing: 0) {
                 readout("Running", active, color: GH.yellow)
                 separator
@@ -189,7 +289,7 @@ struct ControlCommandDeck: View {
                         .frame(width: 44, height: 44)
                 }.buttonStyle(ControlPressStyle()).accessibilityLabel("Refresh workflows")
             }.padding(5).controlWell()
-        }.padding(14).controlDeck(radius: 15)
+        }.padding(10).controlPlate(radius: 12)
     }
 
     private var separator: some View {
@@ -198,7 +298,7 @@ struct ControlCommandDeck: View {
 
     private func readout(_ name: String, _ count: Int, color: Color) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(count.formatted()).font(.system(.title, design: .monospaced).weight(.medium))
+            Text(count.formatted()).font(.system(.title2, design: .default).weight(.semibold))
                 .monospacedDigit().foregroundStyle(count == 0 ? ControlMaterial.ink : color)
                 .contentTransition(.numericText())
             Text(name).font(.caption).foregroundStyle(ControlMaterial.secondary)
@@ -213,7 +313,7 @@ struct ControlRunLane: View {
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
             RoundedRectangle(cornerRadius: 1.5).fill(statusColor)
-                .frame(width: 3).frame(maxHeight: .infinity)
+                .frame(width: 2).frame(maxHeight: .infinity)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -247,23 +347,102 @@ struct ControlRunLane: View {
             Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                 .foregroundStyle(ControlMaterial.secondary).padding(.top, 3)
         }.padding(11).fixedSize(horizontal: false, vertical: true)
-            .controlWell(radius: 7)
+            .controlWell(radius: 8)
     }
 }
 
 struct ControlHistoryRail: View {
     let runs: [Run]
+    let open: (Run) -> Void
+    @State private var selection: Int64?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var recent: [Run] { Array(runs.prefix(24).reversed()) }
+    private var selected: Run? { recent.first { $0.id == selection } }
     var body: some View {
         if !recent.isEmpty {
-            HStack(spacing: 3) {
-                ForEach(recent) { run in
-                    RoundedRectangle(cornerRadius: 1.5).fill(StateIcon(state: run.state).color.opacity(0.8))
-                        .frame(height: 5)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Recent runs").font(.caption2.weight(.medium)).foregroundStyle(ControlMaterial.secondary)
+                    Spacer()
+                    Text(selected == nil ? "Scrub to inspect" : "Tap result to open")
+                        .font(.caption2).foregroundStyle(ControlMaterial.secondary)
                 }
-            }.padding(7).controlWell(radius: 4)
-                .accessibilityLabel("Recent runs, oldest to newest: " + recent.map(\.state).joined(separator: ", "))
+                GeometryReader { geometry in
+                    HStack(spacing: 3) {
+                        ForEach(recent) { run in
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(StateIcon(state: run.state).color.opacity(selection == run.id ? 1 : 0.58))
+                                .frame(height: selection == run.id ? 19 : 7)
+                                .overlay {
+                                    if selection == run.id {
+                                        RoundedRectangle(cornerRadius: 2).strokeBorder(.white.opacity(0.7), lineWidth: 1)
+                                    }
+                                }
+                        }
+                    }.padding(.horizontal, 7)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(SpatialTapGesture().onEnded { event in
+                            select(at: event.location.x, width: geometry.size.width)
+                        })
+                        .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { event in
+                            if abs(event.translation.width) > abs(event.translation.height) {
+                                select(at: event.location.x, width: geometry.size.width)
+                            }
+                        })
+                }.frame(height: 36).controlWell(radius: 6)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Recent runs")
+                    .accessibilityValue(selected.map { "Run \($0.run_number), \($0.state)" } ?? "\(recent.count) runs")
+                    .accessibilityHint("Swipe up or down to select a run")
+                    .accessibilityAdjustableAction { direction in
+                        let index = recent.firstIndex { $0.id == selection } ?? recent.count - 1
+                        switch direction {
+                        case .increment: select(index: min(index + 1, recent.count - 1))
+                        case .decrement: select(index: max(index - 1, 0))
+                        @unknown default: break
+                        }
+                    }
+                if let selected {
+                    HStack(spacing: 8) {
+                        Button { ControlHaptic.tap(.medium); open(selected) } label: {
+                            HStack(spacing: 8) {
+                                StateIcon(state: selected.state)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("#\(selected.run_number) · \(selected.title)")
+                                        .font(.caption.weight(.semibold)).foregroundStyle(ControlMaterial.ink).lineLimit(2)
+                                    Text(selected.state.capitalized + " · " + (selected.head_branch ?? "Unknown branch"))
+                                        .font(.caption2).foregroundStyle(ControlMaterial.secondary).lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                Text(selected.created_at, style: .relative).font(.caption2).foregroundStyle(ControlMaterial.secondary)
+                                Image(systemName: "chevron.right").font(.caption2)
+                            }.frame(minHeight: 44).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        Button { selection = nil; ControlHaptic.selection() } label: {
+                            Image(systemName: "xmark").font(.caption.weight(.medium))
+                                .frame(width: 44, height: 44)
+                        }.buttonStyle(.plain).accessibilityLabel("Clear run selection")
+                    }.padding(.horizontal, 8).controlWell()
+                }
+            }
+            .onChange(of: recent.map(\.id)) { _, ids in
+                if let selection, !ids.contains(selection) { self.selection = nil }
+            }
         }
+    }
+    private func select(at x: CGFloat, width: CGFloat) {
+        guard !recent.isEmpty, width > 14 else { return }
+        let usable = width - 14
+        let fraction = max(0, min(0.99999, (x - 7) / usable))
+        select(index: Int(fraction * CGFloat(recent.count)))
+    }
+    private func select(index: Int) {
+        guard recent.indices.contains(index), selection != recent[index].id else { return }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.10)) {
+            selection = recent[index].id
+        }
+        ControlHaptic.selection()
     }
 }
 
