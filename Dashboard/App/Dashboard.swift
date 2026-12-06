@@ -249,17 +249,6 @@ struct DashboardView: View {
     @State private var query = ""
     @AppStorage("dashboardControlStyle") private var design: DashboardStyle = .tactile
     @State private var controlFilter: ControlFilter = .all
-    @State private var compactHeader = false
-    @Namespace private var runTransition
-    @State private var transitionRunID: Int64?
-    @StateObject private var surfaceMotion = SurfaceMotion()
-    @AppStorage("controlSurfaceReflections") private var reflections = true
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    private var motionEnabled: Bool {
-        design == .tactile && reflections && !reduceMotion && !reduceTransparency &&
-        phase == .active && path.isEmpty && !settings && !showDesignLab
-    }
     @State private var deliveredSession: ObjectIdentifier?
     @State private var showDesignLab = false
     @State private var path: [DashboardRoute] = []
@@ -369,13 +358,11 @@ struct DashboardView: View {
                         }
                     }
                 }.ghScreen()
-            }.surfaceScrollObserver { compact in
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { compactHeader = compact }
             }.background { if design == .tactile { ControlBackdrop() } else { LabBackdrop(style: design) } }
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if design == .tactile {
                         SurfaceHeader(checked: store.lastRefresh, partial: !store.issues.isEmpty,
-                                      busy: store.refreshing, connected: store.api != nil, compact: compactHeader, motion: surfaceMotion,
+                                      busy: store.refreshing, connected: store.api != nil,
                                       appearance: { showDesignLab = true }, settings: { settings = true })
                     }
                 }
@@ -397,10 +384,7 @@ struct DashboardView: View {
                     Group {
                         switch route {
                         case .history(let repo): HistoryView(repo: repo)
-                        case .run(let repo, let run):
-                            RunDetail(repo: repo, initial: run)
-                                .surfaceTransitionDestination(id: run.id, namespace: runTransition,
-                                                              enabled: design == .tactile && !reduceMotion && transitionRunID == run.id)
+                        case .run(let repo, let run): RunDetail(repo: repo, initial: run)
                         case .runners(let repo): RunnersView(repo: repo)
                         }
                     }.toolbar(.visible, for: .navigationBar)
@@ -426,11 +410,7 @@ struct DashboardView: View {
         }
         // Attach at the stack root so warm and cold launches use the same route.
         .onOpenURL { url in receive(url) }
-        .onChange(of: motionEnabled, initial: true) { _, enabled in surfaceMotion.setEnabled(enabled) }
-        .onAppear { surfaceMotion.setEnabled(motionEnabled) }
-        .onDisappear { surfaceMotion.setEnabled(false) }
         .task(id: linkLoadKey) { await openIncomingLink() }
-        .onChange(of: path) { _, current in if current.isEmpty { transitionRunID = nil } }
         .onChange(of: runObservations) { old, new in
             guard design == .tactile, phase == .active else { return }
             let prior = Set(old.filter(\.active).map(\.key))
@@ -509,7 +489,6 @@ struct DashboardView: View {
             showDesignLab = false
             if design == .tactile { ControlHaptic.tap(.medium) }
             // Replace the navigation path; Back returns to the dashboard.
-            transitionRunID = nil
             path = [.run(repo, run)]
             openingLink = false; incomingLink = nil
         } catch {
@@ -607,18 +586,17 @@ struct DashboardView: View {
                 Spacer(minLength: 4)
                 SurfaceActions(canInstall: shown.first.map { !$0.active && $0.conclusion == "success" } ?? false,
                                installEnabled: !store.quickBusy,
-                               history: { transitionRunID = nil; path.append(.history(repo)) },
-                               openRun: shown.first.map { run in { openSurfaceRun(repo, run, zoom: true) } },
+                               history: { path.append(.history(repo)) },
+                               openRun: shown.first.map { run in { openSurfaceRun(repo, run) } },
                                install: {
                                    guard let run = shown.first, !run.active, run.conclusion == "success" else { return }
                                    Task { await store.quickInstall(repo, run) }
                                })
             }
-            ControlHistoryRail(runs: runs) { run in openSurfaceRun(repo, run, zoom: false) }
+            ControlHistoryRail(runs: runs) { run in openSurfaceRun(repo, run) }
             ForEach(shown) { run in
-                Button { openSurfaceRun(repo, run, zoom: true) } label: {
+                Button { openSurfaceRun(repo, run) } label: {
                     ControlRunLane(run: run)
-                        .surfaceTransitionSource(id: run.id, namespace: runTransition, enabled: !reduceMotion)
                 }.buttonStyle(ControlPressStyle(raised: false, weight: .medium))
                 if !run.active && run.conclusion == "success" {
                     controlDownload(repo, run)
@@ -634,13 +612,9 @@ struct DashboardView: View {
         }.padding(active.isEmpty ? 11 : 15)
             .frame(maxWidth: .infinity, alignment: .leading)
             .controlPlate(radius: 12, elevated: !active.isEmpty)
-            .overlay {
-                if !active.isEmpty { SurfaceReflection(motion: surfaceMotion, radius: 12, strength: 0.6) }
-            }
     }
 
-    private func openSurfaceRun(_ repo: Repository, _ run: Run, zoom: Bool) {
-        transitionRunID = zoom ? run.id : nil
+    private func openSurfaceRun(_ repo: Repository, _ run: Run) {
         path.append(.run(repo, run))
     }
 
@@ -650,7 +624,7 @@ struct DashboardView: View {
             HStack(spacing: 8) {
                 Button { Task { await store.quickInstall(repo, run) } } label: {
                     DeploymentFace(selected: selected, busy: store.quickBusy, message: store.quickMessage,
-                                   error: store.quickError, session: selected ? store.quickSession : nil, motion: surfaceMotion)
+                                   error: store.quickError, session: selected ? store.quickSession : nil)
                 }.buttonStyle(ControlPressStyle(weight: .medium))
                     .disabled(store.quickBusy)
                     .accessibilityLabel("Download and install \(repo.name) run \(run.run_number)")

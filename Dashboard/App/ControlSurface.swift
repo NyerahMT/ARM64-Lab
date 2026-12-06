@@ -1,7 +1,5 @@
 import SwiftUI
 import UIKit
-import CoreMotion
-import Combine
 
 // A small, fixed material system. Depth comes from actual layer separation,
 // contact shadows, pressed geometry and edge highlights, not neon outlines.
@@ -14,11 +12,10 @@ enum ControlMaterial {
     static let steel = Color(red: 0.71, green: 0.78, blue: 0.87)
     static let blue = Color(red: 0.52, green: 0.73, blue: 0.96)
 
-    static func face(radius: CGFloat, pressed: Bool = false, metal: Bool = true) -> some View {
+    static func face(radius: CGFloat, pressed: Bool = false) -> some View {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
             .fill(LinearGradient(colors: pressed ? [bottom, top] : [top, bottom],
                                  startPoint: .top, endPoint: .bottom))
-            .surfaceMetal(enabled: metal, strength: pressed ? 0.5 : 1)
             .overlay {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .strokeBorder(LinearGradient(colors: [.white.opacity(pressed ? 0.045 : 0.13),
@@ -40,34 +37,34 @@ enum ControlMaterial {
 }
 
 @MainActor enum ControlHaptic {
+    private static let soft = UIImpactFeedbackGenerator(style: .soft)
+    private static let medium = UIImpactFeedbackGenerator(style: .medium)
+    private static let rigid = UIImpactFeedbackGenerator(style: .rigid)
+    private static let selectionGenerator = UISelectionFeedbackGenerator()
+    private static let notification = UINotificationFeedbackGenerator()
+    private static var lastTick = Date.distantPast
     static var enabled: Bool {
         UserDefaults.standard.object(forKey: "controlSurfaceHaptics") as? Bool ?? true
     }
     static func tap(_ weight: UIImpactFeedbackGenerator.FeedbackStyle = .soft) {
         guard enabled, UIApplication.shared.applicationState == .active else { return }
-        let pulses: [(Double, Float, Float)]
         switch weight {
-        case .rigid: pulses = [(0, 0.56, 0.94), (0.035, 0.22, 0.65)]
-        case .medium, .heavy: pulses = [(0, 0.33, 0.52), (0.044, 0.48, 0.90)]
-        default: pulses = [(0, 0.25, 0.60)]
+        case .medium, .heavy: medium.impactOccurred(); medium.prepare()
+        case .rigid: rigid.impactOccurred(); rigid.prepare()
+        default: soft.impactOccurred(); soft.prepare()
         }
-        if SurfaceHapticEngine.shared.play(pulses) { return }
-        let generator = UIImpactFeedbackGenerator(style: weight)
-        generator.prepare()
-        generator.impactOccurred()
     }
     static func selection() {
         guard enabled, UIApplication.shared.applicationState == .active else { return }
-        if !SurfaceHapticEngine.shared.detent() { UISelectionFeedbackGenerator().selectionChanged() }
+        let now = Date()
+        guard now.timeIntervalSince(lastTick) >= 0.04 else { return }
+        lastTick = now
+        selectionGenerator.selectionChanged()
+        selectionGenerator.prepare()
     }
     static func outcome(_ success: Bool) {
         guard enabled, UIApplication.shared.applicationState == .active else { return }
-        let pulses: [(Double, Float, Float)] = success
-            ? [(0, 0.37, 0.55), (0.072, 0.52, 0.91)]
-            : [(0, 0.56, 0.65), (0.095, 0.42, 0.35), (0.19, 0.49, 0.72)]
-        if !SurfaceHapticEngine.shared.play(pulses) {
-            UINotificationFeedbackGenerator().notificationOccurred(success ? .success : .error)
-        }
+        notification.notificationOccurred(success ? .success : .error)
     }
 }
 
@@ -76,15 +73,13 @@ struct ControlPressStyle: ButtonStyle {
     var weight: UIImpactFeedbackGenerator.FeedbackStyle = .soft
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var enabled
-    @AppStorage("controlSurfaceMetal") private var metal = true
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = enabled && configuration.isPressed
         configuration.label
             .contentShape(Rectangle())
             .background {
-                if raised { ControlMaterial.face(radius: 9, pressed: pressed, metal: metal && !reduceTransparency) }
+                if raised { ControlMaterial.face(radius: 9, pressed: pressed) }
                 else { RoundedRectangle(cornerRadius: 7).fill(.white.opacity(pressed ? 0.065 : 0)) }
             }
             .scaleEffect(pressed && !reduceMotion ? (raised ? 0.985 : 0.994) : 1)
@@ -115,80 +110,6 @@ extension View {
     func controlWell(radius: CGFloat = 8) -> some View {
         background { ControlMaterial.well(radius: radius) }
     }
-    @ViewBuilder func controlCommandGlass() -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            self.glassEffect(.regular, in: .rect(cornerRadius: 13))
-        } else {
-            self.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
-        }
-        #else
-        self.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
-        #endif
-    }
-}
-
-// One foreground-only sensor stream. Only the reflection views observe its
-// values; navigation, run rows and the GitHub polling store do not.
-@MainActor final class SurfaceMotion: ObservableObject {
-    @Published private(set) var direction: CGPoint = .zero
-    private let manager = CMMotionManager()
-    private var baseline: CGPoint?
-    private var generation = 0
-
-    func setEnabled(_ enabled: Bool) {
-        if !enabled {
-            generation += 1
-            manager.stopDeviceMotionUpdates()
-            baseline = nil
-            if direction != .zero { direction = .zero }
-            return
-        }
-        guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
-        generation += 1
-        let token = generation
-        manager.deviceMotionUpdateInterval = 1.0 / 24.0
-        manager.startDeviceMotionUpdates(to: .main) { [weak self] sample, _ in
-            guard let gravity = sample?.gravity else { return }
-            let point = CGPoint(x: gravity.x, y: gravity.y)
-            Task { @MainActor [weak self] in
-                guard let self, self.generation == token, self.manager.isDeviceMotionActive else { return }
-                if self.baseline == nil { self.baseline = point }
-                let base = self.baseline ?? point
-                let target = CGPoint(x: max(-1, min(1, (point.x - base.x) * 2.5)),
-                                     y: max(-1, min(1, (point.y - base.y) * 2.5)))
-                let next = CGPoint(x: self.direction.x * 0.78 + target.x * 0.22,
-                                   y: self.direction.y * 0.78 + target.y * 0.22)
-                if abs(next.x - self.direction.x) + abs(next.y - self.direction.y) > 0.006 {
-                    self.direction = next
-                }
-            }
-        }
-    }
-}
-
-struct SurfaceReflection: View {
-    @ObservedObject var motion: SurfaceMotion
-    var radius: CGFloat = 13
-    var strength: Double = 1
-    @AppStorage("controlSurfaceMetal") private var metal = true
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    var body: some View {
-        Group {
-            if metal && !reduceTransparency {
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(.white)
-                    .colorEffect(ShaderLibrary.surfaceLight(.boundingRect,
-                                                            .float2(Float(motion.direction.x), Float(motion.direction.y)),
-                                                            .float(Float(strength))))
-            } else if !reduceTransparency {
-                let center = UnitPoint(x: 0.40 + motion.direction.x * 0.24, y: 0.07 + motion.direction.y * 0.12)
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(RadialGradient(colors: [.white.opacity(0.055 * strength), .clear],
-                                         center: center, startRadius: 0, endRadius: 165))
-            }
-        }.allowsHitTesting(false).accessibilityHidden(true)
-    }
 }
 
 struct SurfaceHeader: View {
@@ -196,8 +117,6 @@ struct SurfaceHeader: View {
     let partial: Bool
     let busy: Bool
     let connected: Bool
-    let compact: Bool
-    let motion: SurfaceMotion
     let appearance: () -> Void
     let settings: () -> Void
     var body: some View {
@@ -206,13 +125,13 @@ struct SurfaceHeader: View {
                 Text("NyerahWorks").font(.system(.headline, design: .default).weight(.semibold))
                     .tracking(-0.5).foregroundStyle(ControlMaterial.ink)
                     .accessibilityAddTraits(.isHeader)
-                if !compact { HStack(spacing: 5) {
+                HStack(spacing: 5) {
                     Circle().fill(!connected ? GH.muted : partial ? GH.yellow : checked == nil ? GH.muted : GH.green)
                         .frame(width: 6, height: 6)
                     Text(!connected ? "Disconnected" : partial ? "Partial sync" : checked == nil ? "Connecting" : "Connected")
                         .font(.caption2).foregroundStyle(ControlMaterial.secondary)
                     if connected { GHFreshness(date: checked, busy: busy) }
-                }.lineLimit(1) }
+                }.lineLimit(1)
             }
             Spacer(minLength: 4)
             Button(action: appearance) {
@@ -224,11 +143,8 @@ struct SurfaceHeader: View {
                     .foregroundStyle(ControlMaterial.steel).frame(width: 44, height: 44)
             }.buttonStyle(ControlPressStyle()).accessibilityLabel("Settings")
         }
-        .padding(compact ? 4 : 9).padding(.leading, 5)
-        .background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 13))
-        .controlCommandGlass()
-        .overlay { SurfaceReflection(motion: motion, strength: 0.65) }
-        .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
+        .padding(9).padding(.leading, 5)
+        .controlPlate(radius: 13, elevated: true)
         .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 5)
         .frame(maxWidth: 680)
         .frame(maxWidth: .infinity)
@@ -237,22 +153,8 @@ struct SurfaceHeader: View {
 
 struct ControlBackdrop: View {
     var body: some View {
-        ZStack {
-            Color(red: 0.037, green: 0.04, blue: 0.049)
-            LinearGradient(colors: [.white.opacity(0.021), .clear, .black.opacity(0.22)],
-                           startPoint: .top, endPoint: .bottom)
-            Canvas { context, size in
-                // Sparse deterministic surface grain; no live animation or sensor polling.
-                var path = Path()
-                for y in stride(from: 2.0, to: Double(size.height), by: 5.0) {
-                    for x in stride(from: 2.0, to: Double(size.width), by: 7.0) {
-                        let shift = (Int(y) % 3)
-                        path.addEllipse(in: CGRect(x: x + Double(shift), y: y, width: 0.65, height: 0.65))
-                    }
-                }
-                context.fill(path, with: .color(.white.opacity(0.014)))
-            }
-        }.ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+        Color(red: 0.037, green: 0.04, blue: 0.049)
+            .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -479,9 +381,7 @@ struct ControlHistoryRail: View {
     }
     private func select(index: Int) {
         guard recent.indices.contains(index), selection != recent[index].id else { return }
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.10)) {
-            selection = recent[index].id
-        }
+        selection = recent[index].id
         ControlHaptic.selection()
     }
 }

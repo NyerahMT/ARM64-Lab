@@ -146,8 +146,6 @@ extension View {
 struct DesignLabPicker: View {
     @Binding var selected: DashboardStyle
     @AppStorage("controlSurfaceHaptics") private var haptics = true
-    @AppStorage("controlSurfaceReflections") private var reflections = true
-    @AppStorage("controlSurfaceMetal") private var metal = true
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
@@ -156,10 +154,6 @@ struct DesignLabPicker: View {
                     Text("Appearance").font(.largeTitle.bold())
                     VStack(alignment: .leading, spacing: 12) {
                         Toggle("Physical feedback", isOn: $haptics).tint(GH.green)
-                        GHRule()
-                        Toggle("Orientation reflections", isOn: $reflections).tint(GH.green)
-                        GHRule()
-                        Toggle("Metal surface rendering", isOn: $metal).tint(GH.green)
                     }.padding(12).ghPanel()
                     ForEach([DashboardStyle.tactile, .classic]) { style in
                         Button {
