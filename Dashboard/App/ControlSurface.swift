@@ -14,10 +14,11 @@ enum ControlMaterial {
     static let steel = Color(red: 0.71, green: 0.78, blue: 0.87)
     static let blue = Color(red: 0.52, green: 0.73, blue: 0.96)
 
-    static func face(radius: CGFloat, pressed: Bool = false) -> some View {
+    static func face(radius: CGFloat, pressed: Bool = false, metal: Bool = true) -> some View {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
             .fill(LinearGradient(colors: pressed ? [bottom, top] : [top, bottom],
                                  startPoint: .top, endPoint: .bottom))
+            .surfaceMetal(enabled: metal, strength: pressed ? 0.5 : 1)
             .overlay {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .strokeBorder(LinearGradient(colors: [.white.opacity(pressed ? 0.045 : 0.13),
@@ -44,17 +45,29 @@ enum ControlMaterial {
     }
     static func tap(_ weight: UIImpactFeedbackGenerator.FeedbackStyle = .soft) {
         guard enabled, UIApplication.shared.applicationState == .active else { return }
+        let pulses: [(Double, Float, Float)]
+        switch weight {
+        case .rigid: pulses = [(0, 0.56, 0.94), (0.035, 0.22, 0.65)]
+        case .medium, .heavy: pulses = [(0, 0.33, 0.52), (0.044, 0.48, 0.90)]
+        default: pulses = [(0, 0.25, 0.60)]
+        }
+        if SurfaceHapticEngine.shared.play(pulses) { return }
         let generator = UIImpactFeedbackGenerator(style: weight)
         generator.prepare()
         generator.impactOccurred()
     }
     static func selection() {
         guard enabled, UIApplication.shared.applicationState == .active else { return }
-        UISelectionFeedbackGenerator().selectionChanged()
+        if !SurfaceHapticEngine.shared.detent() { UISelectionFeedbackGenerator().selectionChanged() }
     }
     static func outcome(_ success: Bool) {
         guard enabled, UIApplication.shared.applicationState == .active else { return }
-        UINotificationFeedbackGenerator().notificationOccurred(success ? .success : .error)
+        let pulses: [(Double, Float, Float)] = success
+            ? [(0, 0.37, 0.55), (0.072, 0.52, 0.91)]
+            : [(0, 0.56, 0.65), (0.095, 0.42, 0.35), (0.19, 0.49, 0.72)]
+        if !SurfaceHapticEngine.shared.play(pulses) {
+            UINotificationFeedbackGenerator().notificationOccurred(success ? .success : .error)
+        }
     }
 }
 
@@ -63,13 +76,15 @@ struct ControlPressStyle: ButtonStyle {
     var weight: UIImpactFeedbackGenerator.FeedbackStyle = .soft
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var enabled
+    @AppStorage("controlSurfaceMetal") private var metal = true
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = enabled && configuration.isPressed
         configuration.label
             .contentShape(Rectangle())
             .background {
-                if raised { ControlMaterial.face(radius: 9, pressed: pressed) }
+                if raised { ControlMaterial.face(radius: 9, pressed: pressed, metal: metal && !reduceTransparency) }
                 else { RoundedRectangle(cornerRadius: 7).fill(.white.opacity(pressed ? 0.065 : 0)) }
             }
             .scaleEffect(pressed && !reduceMotion ? (raised ? 0.985 : 0.994) : 1)
@@ -156,18 +171,23 @@ struct SurfaceReflection: View {
     @ObservedObject var motion: SurfaceMotion
     var radius: CGFloat = 13
     var strength: Double = 1
+    @AppStorage("controlSurfaceMetal") private var metal = true
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     var body: some View {
-        let center = UnitPoint(x: 0.40 + motion.direction.x * 0.24,
-                               y: 0.07 + motion.direction.y * 0.12)
-        RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .fill(RadialGradient(colors: [.white.opacity(0.085 * strength), .clear],
-                                 center: center, startRadius: 0, endRadius: 165))
-            .overlay {
+        Group {
+            if metal && !reduceTransparency {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.13 * strength), .clear, .clear],
-                                                 startPoint: center, endPoint: .bottomTrailing), lineWidth: 1)
+                    .fill(.white)
+                    .colorEffect(ShaderLibrary.surfaceLight(.boundingRect,
+                                                            .float2(Float(motion.direction.x), Float(motion.direction.y)),
+                                                            .float(Float(strength))))
+            } else if !reduceTransparency {
+                let center = UnitPoint(x: 0.40 + motion.direction.x * 0.24, y: 0.07 + motion.direction.y * 0.12)
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(RadialGradient(colors: [.white.opacity(0.055 * strength), .clear],
+                                         center: center, startRadius: 0, endRadius: 165))
             }
-            .allowsHitTesting(false).accessibilityHidden(true)
+        }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -176,6 +196,7 @@ struct SurfaceHeader: View {
     let partial: Bool
     let busy: Bool
     let connected: Bool
+    let compact: Bool
     let motion: SurfaceMotion
     let appearance: () -> Void
     let settings: () -> Void
@@ -185,13 +206,13 @@ struct SurfaceHeader: View {
                 Text("NyerahWorks").font(.system(.headline, design: .default).weight(.semibold))
                     .tracking(-0.5).foregroundStyle(ControlMaterial.ink)
                     .accessibilityAddTraits(.isHeader)
-                HStack(spacing: 5) {
+                if !compact { HStack(spacing: 5) {
                     Circle().fill(!connected ? GH.muted : partial ? GH.yellow : checked == nil ? GH.muted : GH.green)
                         .frame(width: 6, height: 6)
                     Text(!connected ? "Disconnected" : partial ? "Partial sync" : checked == nil ? "Connecting" : "Connected")
                         .font(.caption2).foregroundStyle(ControlMaterial.secondary)
                     if connected { GHFreshness(date: checked, busy: busy) }
-                }.lineLimit(1)
+                }.lineLimit(1) }
             }
             Spacer(minLength: 4)
             Button(action: appearance) {
@@ -203,7 +224,7 @@ struct SurfaceHeader: View {
                     .foregroundStyle(ControlMaterial.steel).frame(width: 44, height: 44)
             }.buttonStyle(ControlPressStyle()).accessibilityLabel("Settings")
         }
-        .padding(9).padding(.leading, 5)
+        .padding(compact ? 4 : 9).padding(.leading, 5)
         .background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 13))
         .controlCommandGlass()
         .overlay { SurfaceReflection(motion: motion, strength: 0.65) }
@@ -355,6 +376,8 @@ struct ControlHistoryRail: View {
     let runs: [Run]
     let open: (Run) -> Void
     @State private var selection: Int64?
+    @State private var dragActive = false
+    @State private var dragOffset: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var recent: [Run] { Array(runs.prefix(24).reversed()) }
     private var selected: Run? { recent.first { $0.id == selection } }
@@ -364,33 +387,50 @@ struct ControlHistoryRail: View {
                 HStack {
                     Text("Recent runs").font(.caption2.weight(.medium)).foregroundStyle(ControlMaterial.secondary)
                     Spacer()
-                    Text(selected == nil ? "Scrub to inspect" : "Tap result to open")
+                    Text(selected.map { "#\($0.run_number)" } ?? "\(recent.count) runs")
                         .font(.caption2).foregroundStyle(ControlMaterial.secondary)
                 }
                 GeometryReader { geometry in
-                    HStack(spacing: 3) {
-                        ForEach(recent) { run in
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(StateIcon(state: run.state).color.opacity(selection == run.id ? 1 : 0.58))
-                                .frame(height: selection == run.id ? 19 : 7)
-                                .overlay {
-                                    if selection == run.id {
-                                        RoundedRectangle(cornerRadius: 2).strokeBorder(.white.opacity(0.7), lineWidth: 1)
-                                    }
-                                }
+                    let step = max(1, (geometry.size.width - 14) / CGFloat(recent.count))
+                    let index = recent.firstIndex { $0.id == selection }
+                    ZStack(alignment: .leading) {
+                        HStack(spacing: 0) {
+                            ForEach(Array(recent.enumerated()), id: \.element.id) { i, run in
+                                let distance = abs((index ?? -10) - i)
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(StateIcon(state: run.state).color.opacity(selection == run.id ? 1 : 0.62))
+                                    .frame(width: max(2, step - 3), height: distance == 0 ? 25 : distance == 1 ? 15 : 8)
+                                    .frame(width: step)
+                            }
+                        }.padding(.horizontal, 7)
+                        if let index {
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(.white.opacity(0.065))
+                                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.white.opacity(0.22), lineWidth: 1) }
+                                .frame(width: max(12, step + 4), height: 33)
+                                .position(x: 7 + (CGFloat(index) + 0.5) * step + dragOffset, y: geometry.size.height / 2)
+                                .allowsHitTesting(false)
                         }
-                    }.padding(.horizontal, 7)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                         .gesture(SpatialTapGesture().onEnded { event in
                             select(at: event.location.x, width: geometry.size.width)
                         })
-                        .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { event in
-                            if abs(event.translation.width) > abs(event.translation.height) {
-                                select(at: event.location.x, width: geometry.size.width)
-                            }
+                        .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { event in
+                            guard dragActive || abs(event.translation.width) > abs(event.translation.height) else { return }
+                            dragActive = true
+                            let edge = max(7, geometry.size.width - 7)
+                            let overflow = event.location.x < 7 ? event.location.x - 7 : max(0, event.location.x - edge)
+                            dragOffset = reduceMotion ? 0 : max(-5, min(5, overflow * 0.16))
+                            select(at: event.location.x, width: geometry.size.width)
+                        }.onEnded { event in
+                            guard dragActive else { return }
+                            dragActive = false
+                            let projected = event.location.x + max(-step * 2, min(step * 2, (event.predictedEndLocation.x - event.location.x) * 0.18))
+                            select(at: reduceMotion ? event.location.x : projected, width: geometry.size.width)
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.9)) { dragOffset = 0 }
                         })
-                }.frame(height: 36).controlWell(radius: 6)
+                }.frame(height: 44).controlWell(radius: 6)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Recent runs")
                     .accessibilityValue(selected.map { "Run \($0.run_number), \($0.state)" } ?? "\(recent.count) runs")

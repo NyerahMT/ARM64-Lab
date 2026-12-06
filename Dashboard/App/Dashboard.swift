@@ -249,6 +249,9 @@ struct DashboardView: View {
     @State private var query = ""
     @AppStorage("dashboardControlStyle") private var design: DashboardStyle = .tactile
     @State private var controlFilter: ControlFilter = .all
+    @State private var compactHeader = false
+    @Namespace private var runTransition
+    @State private var transitionRunID: Int64?
     @StateObject private var surfaceMotion = SurfaceMotion()
     @AppStorage("controlSurfaceReflections") private var reflections = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -366,11 +369,13 @@ struct DashboardView: View {
                         }
                     }
                 }.ghScreen()
+            }.surfaceScrollObserver { compact in
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { compactHeader = compact }
             }.background { if design == .tactile { ControlBackdrop() } else { LabBackdrop(style: design) } }
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if design == .tactile {
                         SurfaceHeader(checked: store.lastRefresh, partial: !store.issues.isEmpty,
-                                      busy: store.refreshing, connected: store.api != nil, motion: surfaceMotion,
+                                      busy: store.refreshing, connected: store.api != nil, compact: compactHeader, motion: surfaceMotion,
                                       appearance: { showDesignLab = true }, settings: { settings = true })
                     }
                 }
@@ -392,7 +397,10 @@ struct DashboardView: View {
                     Group {
                         switch route {
                         case .history(let repo): HistoryView(repo: repo)
-                        case .run(let repo, let run): RunDetail(repo: repo, initial: run)
+                        case .run(let repo, let run):
+                            RunDetail(repo: repo, initial: run)
+                                .surfaceTransitionDestination(id: run.id, namespace: runTransition,
+                                                              enabled: design == .tactile && !reduceMotion && transitionRunID == run.id)
                         case .runners(let repo): RunnersView(repo: repo)
                         }
                     }.toolbar(.visible, for: .navigationBar)
@@ -422,6 +430,7 @@ struct DashboardView: View {
         .onAppear { surfaceMotion.setEnabled(motionEnabled) }
         .onDisappear { surfaceMotion.setEnabled(false) }
         .task(id: linkLoadKey) { await openIncomingLink() }
+        .onChange(of: path) { _, current in if current.isEmpty { transitionRunID = nil } }
         .onChange(of: runObservations) { old, new in
             guard design == .tactile, phase == .active else { return }
             let prior = Set(old.filter(\.active).map(\.key))
@@ -500,6 +509,7 @@ struct DashboardView: View {
             showDesignLab = false
             if design == .tactile { ControlHaptic.tap(.medium) }
             // Replace the navigation path; Back returns to the dashboard.
+            transitionRunID = nil
             path = [.run(repo, run)]
             openingLink = false; incomingLink = nil
         } catch {
@@ -595,15 +605,20 @@ struct DashboardView: View {
                         .foregroundStyle(ControlMaterial.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                NavigationLink(value: DashboardRoute.history(repo)) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .foregroundStyle(ControlMaterial.steel).frame(width: 44, height: 44)
-                }.buttonStyle(ControlPressStyle()).accessibilityLabel("History of \(repo.name)")
+                SurfaceActions(canInstall: shown.first.map { !$0.active && $0.conclusion == "success" } ?? false,
+                               installEnabled: !store.quickBusy,
+                               history: { transitionRunID = nil; path.append(.history(repo)) },
+                               openRun: shown.first.map { run in { openSurfaceRun(repo, run, zoom: true) } },
+                               install: {
+                                   guard let run = shown.first, !run.active, run.conclusion == "success" else { return }
+                                   Task { await store.quickInstall(repo, run) }
+                               })
             }
-            ControlHistoryRail(runs: runs) { run in path.append(.run(repo, run)) }
+            ControlHistoryRail(runs: runs) { run in openSurfaceRun(repo, run, zoom: false) }
             ForEach(shown) { run in
-                NavigationLink(value: DashboardRoute.run(repo, run)) {
+                Button { openSurfaceRun(repo, run, zoom: true) } label: {
                     ControlRunLane(run: run)
+                        .surfaceTransitionSource(id: run.id, namespace: runTransition, enabled: !reduceMotion)
                 }.buttonStyle(ControlPressStyle(raised: false, weight: .medium))
                 if !run.active && run.conclusion == "success" {
                     controlDownload(repo, run)
@@ -624,26 +639,20 @@ struct DashboardView: View {
             }
     }
 
+    private func openSurfaceRun(_ repo: Repository, _ run: Run, zoom: Bool) {
+        transitionRunID = zoom ? run.id : nil
+        path.append(.run(repo, run))
+    }
+
     private func controlDownload(_ repo: Repository, _ run: Run) -> some View {
         let selected = store.quickRunID == run.id && store.quickRepoID == repo.id && store.quickAttempt == (run.run_attempt ?? 1)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Button { Task { await store.quickInstall(repo, run) } } label: {
-                    HStack(spacing: 10) {
-                        if selected && store.quickBusy {
-                            ProgressView().controlSize(.small).tint(ControlMaterial.ink)
-                        } else {
-                            Image(systemName: "arrow.down.to.line").foregroundStyle(GH.green)
-                        }
-                        Text(selected && store.quickBusy ? "Preparing…" : "Download & install")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer(minLength: 4)
-                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
-                            .foregroundStyle(ControlMaterial.secondary)
-                    }.foregroundStyle(ControlMaterial.ink)
-                        .padding(.horizontal, 14).frame(minHeight: 50)
-                        .overlay { SurfaceReflection(motion: surfaceMotion, radius: 9, strength: 0.85) }
-                }.buttonStyle(ControlPressStyle(weight: .medium)).disabled(store.quickBusy)
+                    DeploymentFace(selected: selected, busy: store.quickBusy, message: store.quickMessage,
+                                   error: store.quickError, session: selected ? store.quickSession : nil, motion: surfaceMotion)
+                }.buttonStyle(ControlPressStyle(weight: .medium))
+                    .disabled(store.quickBusy)
                     .accessibilityLabel("Download and install \(repo.name) run \(run.run_number)")
                 if selected && !store.quickBusy && store.quickSession != nil {
                     Button { store.clearQuickInstall() } label: {
@@ -652,39 +661,15 @@ struct DashboardView: View {
                     }.buttonStyle(ControlPressStyle()).accessibilityLabel("Stop installer")
                 }
             }
-            if selected {
-                if let error = store.quickError {
-                    Text(error).font(.caption).foregroundStyle(GH.red)
-                    NavigationLink(value: DashboardRoute.run(repo, run)) {
-                        Label("Open artifacts", systemImage: "archivebox").font(.caption.weight(.medium))
-                            .foregroundStyle(ControlMaterial.blue)
-                    }
-                } else if let service = store.quickSession {
-                    TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-                        let delivery = service.deliverySnapshot()
-                        VStack(alignment: .leading, spacing: 6) {
-                            if delivery.complete {
-                                Label("Package delivered · Check Home Screen", systemImage: "checkmark.circle")
-                                    .foregroundStyle(GH.green)
-                            } else if delivery.stopped {
-                                Text("Installer stopped. Download to retry.").foregroundStyle(ControlMaterial.secondary)
-                            } else if delivery.sent > 0 {
-                                ProgressView(value: Double(min(delivery.sent, delivery.total)), total: Double(max(1, delivery.total)))
-                                    .tint(GH.green)
-                                Text("Sending \(ByteCountFormatter.string(fromByteCount: Int64(clamping: delivery.sent), countStyle: .file))")
-                                    .foregroundStyle(ControlMaterial.secondary).monospacedDigit()
-                            } else {
-                                Text(store.quickMessage ?? "Waiting for iOS…").foregroundStyle(ControlMaterial.secondary)
-                            }
-                        }.font(.caption).padding(10).frame(maxWidth: .infinity, alignment: .leading).controlWell()
-                    }
-                } else if let message = store.quickMessage {
-                    Text(message).font(.caption).foregroundStyle(ControlMaterial.secondary)
-                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).controlWell()
+            if selected && store.quickError != nil {
+                NavigationLink(value: DashboardRoute.run(repo, run)) {
+                    Label("Open artifacts", systemImage: "archivebox").font(.caption.weight(.medium))
+                        .foregroundStyle(ControlMaterial.blue)
                 }
             }
         }
     }
+
     private func experimentalRepositoryCard(_ repo: Repository) -> some View {
         let runs = store.latest[repo.id] ?? []
         let active = runs.filter(\.active)
