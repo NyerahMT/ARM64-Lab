@@ -2,7 +2,9 @@
 #define GL_FREESTANDING_H
 #include <stdint.h>
 #include <stddef.h>
+#ifndef NULL
 #define NULL ((void*)0)
+#endif
 extern int printf(const char*,...);
 extern int snprintf(char*,size_t,const char*,...);
 extern int setenv(const char*,const char*,int);
