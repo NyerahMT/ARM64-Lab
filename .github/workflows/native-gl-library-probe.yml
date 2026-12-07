@@ -13,7 +13,7 @@ jobs:
   native-ios-graphics:
     # Intel host avoids the intermittent hosted ARM64 allocation issue.
     runs-on: macos-26-intel
-    timeout-minutes: 35
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -23,7 +23,7 @@ jobs:
         run: bash native-gl-probe/build.sh
 
       - name: Simulator runtime and Metal execution gate
-        timeout-minutes: 28
+        timeout-minutes: 33
         shell: bash
         run: |
           set -euo pipefail
@@ -94,6 +94,13 @@ jobs:
           match,_,__,path,udid,sdk,rv=max(candidates)
           print("SIM_XCODE_SELECTION",path,"sdk",sdk,"runtime",rv,"exact_major_minor_match",match)
           with open(sys.argv[3],"w") as f: f.write(path+"\n"+udid+"\n")
+          seen=set()
+          with open(sys.argv[3]+".tsv","w") as f:
+              for matched,_,__,xc,device,sv,rv in sorted(candidates,reverse=True):
+                  if rv in seen: continue
+                  seen.add(rv)
+                  print(xc,device,sv,rv,sep="\t",file=f)
+                  if len(seen)==2: break
           PY
           export DEVELOPER_DIR="$(sed -n '1p' "$out/selection.txt")"
           udid="$(sed -n '2p' "$out/selection.txt")"
@@ -212,42 +219,114 @@ jobs:
           resources after-link
           bounded 20 xcrun vtool -show-build "$app/GraphicsSmoke"
           bounded 30 codesign --force --sign - "$app"
-          echo "SIM_DEVICE $udid"
-          trap 'bounded 25 xcrun simctl shutdown "$udid" || true' EXIT
-          bounded 90 xcrun simctl boot "$udid" || true
-          # Avoid waiting indefinitely on SpringBoard's bootstatus operation.
-          ready=0
-          for attempt in $(seq 1 20); do
-            echo "SIM_READINESS attempt=$attempt"
-            if bounded 12 xcrun simctl spawn "$udid" launchctl print system/com.apple.SpringBoard > "$out/springboard.txt" 2>&1 &&
-               grep -Eq 'state = running|pid = [1-9][0-9]*' "$out/springboard.txt"; then
-              ready=1
+          bundle=com.nyerahworks.graphicsmoke
+          evidence_root="$out"
+          active_udid=""
+          cleanup() {
+            if [[ -n "$active_udid" ]]; then
+              bounded 40 xcrun simctl shutdown "$active_udid" || true
+            fi
+          }
+          trap cleanup EXIT
+          install_diagnostics() {
+            bounded 20 xcrun simctl spawn "$udid" launchctl print system/com.apple.installd > "$out/installd.txt" 2>&1 || true
+            bounded 20 xcrun simctl spawn "$udid" launchctl print system/com.apple.lsd > "$out/lsd.txt" 2>&1 || true
+            bounded 30 xcrun simctl spawn "$udid" log show --last 5m --predicate 'process == "installd" OR process == "lsd" OR process == "SpringBoard"' > "$out/install-services.log" 2>&1 || true
+            resources install-diagnostics
+          }
+          attempt_runtime() {
+            local ready=0 data="" attempt
+            echo "SIM_DEVICE $udid XCODE=$DEVELOPER_DIR"
+            active_udid="$udid"
+            bounded 90 xcrun simctl boot "$udid" || true
+            for attempt in $(seq 1 6); do
+              echo "SIM_INSTALL_READINESS attempt=$attempt"
+              if bounded 20 xcrun simctl spawn "$udid" launchctl print system/com.apple.SpringBoard > "$out/springboard-$attempt.txt" 2>&1 &&
+                 grep -Eq 'state = running|pid = [1-9][0-9]*' "$out/springboard-$attempt.txt" &&
+                 bounded 30 xcrun simctl listapps "$udid" > "$out/listapps-$attempt.txt" 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 5
+            done
+            echo "SIM_INSTALL_READINESS confirmed=$ready"
+            if [[ "$ready" != 1 ]]; then
+              echo "SIM_BLOCKER application listing service did not respond; bounded installation trial follows"
+            fi
+            resources before-install
+            if ! bounded 180 xcrun simctl install "$udid" "$app"; then
+              echo "SIM_BLOCKER installation failed on $udid"
+              install_diagnostics
+              return 1
+            fi
+            echo "SIM_INSTALL_PASS $udid"
+            if ! bounded 90 xcrun simctl launch "$udid" "$bundle"; then
+              echo "SIM_BLOCKER launch failed on $udid"
+              install_diagnostics
+              return 1
+            fi
+            echo "SIM_LAUNCH_PASS $udid"
+            if ! data=$(python3 -c 'import subprocess,sys; print(subprocess.check_output(sys.argv[1:], timeout=45, text=True).strip())' xcrun simctl get_app_container "$udid" "$bundle" data); then
+              echo "SIM_BLOCKER data container unavailable"
+              install_diagnostics
+              return 1
+            fi
+            for attempt in $(seq 1 60); do
+              [[ ! -s "$data/Documents/result.json" ]] || break
+              sleep 2
+            done
+            bounded 25 xcrun simctl io "$udid" screenshot "$out/screenshot.png" || true
+            bounded 30 xcrun simctl spawn "$udid" log show --last 5m --predicate 'process == "GraphicsSmoke"' > "$out/app.log" 2>&1 || true
+            if [[ ! -s "$data/Documents/result.json" ]]; then
+              echo "SIM_BLOCKER launched app did not publish a result"
+              return 1
+            fi
+            cp "$data/Documents/result.json" "$out/result.json" || return 1
+            cat "$out/result.json"
+            return 0
+          }
+          result_found=0
+          while IFS=$'\t' read -r xc candidate sdkver runtime; do
+            [[ -n "$candidate" ]] || continue
+            export DEVELOPER_DIR="$xc"
+            udid="$candidate"
+            out="$evidence_root/runtime-$runtime"
+            mkdir -p "$out"
+            echo "SIM_RUNTIME_ATTEMPT runtime=$runtime sdk=$sdkver"
+            # The app was built once with minimum iOS 18, using only baseline APIs.
+            if attempt_runtime; then
+              cp "$out/result.json" "$evidence_root/result.json"
+              result_found=1
               break
             fi
-            sleep 3
-          done
-          if [[ "$ready" != 1 ]]; then
-            echo "SIM_READINESS SpringBoard probe did not confirm readiness; attempting bounded install anyway"
-          fi
-          bounded 20 xcrun simctl list devices > "$out/device-state.txt" || true
-          cat "$out/device-state.txt"
-          resources after-boot
-          bundle=com.nyerahworks.graphicsmoke
-          bounded 90 xcrun simctl install "$udid" "$app"
-          bounded 60 xcrun simctl launch "$udid" "$bundle"
-          data=$(python3 -c 'import subprocess,sys; print(subprocess.check_output(sys.argv[1:], timeout=30, text=True).strip())' xcrun simctl get_app_container "$udid" "$bundle" data)
-          for i in $(seq 1 45); do
-            if [[ -s "$data/Documents/result.json" ]]; then break; fi
-            sleep 2
-          done
-          bounded 25 xcrun simctl io "$udid" screenshot "$out/screenshot.png" || true
-          bounded 30 xcrun simctl spawn "$udid" log show --last 4m --predicate 'process == "GraphicsSmoke"' > "$out/app.log" 2>&1 || true
-          if [[ ! -s "$data/Documents/result.json" ]]; then
-            echo "SIM_BLOCKER app did not publish a result"
+            # Do not boot another runtime while the failed simulator remains running.
+            if ! bounded 60 xcrun simctl shutdown "$udid"; then
+              echo "SIM_FALLBACK_CLEANUP retrying shutdown"
+              bounded 60 xcrun simctl shutdown "$udid" || true
+            fi
+            if ! python3 - "$udid" <<'PY'
+          import json, subprocess, sys
+          try:
+              d=json.loads(subprocess.check_output(["xcrun","simctl","list","devices","-j"],timeout=25))
+              state=next((x["state"] for items in d["devices"].values() for x in items if x["udid"]==sys.argv[1]),None)
+              print("SIM_CLEANUP_STATE",state)
+              sys.exit(0 if state=="Shutdown" else 1)
+          except Exception as e:
+              print("SIM_CLEANUP_UNKNOWN",str(e))
+              sys.exit(1)
+          PY
+            then
+              echo "SIM_BLOCKER cannot safely start fallback while prior simulator is still active"
+              break
+            fi
+            active_udid=""
+            echo "SIM_FALLBACK attempting next installed runtime"
+          done < "$evidence_root/selection.txt.tsv"
+          out="$evidence_root"
+          if [[ "$result_found" != 1 ]]; then
+            echo "SIM_BLOCKER no runtime produced application results"
             exit 1
           fi
-          cp "$data/Documents/result.json" "$out/result.json"
-          cat "$out/result.json"
           python3 - "$out/result.json" <<'PY'
           import json,sys
           r=json.load(open(sys.argv[1]))
