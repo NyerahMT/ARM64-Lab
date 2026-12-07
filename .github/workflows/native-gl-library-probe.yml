@@ -13,7 +13,7 @@ jobs:
   native-ios-graphics:
     # Intel host avoids the intermittent hosted ARM64 allocation issue.
     runs-on: macos-26-intel
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -23,13 +23,32 @@ jobs:
         run: bash native-gl-probe/build.sh
 
       - name: Simulator runtime and Metal execution gate
-        timeout-minutes: 12
+        timeout-minutes: 16
         shell: bash
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/simulator-evidence"
           mkdir -p "$out"
-          exec > >(tee "$out/gate.log") 2>&1
+          # Use explicit command boundaries rather than a persistent tee process.
+          bounded() {
+            python3 - "$out/gate.log" "$@" <<'PY'
+          import datetime, subprocess, sys
+          path, limit, *cmd = sys.argv[1:]
+          def note(message):
+              line = f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {message}"
+              print(line, flush=True)
+              with open(path, "a") as f:
+                  print(line, file=f)
+          note("BEGIN " + repr(cmd))
+          try:
+              p = subprocess.run(cmd, timeout=int(limit))
+          except subprocess.TimeoutExpired:
+              note("TIMEOUT " + repr(cmd))
+              raise SystemExit(124)
+          note("END rc=" + str(p.returncode) + " " + repr(cmd))
+          raise SystemExit(p.returncode)
+          PY
+          }
           export DEVELOPER_DIR=/Applications/Xcode_26.0.1.app/Contents/Developer
           if [[ ! -d "$DEVELOPER_DIR" ]]; then unset DEVELOPER_DIR; fi
           xcodebuild -version
@@ -52,9 +71,24 @@ jobs:
           PY
           )
           echo "SIM_DEVICE $udid"
-          xcrun simctl boot "$udid" || true
-          trap 'xcrun simctl shutdown "$udid" || true' EXIT
-          xcrun simctl bootstatus "$udid" -b
+          trap 'bounded 25 xcrun simctl shutdown "$udid" || true' EXIT
+          bounded 60 xcrun simctl boot "$udid" || true
+          # Avoid waiting indefinitely on SpringBoard's bootstatus operation.
+          ready=0
+          for attempt in $(seq 1 20); do
+            echo "SIM_READINESS attempt=$attempt"
+            if bounded 12 xcrun simctl spawn "$udid" launchctl print system/com.apple.SpringBoard > "$out/springboard.txt" 2>&1 &&
+               grep -Eq 'state = running|pid = [1-9][0-9]*' "$out/springboard.txt"; then
+              ready=1
+              break
+            fi
+            sleep 3
+          done
+          if [[ "$ready" != 1 ]]; then
+            echo "SIM_READINESS SpringBoard probe did not confirm readiness; attempting bounded install anyway"
+          fi
+          bounded 20 xcrun simctl list devices > "$out/device-state.txt" || true
+          cat "$out/device-state.txt"
           app="$RUNNER_TEMP/GraphicsSmoke.app"
           mkdir -p "$app"
           cat > "$RUNNER_TEMP/sim-smoke.m" <<'OBJC'
@@ -160,19 +194,19 @@ jobs:
           </dict></plist>
           PLIST
           sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          xcrun --sdk iphonesimulator clang -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -fobjc-arc -O2 "$RUNNER_TEMP/sim-smoke.m" -framework UIKit -framework Foundation -framework Metal -o "$app/GraphicsSmoke"
-          xcrun vtool -show-build "$app/GraphicsSmoke"
-          codesign --force --sign - "$app"
+          bounded 90 xcrun --sdk iphonesimulator clang -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -fobjc-arc -O2 "$RUNNER_TEMP/sim-smoke.m" -framework UIKit -framework Foundation -framework Metal -o "$app/GraphicsSmoke"
+          bounded 20 xcrun vtool -show-build "$app/GraphicsSmoke"
+          bounded 30 codesign --force --sign - "$app"
           bundle=com.nyerahworks.graphicsmoke
-          xcrun simctl install "$udid" "$app"
-          xcrun simctl launch "$udid" "$bundle"
-          data=$(xcrun simctl get_app_container "$udid" "$bundle" data)
+          bounded 90 xcrun simctl install "$udid" "$app"
+          bounded 60 xcrun simctl launch "$udid" "$bundle"
+          data=$(python3 -c 'import subprocess,sys; print(subprocess.check_output(sys.argv[1:], timeout=30, text=True).strip())' xcrun simctl get_app_container "$udid" "$bundle" data)
           for i in $(seq 1 45); do
             if [[ -s "$data/Documents/result.json" ]]; then break; fi
             sleep 2
           done
-          xcrun simctl io "$udid" screenshot "$out/screenshot.png" || true
-          xcrun simctl spawn "$udid" log show --last 4m --predicate 'process == "GraphicsSmoke"' > "$out/app.log" 2>&1 || true
+          bounded 25 xcrun simctl io "$udid" screenshot "$out/screenshot.png" || true
+          bounded 30 xcrun simctl spawn "$udid" log show --last 4m --predicate 'process == "GraphicsSmoke"' > "$out/app.log" 2>&1 || true
           if [[ ! -s "$data/Documents/result.json" ]]; then
             echo "SIM_BLOCKER app did not publish a result"
             exit 1
