@@ -14,6 +14,7 @@ import UIKit
     // Store-owned state survives card reordering and automatic refresh.
     var quickRunID: Int64?
     var quickBusy = false
+    var quickIsSelfUpdate = false
     var quickMessage: String?
     var quickError: String?
     var quickSession: LocalInstaller?
@@ -76,7 +77,7 @@ import UIKit
         quickSession = nil
         if let signed = quickSigned { try? FileManager.default.removeItem(at: signed.deletingLastPathComponent()) }
         quickSigned = nil; quickRunID = nil; quickRepoID = nil; quickAttempt = nil
-        quickMessage = nil; quickError = nil
+        quickMessage = nil; quickError = nil; quickIsSelfUpdate = false
     }
     func quickInstall(_ repo: Repository, _ run: Run) async {
         let updatingDashboard = DashboardUpdate.isDashboard(repo, run)
@@ -91,6 +92,8 @@ import UIKit
         }
         clearQuickInstall()
         quickRunID = run.id; quickRepoID = repo.id; quickAttempt = run.run_attempt ?? 1
+        quickIsSelfUpdate = updatingDashboard
+        if updatingDashboard { UpdateJournal.begin(DashboardUpdate.currentBuild, run: run.id) }
         quickBusy = true; quickMessage = "Checking artifacts…"
         defer { quickBusy = false }
         do {
@@ -99,6 +102,7 @@ import UIKit
                   (current.run_attempt ?? 1) == (run.run_attempt ?? 1), self.api === api else {
                 throw APIError.message("This run changed. Refresh and select the successful build again.")
             }
+            if updatingDashboard { UpdateJournal.record("Run verified successful") }
             let available = try await api.artifacts(repo, run.id).filter { !$0.expired }
             let named = available.filter { updatingDashboard ? $0.name == DashboardUpdate.artifact : $0.name.lowercased().contains("ipa") }
             // Prefer an explicitly named IPA artifact. Never guess between multiple packages.
@@ -130,27 +134,51 @@ import UIKit
                 throw APIError.message(packages.isEmpty ? "This artifact contains no IPA. Open the run to download its files." : "This artifact contains multiple IPAs. Open the run to choose one.")
             }
             guard self.api === api else { throw APIError.message("GitHub account changed.") }
-            if updatingDashboard { try DashboardUpdate.validate(package.url) }
+            if updatingDashboard {
+                let metadata = try IPAMetadata.read(package.url)
+                UpdateJournal.record("Downloaded package build \(metadata.version)")
+                try DashboardUpdate.validate(package.url)
+                UpdateJournal.record("Bundle identifier and newer build verified")
+            }
             quickMessage = "Signing \(package.url.lastPathComponent)…"
             let signed = try await Task.detached(priority: .userInitiated) {
                 try LocalSigning.sign(package.url)
             }.value
             quickSigned = signed
-            if updatingDashboard { try DashboardUpdate.validate(signed) }
+            if updatingDashboard { try DashboardUpdate.validate(signed); UpdateJournal.record("Signing completed; signed package identity verified") }
             guard self.api === api else { throw APIError.message("GitHub account changed.") }
             quickMessage = "Preparing installation…"
-            let service = try await LocalInstaller.start(ipa: signed, online: LocalInstaller.onlineEnabled)
+            let service = try await LocalInstaller.start(ipa: signed, online: LocalInstaller.onlineEnabled, selfUpdate: updatingDashboard)
             quickSession = service
             guard self.api === api else { service.stop(); throw APIError.message("GitHub account changed.") }
             service.markHandoff(method: updatingDashboard ? "dashboard self-update" : "dashboard download")
             let opened = await UIApplication.shared.open(service.installURL)
+            if updatingDashboard { UpdateJournal.record(opened ? "iOS accepted URL handoff (not installation confirmation)" : "iOS declined direct URL handoff") }
+            if !opened && updatingDashboard {
+                await openUpdateInBrowser(service)
+                return
+            }
             guard opened else { service.stop(); throw APIError.message("iOS declined the installation request. Open the run for manual installation.") }
             quickMessage = updatingDashboard ? "Update requested. Confirm in iOS." : "Installation requested. Confirm in iOS."
         } catch {
+            if updatingDashboard { UpdateJournal.record("Update preparation failed; see displayed error") }
             quickSession?.stop()
             quickError = error.localizedDescription
             quickMessage = nil
         }
+    }
+    func openUpdateInBrowser(_ service: LocalInstaller) async {
+        guard quickIsSelfUpdate, quickSession === service, !service.deliverySnapshot().stopped else {
+            quickError = "The local installer has stopped. Start the update again."
+            return
+        }
+        quickError = nil
+        UpdateJournal.record("Opening browser installation page")
+        service.markHandoff(method: "dashboard update browser")
+        let opened = await UIApplication.shared.open(service.landingURL)
+        UpdateJournal.record(opened ? "Browser handoff accepted" : "Browser handoff declined")
+        if opened { quickMessage = "Tap Install / update in Safari, then confirm in iOS." }
+        else { quickError = "Unable to open installation page. Export the already signed package from Settings." }
     }
     func accept(_ run: Run, for repo: Repository) {
         guard var runs = latest[repo.id], let index = runs.firstIndex(where: { $0.id == run.id }) else { return }
@@ -633,6 +661,9 @@ struct DashboardView: View {
                             .frame(width: 46, height: 46)
                     }.buttonStyle(ControlPressStyle()).accessibilityLabel("Stop installer")
                 }
+            }
+            if selected && store.quickIsSelfUpdate && !store.quickBusy {
+                UpdateDiagnosticActions()
             }
             if selected && store.quickError != nil {
                 NavigationLink(value: DashboardRoute.run(repo, run)) {

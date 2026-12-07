@@ -12,8 +12,8 @@ import CoreGraphics
     }
     static let metal: UIImage = raster(CGSize(width: 480, height: 240)) { ctx in
         let w: CGFloat = 480, h: CGFloat = 240
-        let shades = [0.25, 0.17, 0.21, 0.14, 0.20, 0.13].map { UIColor(white: $0, alpha: 1).cgColor }
-        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: shades as CFArray, locations: [0, 0.13, 0.33, 0.57, 0.73, 1]) {
+        let shades = [0.34, 0.23, 0.25, 0.16, 0.22, 0.15].map { UIColor(white: $0, alpha: 1).cgColor }
+        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: shades as CFArray, locations: [0, 0.08, 0.24, 0.57, 0.84, 1]) {
             ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 65,y: h), options: [.drawsBeforeStartLocation,.drawsAfterEndLocation])
         }
         var seed: UInt64 = 0x81ac46b
@@ -23,11 +23,11 @@ import CoreGraphics
         }
         for i in 0..<480 {
             let n = noise()
-            ctx.setFillColor(UIColor(white: n > 0.49 ? 1 : 0, alpha: 0.009 + abs(n - 0.5) * 0.085).cgColor)
+            ctx.setFillColor(UIColor(white: n > 0.49 ? 1 : 0, alpha: 0.006 + abs(n - 0.5) * 0.038).cgColor)
             ctx.fill(CGRect(x: 0,y: CGFloat(i) * 0.5,width: w,height: 0.5))
             for _ in 0..<3 {
                 let x = noise() * w
-                ctx.setFillColor(UIColor(white: noise() > 0.5 ? 0.85 : 0.02, alpha: 0.029).cgColor)
+                ctx.setFillColor(UIColor(white: noise() > 0.5 ? 0.85 : 0.02, alpha: 0.017).cgColor)
                 ctx.fill(CGRect(x: x,y: CGFloat(i)*0.5,width: 10 + noise()*90,height: 0.5))
             }
         }
@@ -108,17 +108,17 @@ struct MachinedPlate: View {
                         .resizable()
                         .interpolation(.high)
                         .frame(width: proxy.size.width, height: proxy.size.height)
-                        .overlay(.black.opacity(pressed ? 0.32 : raised ? 0.04 : 0.15))
+                        .overlay(.black.opacity(pressed ? 0.40 : raised ? 0.08 : 0.22))
                         .clipped()
                 }
-                .clipShape(shape.inset(by: 2))
+                .clipShape(shape.inset(by: 3))
             }
             .overlay {
-                shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.42),.white.opacity(0.06),.black.opacity(0.88)],
-                                                 startPoint: .topLeading,endPoint: .bottomTrailing),lineWidth: 1.5)
+                shape.strokeBorder(LinearGradient(stops: [.init(color: .white.opacity(0.65), location: 0), .init(color: .gray.opacity(0.55), location: 0.20), .init(color: .black.opacity(0.70), location: 0.56), .init(color: .white.opacity(0.22), location: 0.90), .init(color: .black, location: 1)],
+                                                 startPoint: .topLeading,endPoint: .bottomTrailing),lineWidth: 2.5)
             }
             .overlay {
-                shape.inset(by: 2).strokeBorder(LinearGradient(colors: [.white.opacity(0.22),.clear,.black.opacity(0.65)],startPoint: .top,endPoint: .bottom),lineWidth: 0.75)
+                shape.inset(by: 3).strokeBorder(LinearGradient(colors: [.white.opacity(0.22),.clear,.black.opacity(0.65)],startPoint: .top,endPoint: .bottom),lineWidth: 0.75)
             }
             .clipShape(shape)
             .shadow(color: .black.opacity(pressed ? 0.25 : 0.60),radius: pressed ? 1 : raised ? 5 : 2,x: 0,y: pressed ? 1 : raised ? 4 : 2)
@@ -193,7 +193,7 @@ struct HardwareGlass: ViewModifier {
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), clearGlass && !reduceTransparency {
-            content.background(.black.opacity(0.17),in: RoundedRectangle(cornerRadius: 17))
+            content.background(.black.opacity(0.06),in: RoundedRectangle(cornerRadius: 17))
                 .glassEffect(.clear,in: .rect(cornerRadius: 17))
         } else {
             content.background { MachinedPlate(radius: 13,raised: true) }

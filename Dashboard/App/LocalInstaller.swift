@@ -12,6 +12,7 @@ final class LocalInstaller: @unchecked Sendable {
     private let ipa: URL
     private let hostname: String
     private let online: Bool
+    private var selfUpdate = false
     private var remoteManifest: URL?
     private let metadata: IPAMetadata
     private let nonce = UUID().uuidString
@@ -161,6 +162,7 @@ final class LocalInstaller: @unchecked Sendable {
     private func markStopped() {
         logLock.lock(); stopped = true; logLock.unlock()
         note("Listener stopped")
+        if selfUpdate { UpdateJournal.record("Listener stopped") }
     }
     @MainActor func stop() {
         if Self.current === self { Self.stopCurrent() }
@@ -175,6 +177,7 @@ final class LocalInstaller: @unchecked Sendable {
         if isInstaller { if package { packageRequests += 1 } else { manifestRequests += 1 } }
         logLock.unlock()
         note("\(isInstaller ? "After handoff" : "Preflight"): \(method) \(package ? "IPA" : "manifest")")
+        if selfUpdate && isInstaller { UpdateJournal.record("Installer request: \(method) \(package ? "IPA" : "manifest")") }
     }
     var installURL: URL {
         // Use Apple's documented no-path URL form; encode the nested manifest URL once.
@@ -220,7 +223,7 @@ final class LocalInstaller: @unchecked Sendable {
         params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(online ? hostname : "127.0.0.1"), port: .any)
         listener = try NWListener(using: params)
     }
-    @MainActor static func start(ipa: URL, online: Bool = false) async throws -> LocalInstaller {
+    @MainActor static func start(ipa: URL, online: Bool = false, selfUpdate: Bool = false) async throws -> LocalInstaller {
         guard current == nil else { throw APIError.message("Stop the previous local installer first.") }
         let hostname: String
         let identity: SecIdentity?
@@ -239,6 +242,7 @@ final class LocalInstaller: @unchecked Sendable {
         }
         guard current == nil else { throw APIError.message("Another installer started during validation.") }
         let service = try LocalInstaller(ipa: ipa, identity: identity, hostname: hostname, online: online)
+        service.selfUpdate = selfUpdate
         current = service
         do {
             try await service.listen()
@@ -265,10 +269,12 @@ final class LocalInstaller: @unchecked Sendable {
             let (page, landingResponse) = try await session.data(for: landing)
             guard (landingResponse as? HTTPURLResponse)?.statusCode == 200, page == service.landingPage else { throw APIError.message("Local installation page preflight failed.") }
             service.note("Manifest and installation page preflight passed")
+            if selfUpdate { UpdateJournal.record("Local range, manifest and installation-page preflight passed") }
             service.backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Install signed IPA") {
                 Task { @MainActor in
                     guard current === service else { return }
                     service.note("iOS ended background execution")
+                    if service.selfUpdate { UpdateJournal.record("iOS ended background execution before installer shutdown") }
                     stopCurrent()
                 }
             }
@@ -440,13 +446,15 @@ final class LocalInstaller: @unchecked Sendable {
             logLock.lock()
             if handedOff && fullPackage { fullDeliveryCompleted = true }
             logLock.unlock()
-            note("IPA response completed"); finish(c); return
+            note("IPA response completed")
+            if selfUpdate && fullPackage { UpdateJournal.record("Full IPA response completed; iOS installation result unknown") }
+            finish(c); return
         }
         do {
             guard let chunk = try handle.read(upToCount: Int(min(remaining, 256 * 1024))), !chunk.isEmpty else { try? handle.close(); c.cancel(); return }
             c.send(content: chunk, completion: .contentProcessed { [weak self] error in
                 guard let self else { try? handle.close(); c.cancel(); return }
-                if let error { self.note("IPA send failed: \(error.localizedDescription)"); try? handle.close(); c.cancel(); return }
+                if let error { self.note("IPA send failed: \(error.localizedDescription)"); if self.selfUpdate { UpdateJournal.record("IPA transmission failed") }; try? handle.close(); c.cancel(); return }
                 self.logLock.lock()
                 if self.handedOff { self.receivedBytes += UInt64(chunk.count) }
                 self.logLock.unlock()
