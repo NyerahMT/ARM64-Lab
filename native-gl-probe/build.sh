@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-test "$(uname -m)" = arm64
+case "$(uname -m)" in
+  arm64|x86_64) echo "NATIVE_GL_BUILD_HOST $(uname -m)" ;;
+  *) echo "Unsupported macOS build host" >&2; exit 1 ;;
+esac
+# The iPhoneOS compiler target below remains arm64 on either host.
 # Select a real iPhoneOS 26+ SDK on this runner; no external SDK extraction.
 selected=""
 for x in /Applications/Xcode*.app; do
