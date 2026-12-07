@@ -12,7 +12,7 @@ import CoreGraphics
     }
     static let metal: UIImage = raster(CGSize(width: 480, height: 240)) { ctx in
         let w: CGFloat = 480, h: CGFloat = 240
-        let shades = [0.24, 0.13, 0.19, 0.12, 0.20, 0.10].map { UIColor(white: $0, alpha: 1).cgColor }
+        let shades = [0.25, 0.17, 0.21, 0.14, 0.20, 0.13].map { UIColor(white: $0, alpha: 1).cgColor }
         if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: shades as CFArray, locations: [0, 0.13, 0.33, 0.57, 0.73, 1]) {
             ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 65,y: h), options: [.drawsBeforeStartLocation,.drawsAfterEndLocation])
         }
@@ -23,11 +23,11 @@ import CoreGraphics
         }
         for i in 0..<480 {
             let n = noise()
-            ctx.setFillColor(UIColor(white: n > 0.49 ? 1 : 0, alpha: 0.025 + abs(n - 0.5) * 0.24).cgColor)
+            ctx.setFillColor(UIColor(white: n > 0.49 ? 1 : 0, alpha: 0.009 + abs(n - 0.5) * 0.085).cgColor)
             ctx.fill(CGRect(x: 0,y: CGFloat(i) * 0.5,width: w,height: 0.5))
             for _ in 0..<3 {
                 let x = noise() * w
-                ctx.setFillColor(UIColor(white: noise() > 0.5 ? 0.85 : 0.02, alpha: 0.08).cgColor)
+                ctx.setFillColor(UIColor(white: noise() > 0.5 ? 0.85 : 0.02, alpha: 0.029).cgColor)
                 ctx.fill(CGRect(x: x,y: CGFloat(i)*0.5,width: 10 + noise()*90,height: 0.5))
             }
         }
@@ -37,14 +37,14 @@ import CoreGraphics
         ctx.setFillColor(UIColor(white: 0.07, alpha: 1).cgColor)
         ctx.fill(bounds)
         if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                              colors: [UIColor(white: 0.25,alpha: 1).cgColor, UIColor(white: 0.055,alpha: 1).cgColor] as CFArray,
+                              colors: [UIColor(white: 0.15,alpha: 1).cgColor, UIColor(white: 0.055,alpha: 1).cgColor] as CFArray,
                               locations: [0,1]) {
             ctx.drawRadialGradient(g,startCenter: CGPoint(x: 48,y: 10),startRadius: 0,
                                    endCenter: CGPoint(x: 48,y: 10),endRadius: 570,options: [.drawsAfterEndLocation])
         }
         for i in 0..<1400 {
             let a = CGFloat((i * 127 + 31) % 97) / 97
-            ctx.setFillColor(UIColor(white: i % 2 == 0 ? 0.9 : 0,alpha: 0.018 + a*0.035).cgColor)
+            ctx.setFillColor(UIColor(white: i % 2 == 0 ? 0.9 : 0,alpha: 0.005 + a*0.012).cgColor)
             ctx.fill(CGRect(x: 0,y: CGFloat(i)*0.5,width: 480,height: 0.5))
         }
     }
@@ -100,18 +100,27 @@ struct MachinedPlate: View {
         let shape = RoundedRectangle(cornerRadius: radius,style: .continuous)
         shape.fill(Color(white: 0.045))
             .overlay {
-                Image(uiImage: HardwareArtwork.metal)
-                    .resizable().scaledToFill()
-                    .overlay(.black.opacity(pressed ? 0.40 : raised ? 0.06 : 0.19))
-                    .clipShape(shape.inset(by: 2))
+                // GeometryReader receives the plate's actual dimensions.
+                // A fill-mode Image alone can grow beyond its parent's proposal;
+                // clipping its own expanded bounds does not clip the plate.
+                GeometryReader { proxy in
+                    Image(uiImage: HardwareArtwork.metal)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .overlay(.black.opacity(pressed ? 0.32 : raised ? 0.04 : 0.15))
+                        .clipped()
+                }
+                .clipShape(shape.inset(by: 2))
             }
             .overlay {
-                shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.64),.white.opacity(0.08),.black.opacity(0.95)],
+                shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.42),.white.opacity(0.06),.black.opacity(0.88)],
                                                  startPoint: .topLeading,endPoint: .bottomTrailing),lineWidth: 1.5)
             }
             .overlay {
                 shape.inset(by: 2).strokeBorder(LinearGradient(colors: [.white.opacity(0.22),.clear,.black.opacity(0.65)],startPoint: .top,endPoint: .bottom),lineWidth: 0.75)
             }
+            .clipShape(shape)
             .shadow(color: .black.opacity(pressed ? 0.25 : 0.60),radius: pressed ? 1 : raised ? 5 : 2,x: 0,y: pressed ? 1 : raised ? 4 : 2)
             .allowsHitTesting(false)
     }
@@ -175,7 +184,7 @@ struct HardwareBackground: View {
     @Environment(\.scenePhase) private var phase
     var body: some View {
         HardwareParallax(enabled: parallax && !reduceMotion && phase == .active, image: HardwareArtwork.chassis)
-            .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+            .clipped().ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 struct HardwareGlass: ViewModifier {
