@@ -13,7 +13,7 @@ jobs:
   native-ios-graphics:
     # Intel host avoids the intermittent hosted ARM64 allocation issue.
     runs-on: macos-26-intel
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -23,7 +23,7 @@ jobs:
         run: bash native-gl-probe/build.sh
 
       - name: Simulator runtime and Metal execution gate
-        timeout-minutes: 16
+        timeout-minutes: 28
         shell: bash
         run: |
           set -euo pipefail
@@ -32,7 +32,7 @@ jobs:
           # Use explicit command boundaries rather than a persistent tee process.
           bounded() {
             python3 - "$out/gate.log" "$@" <<'PY'
-          import datetime, subprocess, sys
+          import datetime, os, signal, subprocess, sys
           path, limit, *cmd = sys.argv[1:]
           def note(message):
               line = f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {message}"
@@ -41,54 +41,65 @@ jobs:
                   print(line, file=f)
           note("BEGIN " + repr(cmd))
           try:
-              p = subprocess.run(cmd, timeout=int(limit))
+              p = subprocess.Popen(cmd, start_new_session=True)
+              rc = p.wait(timeout=int(limit))
           except subprocess.TimeoutExpired:
               note("TIMEOUT " + repr(cmd))
+              try:
+                  subprocess.run(["ps", "-axo", "pid,ppid,%cpu,%mem,etime,comm"], timeout=10)
+                  subprocess.run(["vm_stat"], timeout=10)
+              except subprocess.TimeoutExpired:
+                  pass
+              try:
+                  os.killpg(p.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              p.wait()
               raise SystemExit(124)
-          note("END rc=" + str(p.returncode) + " " + repr(cmd))
-          raise SystemExit(p.returncode)
+          note("END rc=" + str(rc) + " " + repr(cmd))
+          raise SystemExit(rc)
           PY
           }
-          export DEVELOPER_DIR=/Applications/Xcode_26.0.1.app/Contents/Developer
-          if [[ ! -d "$DEVELOPER_DIR" ]]; then unset DEVELOPER_DIR; fi
-          xcodebuild -version
-          xcrun --sdk iphonesimulator --show-sdk-version
-          xcrun simctl list runtimes -j > "$out/runtimes.json"
+          resources() {
+            echo "SIM_RESOURCES $1"
+            { date -u; sysctl hw.ncpu hw.memsize; vm_stat; uptime; df -h "$RUNNER_TEMP"; ps -axo pid,ppid,%cpu,%mem,etime,comm | sort -k3 -nr | head -n 20; } >> "$out/resources.log" 2>&1 || true
+          }
+          # Select an installed Xcode whose simulator SDK matches an available runtime.
           xcrun simctl list devices available -j > "$out/devices.json"
-          cat "$out/runtimes.json"
-          udid=$(python3 - "$out/devices.json" <<'PY'
+          : > "$out/xcode-sdks.tsv"
+          for x in /Applications/Xcode*.app; do
+            [[ -d "$x/Contents/Developer" ]] || continue
+            v=$(DEVELOPER_DIR="$x/Contents/Developer" xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null || true)
+            [[ "$v" =~ ^[0-9]+(\.[0-9]+)*$ ]] || continue
+            printf '%s\t%s\n' "$v" "$x/Contents/Developer" >> "$out/xcode-sdks.tsv"
+          done
+          cat "$out/xcode-sdks.tsv"
+          python3 - "$out/devices.json" "$out/xcode-sdks.tsv" "$out/selection.txt" <<'PY'
           import json,sys
           devices=json.load(open(sys.argv[1]))["devices"]
-          for runtime,items in sorted(devices.items(),reverse=True):
-              if "iOS-" not in runtime:
-                  continue
-              phones=[x for x in items if x.get("isAvailable") and x["name"].startswith("iPhone")]
-              if phones:
-                  print(sorted(phones,key=lambda x:x["state"]!="Booted")[0]["udid"])
-                  break
-          else:
-              raise SystemExit("SIM_BLOCKER no available iPhone simulator")
+          def version(v):
+              return tuple(int(x) for x in v.split("."))
+          candidates=[]
+          for line in open(sys.argv[2]):
+              sdk,path=line.rstrip("\n").split("\t",1)
+              if version(sdk)<(26,0): continue
+              for runtime,items in devices.items():
+                  if ".iOS-" not in runtime: continue
+                  rv=runtime.split(".iOS-",1)[1].replace("-",".")
+                  phones=[p for p in items if p.get("isAvailable") and p["name"].startswith("iPhone")]
+                  if phones:
+                      match=version(rv)[:2]==version(sdk)[:2]
+                      candidates.append((match,version(sdk),version(rv),path,phones[0]["udid"],sdk,rv))
+          if not candidates: raise SystemExit("SIM_BLOCKER no Xcode/iPhone runtime pair")
+          match,_,__,path,udid,sdk,rv=max(candidates)
+          print("SIM_XCODE_SELECTION",path,"sdk",sdk,"runtime",rv,"exact_major_minor_match",match)
+          with open(sys.argv[3],"w") as f: f.write(path+"\n"+udid+"\n")
           PY
-          )
-          echo "SIM_DEVICE $udid"
-          trap 'bounded 25 xcrun simctl shutdown "$udid" || true' EXIT
-          bounded 60 xcrun simctl boot "$udid" || true
-          # Avoid waiting indefinitely on SpringBoard's bootstatus operation.
-          ready=0
-          for attempt in $(seq 1 20); do
-            echo "SIM_READINESS attempt=$attempt"
-            if bounded 12 xcrun simctl spawn "$udid" launchctl print system/com.apple.SpringBoard > "$out/springboard.txt" 2>&1 &&
-               grep -Eq 'state = running|pid = [1-9][0-9]*' "$out/springboard.txt"; then
-              ready=1
-              break
-            fi
-            sleep 3
-          done
-          if [[ "$ready" != 1 ]]; then
-            echo "SIM_READINESS SpringBoard probe did not confirm readiness; attempting bounded install anyway"
-          fi
-          bounded 20 xcrun simctl list devices > "$out/device-state.txt" || true
-          cat "$out/device-state.txt"
+          export DEVELOPER_DIR="$(sed -n '1p' "$out/selection.txt")"
+          udid="$(sed -n '2p' "$out/selection.txt")"
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          resources before-compile
           app="$RUNNER_TEMP/GraphicsSmoke.app"
           mkdir -p "$app"
           cat > "$RUNNER_TEMP/sim-smoke.m" <<'OBJC'
@@ -194,9 +205,33 @@ jobs:
           </dict></plist>
           PLIST
           sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          bounded 90 xcrun --sdk iphonesimulator clang -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -fobjc-arc -O2 "$RUNNER_TEMP/sim-smoke.m" -framework UIKit -framework Foundation -framework Metal -o "$app/GraphicsSmoke"
+          clang=$(xcrun --sdk iphonesimulator --find clang)
+          bounded 300 "$clang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -fobjc-arc -O0 -c "$RUNNER_TEMP/sim-smoke.m" -o "$RUNNER_TEMP/sim-smoke.o"
+          resources after-compile
+          bounded 300 "$clang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" "$RUNNER_TEMP/sim-smoke.o" -framework UIKit -framework Foundation -framework Metal -o "$app/GraphicsSmoke"
+          resources after-link
           bounded 20 xcrun vtool -show-build "$app/GraphicsSmoke"
           bounded 30 codesign --force --sign - "$app"
+          echo "SIM_DEVICE $udid"
+          trap 'bounded 25 xcrun simctl shutdown "$udid" || true' EXIT
+          bounded 90 xcrun simctl boot "$udid" || true
+          # Avoid waiting indefinitely on SpringBoard's bootstatus operation.
+          ready=0
+          for attempt in $(seq 1 20); do
+            echo "SIM_READINESS attempt=$attempt"
+            if bounded 12 xcrun simctl spawn "$udid" launchctl print system/com.apple.SpringBoard > "$out/springboard.txt" 2>&1 &&
+               grep -Eq 'state = running|pid = [1-9][0-9]*' "$out/springboard.txt"; then
+              ready=1
+              break
+            fi
+            sleep 3
+          done
+          if [[ "$ready" != 1 ]]; then
+            echo "SIM_READINESS SpringBoard probe did not confirm readiness; attempting bounded install anyway"
+          fi
+          bounded 20 xcrun simctl list devices > "$out/device-state.txt" || true
+          cat "$out/device-state.txt"
+          resources after-boot
           bundle=com.nyerahworks.graphicsmoke
           bounded 90 xcrun simctl install "$udid" "$app"
           bounded 60 xcrun simctl launch "$udid" "$bundle"
