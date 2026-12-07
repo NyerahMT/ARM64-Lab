@@ -1,0 +1,31 @@
+name: Native iOS graphics Linux cross-link gate
+on:
+  push:
+    branches: [native-gl-library-probe]
+    paths: ['.github/workflows/native-gl-linux-link.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-gl-linux-link
+  cancel-in-progress: true
+jobs:
+  cross-link:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: native-gl-probe
+      - name: Install compiler and Mach-O linker
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gl-env"
+          "$RUNNER_TEMP/gl-env/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: ziglang==0.16.0
+          if ! command -v ld64.lld >/dev/null && ! compgen -G '/usr/lib/llvm-*/bin/ld64.lld' >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+      - name: Verify actual frameworks and cross-link native arm64 iOS executable
+        run: |
+          "$RUNNER_TEMP/gl-env/bin/python" native-gl-probe/build_linux.py "$RUNNER_TEMP/native-gl-linux"
