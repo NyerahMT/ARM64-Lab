@@ -54,6 +54,11 @@ import CoreGraphics
         if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [UIColor(red: 0.25, green: 0.29, blue: 0.35, alpha: 1).cgColor, UIColor(red: 0.065, green: 0.078, blue: 0.10, alpha: 1).cgColor] as CFArray, locations: [0, 1]) {
             ctx.drawRadialGradient(gradient, startCenter: CGPoint(x: 90, y: 40), startRadius: 0, endCenter: CGPoint(x: 140, y: 120), endRadius: 610, options: [.drawsAfterEndLocation])
         }
+        // Broad studio reflections give native glass something to refract.
+        // Rasterized once; the existing motion effect shifts this artwork only.
+        if let reflection = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [UIColor(red: 0.42, green: 0.58, blue: 0.76, alpha: 0.32).cgColor, UIColor.clear.cgColor] as CFArray, locations: [0, 1]) {
+            ctx.drawRadialGradient(reflection, startCenter: CGPoint(x: 410, y: 260), startRadius: 0, endCenter: CGPoint(x: 410, y: 260), endRadius: 230, options: [])
+        }
     }
     private static func lamp(_ hue: CGFloat, _ lit: Bool = true) -> UIImage {
         raster(CGSize(width: 32, height: 48)) { ctx in

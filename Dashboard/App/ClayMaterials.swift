@@ -70,15 +70,21 @@ struct ClayGlassIfEnabled: ViewModifier {
     var interactive = false
     var enabled = true
     var fallback = true
+    var pressed = false
 
     @ViewBuilder func body(content: Content) -> some View {
         if palette.clay && enabled {
             #if compiler(>=6.2)
             if #available(iOS 26.0, *), !reduceTransparency {
                 let material = clearGlass ? Glass.clear : Glass.regular
-                let colored = tint.map { material.tint($0.opacity(0.20)) } ?? material
+                // No opaque backing here: glass must see the scene behind it.
+                let colored = tint.map { material.tint($0.opacity(clearGlass ? 0.07 : 0.18)) } ?? material
                 let glass = interactive ? colored.interactive() : colored
-                content.glassEffect(glass, in: .rect(cornerRadius: radius))
+                content
+                    .glassEffect(glass, in: .rect(cornerRadius: radius))
+                    .overlay {
+                        if clearGlass { OpticalGlassEdge(radius: radius, pressed: pressed) }
+                    }
             } else { solid(content) }
             #else
             solid(content)
@@ -87,8 +93,62 @@ struct ClayGlassIfEnabled: ViewModifier {
     }
 
     @ViewBuilder private func solid(_ content: Content) -> some View {
-        if fallback { content.background { ClaySurface(radius: radius, tint: tint) } }
+        if fallback { content.background { ClaySurface(radius: radius, pressed: pressed, tint: tint) } }
         else { content }
+    }
+}
+
+// Thin curved specular highlights supplement the system's optical rendering;
+// no full-surface tint, blur, or opaque material obscures the live backdrop.
+private struct OpticalGlassEdge: View {
+    let radius: CGFloat
+    let pressed: Bool
+    var body: some View {
+        let outline = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        outline.strokeBorder(LinearGradient(stops: [
+            .init(color: .white.opacity(pressed ? 0.40 : 0.68), location: 0),
+            .init(color: .white.opacity(0.16), location: 0.24),
+            .init(color: .clear, location: 0.48),
+            .init(color: .black.opacity(0.16), location: 0.70),
+            .init(color: .white.opacity(0.30), location: 1)
+        ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.85)
+        .overlay {
+            outline.inset(by: 1.8).strokeBorder(LinearGradient(colors: [.white.opacity(0.17), .clear, .clear, .white.opacity(0.10)], startPoint: .top, endPoint: .bottom), lineWidth: 0.65)
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+// Local groups share a native sampling pass and allow nearby glass shapes
+// to interact. Non-glass themes and older systems keep the same layout.
+struct ClayGlassGroup: ViewModifier {
+    @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var spacing: CGFloat = 10
+    @ViewBuilder func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), palette.clay && !reduceTransparency {
+            GlassEffectContainer(spacing: spacing) { content }
+        } else { content }
+        #else
+        content
+        #endif
+    }
+}
+
+struct ClayGlassSelectionID: ViewModifier {
+    @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let selected: Bool
+    let namespace: Namespace.ID
+    @ViewBuilder func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), palette.clay && selected && !reduceTransparency {
+            content.glassEffectID("active-filter", in: namespace)
+        } else { content }
+        #else
+        content
+        #endif
     }
 }
 

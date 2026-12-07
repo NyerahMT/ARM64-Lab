@@ -71,10 +71,10 @@ struct ControlPressStyle: ButtonStyle {
         configuration.label
             .contentShape(Rectangle())
             .background {
-                if raised { ControlMaterial.face(radius: 9, pressed: pressed) }
-                else { RoundedRectangle(cornerRadius: 7).fill(.white.opacity(pressed ? 0.065 : 0)) }
+                if raised && !palette.clay { ControlMaterial.face(radius: 9, pressed: pressed) }
+                else if !raised { RoundedRectangle(cornerRadius: 7).fill(.white.opacity(pressed ? 0.065 : 0)) }
             }
-            .modifier(ClayGlassIfEnabled(radius: 16, interactive: true, enabled: raised, fallback: false))
+            .modifier(ClayGlassIfEnabled(radius: 22, interactive: true, enabled: raised, pressed: pressed))
             .scaleEffect(pressed && !reduceMotion ? (raised ? 0.985 : 0.994) : 1)
             .offset(y: pressed && raised && !reduceMotion ? 2 : 0)
             .opacity(enabled ? 1 : 0.48)
@@ -98,6 +98,7 @@ extension View {
 }
 
 struct SurfaceHeader: View {
+    @Environment(\.appPalette) private var palette
     let checked: Date?
     let partial: Bool
     let busy: Bool
@@ -118,6 +119,9 @@ struct SurfaceHeader: View {
                     if connected { GHFreshness(date: checked, busy: busy) }
                 }.lineLimit(1)
             }
+            .padding(.horizontal, palette.clay ? 14 : 0)
+            .padding(.vertical, palette.clay ? 9 : 0)
+            .modifier(ClayGlassIfEnabled(radius: 24))
             Spacer(minLength: 4)
             Button(action: appearance) {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 17, weight: .medium))
@@ -128,11 +132,20 @@ struct SurfaceHeader: View {
                     .foregroundStyle(ControlMaterial.steel).frame(width: 44, height: 44)
             }.buttonStyle(ControlPressStyle()).accessibilityLabel("Settings")
         }
-        .padding(9).padding(.leading, 5)
-        .modifier(HardwareGlass())
+        .modifier(ClayGlassGroup(spacing: 12))
+        .padding(palette.clay ? 4 : 9).padding(.leading, palette.clay ? 0 : 5)
+        .modifier(LegacyHeaderBacking())
         .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 5)
         .frame(maxWidth: 680)
         .frame(maxWidth: .infinity)
+    }
+}
+
+private struct LegacyHeaderBacking: ViewModifier {
+    @Environment(\.appPalette) private var palette
+    @ViewBuilder func body(content: Content) -> some View {
+        if palette.clay { content }
+        else { content.modifier(HardwareGlass()) }
     }
 }
 
@@ -157,6 +170,8 @@ enum ControlFilter: String, CaseIterable, Identifiable {
 
 struct ControlCommandDeck: View {
     @Environment(\.appPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var filterGlass
     let active: Int
     let failed: Int
     let ready: Int
@@ -178,16 +193,19 @@ struct ControlCommandDeck: View {
             HStack(spacing: 6) {
                 ForEach(ControlFilter.allCases) { value in
                     Button {
-                        filter = value
+                        withAnimation(palette.clay && !reduceMotion ? .spring(response: 0.34, dampingFraction: 0.78) : nil) {
+                            filter = value
+                        }
                     } label: {
                         Text(value.rawValue)
                             .font(.caption.weight(filter == value ? .semibold : .medium))
                             .foregroundStyle(filter == value ? ControlMaterial.ink : ControlMaterial.secondary)
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .background {
-                                if filter == value { ControlMaterial.face(radius: 7) }
+                                if filter == value && !palette.clay { ControlMaterial.face(radius: 7) }
                             }
-                            .modifier(ClayGlassIfEnabled(radius: 13, interactive: true, enabled: filter == value, fallback: false))
+                            .modifier(ClayGlassIfEnabled(radius: 22, interactive: true, enabled: filter == value))
+                            .modifier(ClayGlassSelectionID(selected: filter == value, namespace: filterGlass))
                     }.buttonStyle(ControlPressStyle(raised: false))
                     .accessibilityAddTraits(filter == value ? .isSelected : [])
                 }
@@ -197,7 +215,8 @@ struct ControlCommandDeck: View {
                         .foregroundStyle(ControlMaterial.steel)
                         .frame(width: 44, height: 44)
                 }.buttonStyle(ControlPressStyle()).accessibilityLabel("Refresh workflows")
-            }.padding(5).controlWell()
+            }.modifier(ClayGlassGroup(spacing: 12))
+                .padding(5).controlWell()
         }.padding(10).controlPlate(radius: 12)
     }
 

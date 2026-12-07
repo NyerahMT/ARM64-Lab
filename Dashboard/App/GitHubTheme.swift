@@ -140,7 +140,7 @@ struct GHIconTile: View {
     var body: some View {
         Image(systemName: icon).font(.system(size: size * 0.43, weight: .medium))
             .foregroundStyle(color).frame(width: size, height: size)
-            .modifier(ClayGlassIfEnabled(radius: size * 0.36, tint: color, interactive: false))
+            .modifier(ClayGlassIfEnabled(radius: size * 0.47, interactive: false))
             .background {
                 if !palette.clay { RoundedRectangle(cornerRadius: 9).fill(color.opacity(0.09)) }
             }
@@ -207,17 +207,17 @@ struct GHActionStyle: ButtonStyle {
             .padding(.horizontal, 12)
             .background {
                 if palette.clay {
-                    ClaySurface(radius: 17, pressed: configuration.isPressed, tint: prominent ? GH.green : nil)
+                    Color.clear
                 } else if palette.tactile && !prominent {
                     ControlMaterial.face(radius: 8, pressed: configuration.isPressed)
                 } else {
                     RoundedRectangle(cornerRadius: 8).fill(prominent ? (palette.tactile ? Color(red: 0.14, green: 0.39, blue: 0.26) : Color(red: 35/255, green: 134/255, blue: 54/255)) : palette.raised)
                 }
             }
-            .modifier(ClayGlassIfEnabled(radius: 17, tint: prominent ? GH.green : nil, interactive: true, fallback: false))
+            .modifier(ClayGlassIfEnabled(radius: 22, tint: prominent ? GH.green : nil, interactive: true, pressed: configuration.isPressed))
             .overlay { if !palette.clay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) } }
             .offset(y: palette.clay && !reduceMotion && configuration.isPressed ? 2 : 0)
-            .opacity(!enabled ? 0.45 : configuration.isPressed ? 0.82 : 1)
+            .opacity(!enabled ? 0.45 : configuration.isPressed && !palette.clay ? 0.82 : 1)
             .scaleEffect(palette.tactile && !reduceMotion && configuration.isPressed ? 0.988 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
             .onChange(of: configuration.isPressed) { _, pressed in if pressed && enabled && palette.tactile { ControlHaptic.tap() } }

@@ -40,7 +40,7 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Serve a selected signed app to the iOS installer on your private Wi-Fi network."
         TARGETED_DEVICE_FAMILY: 1
-        MARKETING_VERSION: 0.15.0
-        CURRENT_PROJECT_VERSION: 21
+        MARKETING_VERSION: 0.15.1
+        CURRENT_PROJECT_VERSION: 22
     scheme:
       gatherCoverageData: false
