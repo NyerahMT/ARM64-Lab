@@ -311,7 +311,7 @@ struct DashboardView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: design == .clay ? 19 : design.usesControls ? 13 : 20) {
+                LazyVStack(alignment: .leading, spacing: design == .clay ? 24 : design.usesControls ? 13 : 20) {
                     if design == .classic {
                         GHPageTitle(title: "Actions", subtitle: "Your repositories, builds and releases.")
                     } else if !design.usesControls { LabPageHeading(style: design) }
@@ -634,9 +634,9 @@ struct DashboardView: View {
                 Text(store.latest[repo.id] == nil ? "Checking runs…" : "No recent runs")
                     .font(.caption).foregroundStyle(ControlMaterial.secondary).padding(.vertical, 8)
             }
-        }.padding(active.isEmpty ? 11 : 15)
+        }.padding(design == .clay ? 18 : active.isEmpty ? 11 : 15)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .controlPlate(radius: 12, elevated: !active.isEmpty)
+            .controlPlate(radius: design == .clay ? 18 : 12, elevated: !active.isEmpty)
     }
 
     private func openSurfaceRun(_ repo: Repository, _ run: Run) {

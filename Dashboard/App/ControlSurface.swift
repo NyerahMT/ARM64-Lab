@@ -217,7 +217,7 @@ struct ControlCommandDeck: View {
                 }.buttonStyle(ControlPressStyle()).accessibilityLabel("Refresh workflows")
             }.modifier(ClayGlassGroup(spacing: 12))
                 .padding(5).controlWell()
-        }.padding(10).controlPlate(radius: 12)
+        }.padding(palette.clay ? 18 : 10).controlPlate(radius: palette.clay ? 18 : 12)
     }
 
     private var separator: some View {
@@ -236,6 +236,7 @@ struct ControlCommandDeck: View {
 }
 
 struct ControlRunLane: View {
+    @Environment(\.appPalette) private var palette
     let run: Run
     private var statusColor: Color { StateIcon(state: run.state).color }
     var body: some View {
@@ -274,7 +275,7 @@ struct ControlRunLane: View {
             }
             Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                 .foregroundStyle(ControlMaterial.secondary).padding(.top, 3)
-        }.padding(11).fixedSize(horizontal: false, vertical: true)
+        }.padding(palette.clay ? 15 : 11).fixedSize(horizontal: false, vertical: true)
             .controlWell(radius: 8)
     }
 }

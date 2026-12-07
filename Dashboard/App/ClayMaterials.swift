@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import CoreGraphics
 
 // A material family, not another screen layout. All decoration is non-interactive.
 enum ClayMaterial {
@@ -9,41 +11,132 @@ enum ClayMaterial {
     static let accent = Color(red: 0.67, green: 0.83, blue: 1)
 }
 
+// Curved surfaces are shaded from a rounded-rectangle distance field.
+// The bevel is a quarter-round cross section, not a border gradient.
+// Cache small 3x optical tiles and stretch only their straight sections.
+@MainActor private enum ClayReliefArtwork {
+    struct Key: Hashable {
+        let radius: Int
+        let recessed: Bool
+        let pressed: Bool
+    }
+    private static var cache: [Key: UIImage] = [:]
+
+    static func image(radius: Int, recessed: Bool, pressed: Bool) -> UIImage {
+        let key = Key(radius: radius, recessed: recessed, pressed: pressed)
+        if let image = cache[key] { return image }
+        let scale = 3
+        let cap = radius + 2
+        let side = (2 * cap + 3) * scale
+        let half = Double(side) / Double(scale) / 2
+        let r = Double(radius)
+        let flat = half - 0.65 - r
+        let bevel = min(recessed ? 9.0 : 15.0, max(2.0, r * (pressed ? 0.36 : 0.65)))
+        var bytes = [UInt8](repeating: 0, count: side * side * 4)
+
+        for y in 0..<side {
+            for x in 0..<side {
+                let px = (Double(x) + 0.5) / Double(scale) - half
+                let py = (Double(y) + 0.5) / Double(scale) - half
+                let qx = abs(px) - flat
+                let qy = abs(py) - flat
+                let ox = max(qx, 0)
+                let oy = max(qy, 0)
+                let len = hypot(ox, oy)
+                let distance = len + min(max(qx, qy), 0) - r
+                let alpha = min(1, max(0, 0.5 - distance * Double(scale)))
+                guard alpha > 0 else { continue }
+                let nx: Double
+                let ny: Double
+                if len > 0.0001 {
+                    nx = (px < 0 ? -1 : 1) * ox / len
+                    ny = (py < 0 ? -1 : 1) * oy / len
+                } else if qx > qy {
+                    nx = px < 0 ? -1 : 1
+                    ny = 0
+                } else {
+                    nx = 0
+                    ny = py < 0 ? -1 : 1
+                }
+
+                let t = min(1, max(0, -distance / bevel))
+                // At the outer lip the normal faces outward; it gradually
+                // rotates toward the viewer as the curved wall meets the face.
+                let angle = asin(1 - t)
+                let slope = sin(angle) * (recessed ? -1.0 : 1.0)
+                let sx = nx * slope
+                let sy = ny * slope
+                let sz = cos(angle)
+                let diffuse = max(0, sx * -0.52 + sy * -0.59 + sz * 0.62)
+                let specular = pow(max(0, sx * -0.29 + sy * -0.33 + sz * 0.898), 10)
+                let ambient = recessed ? 0.045 : 0.085
+                let lighting = ambient + diffuse * (recessed ? 0.15 : 0.28) + specular * (recessed ? 0.045 : 0.15)
+                let edgeOcclusion = 0.48 + 0.52 * min(1, t * 4)
+                let tone = lighting * edgeOcclusion * (pressed ? 0.82 : 1)
+                let offset = (y * side + x) * 4
+                bytes[offset] = UInt8(min(255, max(0, tone * 0.91 * alpha * 255)))
+                bytes[offset + 1] = UInt8(min(255, max(0, tone * alpha * 255)))
+                bytes[offset + 2] = UInt8(min(255, max(0, tone * 1.16 * alpha * 255)))
+                bytes[offset + 3] = UInt8(alpha * 255)
+            }
+        }
+        let data = Data(bytes)
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue).union(.byteOrder32Big)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let cgImage = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+                                    bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: info, provider: provider, decode: nil,
+                                    shouldInterpolate: true, intent: .defaultIntent) else {
+            return UIImage()
+        }
+        let image = UIImage(cgImage: cgImage, scale: CGFloat(scale), orientation: .up)
+        if cache.count >= 48 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = image
+        return image
+    }
+}
+
+private struct ClayRelief: View {
+    let radius: CGFloat
+    let recessed: Bool
+    var pressed = false
+    var body: some View {
+        GeometryReader { proxy in
+            // A short rail, narrow icon or compact panel needs a smaller
+            // physical bevel; never allow caps to exceed the proposed bounds.
+            let available = min(proxy.size.width, proxy.size.height)
+            let r = max(1, min(Int(radius.rounded()), Int(max(1, available / 2 - 4))))
+            let cap = CGFloat(r + 2)
+            Image(uiImage: ClayReliefArtwork.image(radius: r, recessed: recessed, pressed: pressed))
+                .resizable(capInsets: EdgeInsets(top: cap, leading: cap, bottom: cap, trailing: cap), resizingMode: .stretch)
+                .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
 struct ClaySurface: View {
     var radius: CGFloat = 24
     var pressed = false
     var tint: Color? = nil
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        shape.fill(LinearGradient(colors: [
-            pressed ? ClayMaterial.face : ClayMaterial.light,
-            ClayMaterial.face,
-            Color(red: 0.12, green: 0.135, blue: 0.17)
-        ], startPoint: .topLeading, endPoint: .bottomTrailing))
-        .overlay { shape.fill(tint?.opacity(0.24) ?? Color.clear) }
-        .overlay {
-            shape.strokeBorder(LinearGradient(colors: [.white.opacity(pressed ? 0.09 : 0.28), .white.opacity(0.04), .black.opacity(0.45)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2)
-        }
-        .overlay {
-            shape.inset(by: 3).strokeBorder(LinearGradient(colors: [.white.opacity(0.10), .clear, .black.opacity(0.23)], startPoint: .top, endPoint: .bottom), lineWidth: 2)
-        }
-        .shadow(color: .black.opacity(pressed ? 0.18 : 0.5), radius: pressed ? 2 : 9, x: pressed ? 0 : 3, y: pressed ? 1 : 7)
-        .shadow(color: .white.opacity(pressed ? 0.015 : 0.09), radius: pressed ? 1 : 5, x: -3, y: -3)
-        .allowsHitTesting(false).accessibilityHidden(true)
+        ClayRelief(radius: radius, recessed: false, pressed: pressed)
+            .overlay {
+                if let tint {
+                    RoundedRectangle(cornerRadius: radius).fill(tint.opacity(0.12))
+                        .padding(2)
+                }
+            }
+            .shadow(color: .black.opacity(pressed ? 0.28 : 0.66), radius: pressed ? 2 : 4, x: 0, y: pressed ? 1 : 3)
+            .shadow(color: .black.opacity(pressed ? 0.10 : 0.40), radius: pressed ? 3 : 13, x: pressed ? 0 : 3, y: pressed ? 1 : 9)
+            .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
 struct ClayWell: View {
     var radius: CGFloat = 16
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        shape.fill(LinearGradient(colors: [ClayMaterial.well, ClayMaterial.face.opacity(0.64)], startPoint: .topLeading, endPoint: .bottomTrailing))
-            .overlay {
-                shape.strokeBorder(LinearGradient(colors: [.black.opacity(0.72), .black.opacity(0.22), .white.opacity(0.20)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2)
-            }
-            .overlay {
-                shape.inset(by: 3).strokeBorder(LinearGradient(colors: [.black.opacity(0.26), .clear], startPoint: .top, endPoint: .bottom), lineWidth: 2)
-            }
+        ClayRelief(radius: radius, recessed: true)
             .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
