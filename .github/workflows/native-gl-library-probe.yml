@@ -1,0 +1,22 @@
+name: Native iOS Mesa library replacement gate
+on:
+  push:
+    branches: [native-gl-library-probe]
+    paths: ['native-gl-probe/**', '.github/workflows/native-gl-library-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-gl-library-probe
+  cancel-in-progress: true
+jobs:
+  native-ios-graphics:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: native-gl-probe
+      - name: Verify native graphics frameworks and compile independent iOS client
+        run: bash native-gl-probe/build.sh
