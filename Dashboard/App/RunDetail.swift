@@ -48,7 +48,7 @@ struct RunDetail: View {
                 GHHeader(title: "Run controls")
                 controls
             }.ghScreen()
-        }.background(palette.canvas).ghNavigation()
+        }.appCanvas().ghNavigation()
             .navigationTitle("Run #\(initial.run_number)").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -277,7 +277,7 @@ struct ExportSheet: View {
                         }.ghCard()
                     }
                 }.ghScreen()
-            }.background(palette.canvas).ghNavigation().navigationTitle("Artifacts").navigationBarTitleDisplayMode(.inline)
+            }.appCanvas().ghNavigation().navigationTitle("Artifacts").navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("Done") { dismiss() }.fontWeight(.semibold) }
         }
     }
@@ -324,7 +324,7 @@ struct JobLogView: View {
                     }
                 }
             }
-        }.background(palette.canvas).ghNavigation().navigationTitle(job.name).navigationBarTitleDisplayMode(.inline)
+        }.appCanvas().ghNavigation().navigationTitle(job.name).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 Button { Task { await reload(force: true) } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh log")
                 Button { UIPasteboard.general.string = lines.joined(separator: "\n") } label: { Image(systemName: "doc.on.doc") }.disabled(lines.isEmpty).accessibilityLabel("Copy entire log")
@@ -377,7 +377,7 @@ struct RunnersView: View {
                     }.ghPanel()
                 }
             }.ghScreen()
-        }.background(palette.canvas).ghNavigation().navigationTitle("Infrastructure").navigationBarTitleDisplayMode(.inline)
+        }.appCanvas().ghNavigation().navigationTitle("Infrastructure").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button { Task { await load(force: true) } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh runners") }
             .task(id: phase) {
                 guard phase == .active else { return }
@@ -458,7 +458,7 @@ struct DispatchView: View {
                     }.buttonStyle(GHActionStyle(prominent: true)).disabled(selected == nil || ref.isEmpty || busy)
                     Text("The selected workflow must support manual dispatch.").font(.caption).foregroundStyle(palette.muted).frame(maxWidth: .infinity)
                 }.ghScreen()
-            }.background(palette.canvas).ghNavigation().navigationTitle("New run").navigationBarTitleDisplayMode(.inline)
+            }.appCanvas().ghNavigation().navigationTitle("New run").navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("Close") { dismiss() }.fontWeight(.semibold) }
                 .task(id: phase) {
                     guard phase == .active else { return }

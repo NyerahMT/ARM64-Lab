@@ -40,7 +40,10 @@ private struct AppPanel: ViewModifier {
     @Environment(\.appPalette) private var palette
     func body(content: Content) -> some View {
         content.frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            .background {
+                if palette.tactile { MachinedPlate(radius: 12) }
+                else { RoundedRectangle(cornerRadius: 12).fill(palette.surface) }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
     }
@@ -63,7 +66,10 @@ private struct AppField: ViewModifier {
 private struct AppCanvas: ViewModifier {
     @Environment(\.appPalette) private var palette
     func body(content: Content) -> some View {
-        content.background(palette.canvas.ignoresSafeArea())
+        content.background {
+            if palette.tactile { HardwareBackground() }
+            else { palette.canvas.ignoresSafeArea() }
+        }
     }
 }
 

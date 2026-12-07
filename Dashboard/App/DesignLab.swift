@@ -147,6 +147,8 @@ struct DesignLabPicker: View {
     @Environment(\.appPalette) private var palette
     @Binding var selected: DashboardStyle
     @AppStorage("controlSurfaceHaptics") private var haptics = true
+    @AppStorage("hardwareParallax") private var parallax = true
+    @AppStorage("hardwareClearGlass") private var clearGlass = true
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
@@ -155,6 +157,10 @@ struct DesignLabPicker: View {
                     GHPageTitle(title: "Appearance", subtitle: "Applies throughout NyerahWorks")
                     VStack(alignment: .leading, spacing: 12) {
                         Toggle("Physical feedback", isOn: $haptics).tint(GH.green)
+                        GHRule()
+                        Toggle("Depth parallax", isOn: $parallax).tint(GH.green)
+                        GHRule()
+                        Toggle("Clear Liquid Glass", isOn: $clearGlass).tint(GH.green)
                     }.padding(12).ghPanel()
                     ForEach([DashboardStyle.tactile, .classic]) { style in
                         Button {
@@ -175,7 +181,7 @@ struct DesignLabPicker: View {
                         .accessibilityAddTraits(selected == style ? .isSelected : [])
                     }
                 }.ghScreen()
-            }.background(palette.canvas)
+            }.appCanvas()
             .ghNavigation().navigationTitle("Appearance").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }

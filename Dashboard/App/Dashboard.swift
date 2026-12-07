@@ -162,14 +162,7 @@ import UIKit
 struct StateIcon: View {
     let state: String
     var body: some View {
-        Group {
-            if state == "in_progress" {
-                TimelineView(.animation(minimumInterval: 1.0/20.0)) { timeline in
-                    Image(systemName: icon)
-                        .rotationEffect(.degrees(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4 * 360))
-                }.frame(width: 16, height: 16)
-            } else { Image(systemName: icon) }
-        }.font(.system(size: 16, weight: .medium))
+        Image(systemName: icon).font(.system(size: 16, weight: .medium))
             .foregroundStyle(color).accessibilityLabel(state.replacingOccurrences(of: "_", with: " "))
     }
     var icon: String {
@@ -774,7 +767,7 @@ struct SettingsView: View {
                     Text("NyerahWorks Dashboard · v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3")")
                         .font(.caption).foregroundStyle(palette.muted).frame(maxWidth: .infinity)
                 }.ghScreen()
-            }.background(palette.canvas).navigationTitle("Preferences").navigationBarTitleDisplayMode(.inline)
+            }.appCanvas().navigationTitle("Preferences").navigationBarTitleDisplayMode(.inline)
                 .ghNavigation().toolbar { Button("Done") { dismiss() }.fontWeight(.semibold) }
                 .refreshable { await store.discover(force: true); await store.refresh(force: true) }
                 .task { while !Task.isCancelled { await store.discover(); do { try await Task.sleep(for: .seconds(15)) } catch { break } } }
@@ -872,7 +865,7 @@ struct HistoryView: View {
                     HStack { GHIconTile(icon: "desktopcomputer"); Text("Self-hosted runners").font(.subheadline.weight(.medium)).foregroundStyle(palette.text); Spacer(); GHChevron() }.padding(12)
                 }.buttonStyle(GHRowStyle()).ghPanel()
             }.ghScreen()
-        }.background(palette.canvas).ghNavigation().navigationTitle(repo.name).navigationBarTitleDisplayMode(.inline)
+        }.appCanvas().ghNavigation().navigationTitle(repo.name).navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $dispatch, onDismiss: { Task { await refresh(force: true) } }) { DispatchView(repo: repo) }
             .toolbar { Button { Task { await refresh(force: true) } } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh runs") }
             .task(id: phase) {

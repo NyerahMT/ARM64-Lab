@@ -13,16 +13,7 @@ enum ControlMaterial {
     static let blue = Color(red: 0.52, green: 0.73, blue: 0.96)
 
     static func face(radius: CGFloat, pressed: Bool = false) -> some View {
-        RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .fill(LinearGradient(colors: pressed ? [bottom, top] : [top, bottom],
-                                 startPoint: .top, endPoint: .bottom))
-            .overlay {
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(LinearGradient(colors: [.white.opacity(pressed ? 0.045 : 0.13),
-                                                           .white.opacity(0.035), .black.opacity(0.38)],
-                                                 startPoint: .top, endPoint: .bottom), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(pressed ? 0.12 : 0.40), radius: pressed ? 1 : 5, x: 0, y: pressed ? 1 : 3)
+        MachinedPlate(radius: radius,raised: true,pressed: pressed)
     }
 
     static func well(radius: CGFloat) -> some View {
@@ -97,15 +88,7 @@ extension View {
         background { ControlMaterial.face(radius: radius) }
     }
     func controlPlate(radius: CGFloat = 12, elevated: Bool = false) -> some View {
-        background {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(elevated ? ControlMaterial.top : ControlMaterial.bottom)
-                .overlay {
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .strokeBorder(.white.opacity(elevated ? 0.11 : 0.065), lineWidth: 0.75)
-                }
-                .shadow(color: .black.opacity(elevated ? 0.28 : 0.10), radius: elevated ? 8 : 2, x: 0, y: elevated ? 4 : 1)
-        }
+        background { MachinedPlate(radius: radius,raised: elevated) }
     }
     func controlWell(radius: CGFloat = 8) -> some View {
         background { ControlMaterial.well(radius: radius) }
@@ -144,7 +127,7 @@ struct SurfaceHeader: View {
             }.buttonStyle(ControlPressStyle()).accessibilityLabel("Settings")
         }
         .padding(9).padding(.leading, 5)
-        .controlPlate(radius: 13, elevated: true)
+        .modifier(HardwareGlass())
         .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 5)
         .frame(maxWidth: 680)
         .frame(maxWidth: .infinity)
@@ -153,8 +136,7 @@ struct SurfaceHeader: View {
 
 struct ControlBackdrop: View {
     var body: some View {
-        Color(red: 0.037, green: 0.04, blue: 0.049)
-            .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+        HardwareBackground()
     }
 }
 
@@ -298,10 +280,8 @@ struct ControlHistoryRail: View {
                     ZStack(alignment: .leading) {
                         HStack(spacing: 0) {
                             ForEach(Array(recent.enumerated()), id: \.element.id) { i, run in
-                                let distance = abs((index ?? -10) - i)
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(StateIcon(state: run.state).color.opacity(selection == run.id ? 1 : 0.62))
-                                    .frame(width: max(2, step - 3), height: distance == 0 ? 25 : distance == 1 ? 15 : 8)
+                                HardwareLamp(state: run.state)
+                                    .frame(width: max(3, step - 1),height: 31)
                                     .frame(width: step)
                             }
                         }.padding(.horizontal, 7)
@@ -309,7 +289,7 @@ struct ControlHistoryRail: View {
                             RoundedRectangle(cornerRadius: 5)
                                 .fill(.white.opacity(0.065))
                                 .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.white.opacity(0.22), lineWidth: 1) }
-                                .frame(width: max(12, step + 4), height: 33)
+                                .frame(width: max(12, step + 2), height: 36)
                                 .position(x: 7 + (CGFloat(index) + 0.5) * step + dragOffset, y: geometry.size.height / 2)
                                 .allowsHitTesting(false)
                         }
@@ -332,7 +312,7 @@ struct ControlHistoryRail: View {
                             select(at: reduceMotion ? event.location.x : projected, width: geometry.size.width)
                             withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.9)) { dragOffset = 0 }
                         })
-                }.frame(height: 44).controlWell(radius: 6)
+                }.frame(height: 44).background { HardwareRailHousing() }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Recent runs")
                     .accessibilityValue(selected.map { "Run \($0.run_number), \($0.state)" } ?? "\(recent.count) runs")

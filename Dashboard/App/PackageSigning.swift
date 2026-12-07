@@ -181,7 +181,7 @@ struct SigningSettings: View {
                     else { Label(message, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(GH.green).ghCard() }
                 }
             }.ghScreen()
-        }.background(palette.canvas).ghNavigation().navigationTitle("Signing & installation").navigationBarTitleDisplayMode(.inline)
+        }.appCanvas().ghNavigation().navigationTitle("Signing & installation").navigationBarTitleDisplayMode(.inline)
             .sheet(item: $pending) { kind in
                 CredentialPicker(kind: kind) { result in
                     pending = nil
@@ -324,7 +324,7 @@ struct PackageSigningView: View {
                     }.ghCard()
                 }
             }.ghScreen()
-        }.background(palette.canvas).ghNavigation().navigationTitle("Package").navigationBarTitleDisplayMode(.inline)
+        }.appCanvas().ghNavigation().navigationTitle("Package").navigationBarTitleDisplayMode(.inline)
             .task { do { metadata = try IPAMetadata.read(ipa) } catch { self.error = error.localizedDescription } }
             .sheet(isPresented: $showBrowser) {
                 if let browserURL { InstallerBrowser(url: browserURL).ignoresSafeArea() }
