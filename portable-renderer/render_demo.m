@@ -38,6 +38,53 @@ static int pixel(id<MTLTexture>t,unsigned x,unsigned y,unsigned r,unsigned g,uns
  int ok=abs((int)p[0]-(int)r)<=2&&abs((int)p[1]-(int)g)<=2&&abs((int)p[2]-(int)b)<=2;
  if(!ok)fprintf(stderr,"pixel %u,%u expected %u,%u,%u actual %u,%u,%u,%u\n",x,y,r,g,b,p[0],p[1],p[2],p[3]);return ok;
 }
+/* Independent asymmetric fixture exercises the direct BGRA drawable path:
+ * texture row orientation, actual viewport mapping, clear/load/store, and
+ * the same fixed shader and 40-byte vertex/32-byte uniform/64-byte fog ABI.
+ * No game-derived geometry, texture, state or data. */
+static int bgra_pixel(id<MTLTexture>t,unsigned x,unsigned y,unsigned r,unsigned g,unsigned b){
+ uint8_t p[4]={0};[t getBytes:p bytesPerRow:4 fromRegion:MTLRegionMake2D(x,y,1,1) mipmapLevel:0];
+ int ok=abs((int)p[2]-(int)r)<=2&&abs((int)p[1]-(int)g)<=2&&abs((int)p[0]-(int)b)<=2;
+ if(!ok)fprintf(stderr,"direct pixel %u,%u wanted %u,%u,%u got %u,%u,%u\n",x,y,r,g,b,p[2],p[1],p[0]);
+ return ok;
+}
+static int direct_screen(id<MTLDevice>d,id<MTLLibrary>l,id<MTLCommandQueue>q){
+ id<MTLTexture>screen=texture(d,64,48,MTLPixelFormatBGRA8Unorm,MTLTextureUsageRenderTarget,MTLStorageModeShared);
+ id<MTLTexture>z=texture(d,64,48,MTLPixelFormatDepth32Float,MTLTextureUsageRenderTarget,MTLStorageModePrivate);
+ id<MTLTexture>image=texture(d,2,2,MTLPixelFormatRGBA8Unorm,MTLTextureUsageShaderRead,MTLStorageModeShared);
+ if(!screen||!z||!image)return 0;
+ const uint8_t rgba[]={255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,0,255};
+ [image replaceRegion:MTLRegionMake2D(0,0,2,2) mipmapLevel:0 withBytes:rgba bytesPerRow:8];
+ MTLRenderPipelineDescriptor*p=[MTLRenderPipelineDescriptor new];
+ p.vertexFunction=[l newFunctionWithName:@"vs"];p.fragmentFunction=[l newFunctionWithName:@"fs"];
+ p.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;p.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+ NSError*err=nil;id<MTLRenderPipelineState>ps=[d newRenderPipelineStateWithDescriptor:p error:&err];
+ if(!ps){fprintf(stderr,"direct pipeline: %s\n",err.localizedDescription.UTF8String);return 0;}
+ MTLSamplerDescriptor*sd=[MTLSamplerDescriptor new];sd.minFilter=MTLSamplerMinMagFilterNearest;sd.magFilter=MTLSamplerMinMagFilterNearest;
+ id<MTLSamplerState>sampler=[d newSamplerStateWithDescriptor:sd];
+ MTLDepthStencilDescriptor*dd=[MTLDepthStencilDescriptor new];dd.depthCompareFunction=MTLCompareFunctionAlways;
+ id<MTLDepthStencilState>ds=[d newDepthStencilStateWithDescriptor:dd];
+ Vertex v[6]={{{-1,-1,0,1},{1,1,1,1},{0,0}},{{1,-1,0,1},{1,1,1,1},{1,0}},{{-1,1,0,1},{1,1,1,1},{0,1}},
+ {{-1,1,0,1},{1,1,1,1},{0,1}},{{1,-1,0,1},{1,1,1,1},{1,0}},{{1,1,0,1},{1,1,1,1},{1,1}}};
+ Uniform u={0,0x2100,0x207,0,{0}};Fog f={0};
+ CompatRect fit=compat_aspect_fit(64,48,64,32);int rect[4]={8,4,48,24};CompatViewport viewport;
+ if(!compat_viewport(&viewport,fit,0,64,32,rect))return 0;
+ id<MTLCommandBuffer>cmd=[q commandBuffer];MTLRenderPassDescriptor*pd=pass(screen,z);
+ pd.depthAttachment.storeAction=MTLStoreActionStore;
+ id<MTLRenderCommandEncoder>e=[cmd renderCommandEncoderWithDescriptor:pd];
+ [e setRenderPipelineState:ps];[e setDepthStencilState:ds];[e setViewport:vp(viewport)];
+ [e setCullMode:MTLCullModeNone];[e setFrontFacingWinding:compat_winding(0x901,0)];
+ id<MTLBuffer>vb=[d newBufferWithBytes:v length:sizeof v options:MTLResourceStorageModeShared];
+ [e setVertexBuffer:vb offset:0 atIndex:0];[e setVertexBytes:&f length:sizeof f atIndex:1];[e setFragmentBytes:&u length:sizeof u atIndex:0];[e setFragmentBytes:&f length:sizeof f atIndex:1];[e setFragmentTexture:image atIndex:0];[e setFragmentSamplerState:sampler atIndex:0];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];[e endEncoding];
+ /* Restart the pass with a load action and modify only a small viewport. */
+ pd.colorAttachments[0].loadAction=MTLLoadActionLoad;pd.depthAttachment.loadAction=MTLLoadActionLoad;
+ e=[cmd renderCommandEncoderWithDescriptor:pd];[e setRenderPipelineState:ps];[e setDepthStencilState:ds];[e setViewport:(MTLViewport){0,0,4,4,0,1}];
+ Uniform plain={6,0x2100,0x207,0,{0}};
+ quad(e,image,sampler,0,1,0,1,1,plain,0);[e endEncoding];
+ [cmd commit];[cmd waitUntilCompleted];if(cmd.status!=MTLCommandBufferStatusCompleted){fprintf(stderr,"direct GPU: %s\n",cmd.error.localizedDescription.UTF8String);return 0;}
+ int ok=bgra_pixel(screen,12,16,0,0,255)&&bgra_pixel(screen,48,16,255,255,0)&&bgra_pixel(screen,12,32,255,0,0)&&bgra_pixel(screen,48,32,0,255,0)&&bgra_pixel(screen,32,2,0,0,0)&&bgra_pixel(screen,1,1,255,0,255);
+ printf("PORTABLE_DIRECT_BGRA viewport_texture_orientation_load_store=%s\n",ok?"PASS":"FAIL");return ok;
+}
 int main(void){@autoreleasepool{
  id<MTLDevice>d=MTLCreateSystemDefaultDevice();if(!d){puts("PORTABLE_GPU_UNAVAILABLE");return 1;}
  NSError*error=nil;id<MTLLibrary>l=[d newLibraryWithSource:@(compat_metal_source) options:nil error:&error];if(!l){fprintf(stderr,"shader: %s\n",error.localizedDescription.UTF8String);return 2;}
@@ -71,5 +118,5 @@ int main(void){@autoreleasepool{
   printf("PORTABLE_SCENE scene=%u offscreen_to_drawable=%s\n",scene,ok?"PASS":"FAIL");passed+=ok;
  }
  printf("PORTABLE_RUNTIME_RESULT native_scenes=%u/3 shared_shader=1 shared_state=1\n",passed);
- return passed==3?0:7;
+ int direct=direct_screen(d,l,q);return passed==3&&direct?0:7;
 }}
