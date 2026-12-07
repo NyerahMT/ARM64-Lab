@@ -64,6 +64,7 @@ struct ControlPressStyle: ButtonStyle {
     var weight: UIImpactFeedbackGenerator.FeedbackStyle = .soft
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.appPalette) private var palette
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = enabled && configuration.isPressed
@@ -73,6 +74,7 @@ struct ControlPressStyle: ButtonStyle {
                 if raised { ControlMaterial.face(radius: 9, pressed: pressed) }
                 else { RoundedRectangle(cornerRadius: 7).fill(.white.opacity(pressed ? 0.065 : 0)) }
             }
+            .modifier(ClayGlassIfEnabled(radius: 16, interactive: true, enabled: raised, fallback: false))
             .scaleEffect(pressed && !reduceMotion ? (raised ? 0.985 : 0.994) : 1)
             .offset(y: pressed && raised && !reduceMotion ? 2 : 0)
             .opacity(enabled ? 1 : 0.48)
@@ -91,7 +93,7 @@ extension View {
         background { MachinedPlate(radius: radius,raised: elevated) }
     }
     func controlWell(radius: CGFloat = 8) -> some View {
-        background { ControlMaterial.well(radius: radius) }
+        modifier(ThemedControlWell(radius: radius))
     }
 }
 
@@ -154,6 +156,7 @@ enum ControlFilter: String, CaseIterable, Identifiable {
 }
 
 struct ControlCommandDeck: View {
+    @Environment(\.appPalette) private var palette
     let active: Int
     let failed: Int
     let ready: Int
@@ -184,6 +187,7 @@ struct ControlCommandDeck: View {
                             .background {
                                 if filter == value { ControlMaterial.face(radius: 7) }
                             }
+                            .modifier(ClayGlassIfEnabled(radius: 13, interactive: true, enabled: filter == value, fallback: false))
                     }.buttonStyle(ControlPressStyle(raised: false))
                     .accessibilityAddTraits(filter == value ? .isSelected : [])
                 }

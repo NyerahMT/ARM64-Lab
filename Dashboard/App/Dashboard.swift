@@ -294,7 +294,7 @@ struct DashboardView: View {
     var filtered: [Repository] {
         store.visible.filter { repo in
             (query.isEmpty || repo.full_name.localizedCaseInsensitiveContains(query)) &&
-            (design != .tactile || controlFilter.matches(store.latest[repo.id] ?? []))
+            (!design.usesControls || controlFilter.matches(store.latest[repo.id] ?? []))
         }
     }
     private var runObservations: [ControlRunObservation] {
@@ -311,10 +311,10 @@ struct DashboardView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: design == .tactile ? 13 : 20) {
+                LazyVStack(alignment: .leading, spacing: design == .clay ? 19 : design.usesControls ? 13 : 20) {
                     if design == .classic {
                         GHPageTitle(title: "Actions", subtitle: "Your repositories, builds and releases.")
-                    } else if design != .tactile { LabPageHeading(style: design) }
+                    } else if !design.usesControls { LabPageHeading(style: design) }
                     if openingLink { GHLoading(title: "Opening workflow run…").ghPanel() }
                     if let linkError {
                         VStack(alignment: .leading, spacing: 10) {
@@ -344,7 +344,7 @@ struct DashboardView: View {
                         }.ghPanel()
                     } else {
                         if design == .classic { overview }
-                        else if design == .tactile {
+                        else if design.usesControls {
                             ControlCommandDeck(active: activeCount, failed: failedCount, ready: readyCount,
                                                checked: store.lastRefresh, busy: store.refreshing,
                                                partial: !store.issues.isEmpty, filter: $controlFilter) {
@@ -379,14 +379,14 @@ struct DashboardView: View {
                         if filtered.isEmpty { GHEmpty(icon: "magnifyingglass", title: "No matching repositories", message: "Try another filter or search.").ghPanel() }
                         ForEach(filtered) { repo in
                             if design == .classic { repositoryCard(repo) }
-                            else if design == .tactile { controlRepository(repo) }
+                            else if design.usesControls { controlRepository(repo) }
                             else { experimentalRepositoryCard(repo) }
                         }
                     }
                 }.ghScreen()
-            }.background { if design == .tactile { ControlBackdrop() } else { LabBackdrop(style: design) } }
+            }.background { if design.usesControls { ControlBackdrop() } else { LabBackdrop(style: design) } }
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if design == .tactile {
+                    if design.usesControls {
                         SurfaceHeader(checked: store.lastRefresh, partial: !store.issues.isEmpty,
                                       busy: store.refreshing, connected: store.api != nil,
                                       appearance: { showDesignLab = true }, settings: { settings = true })
@@ -395,17 +395,17 @@ struct DashboardView: View {
                 .navigationTitle("NyerahWorks").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button { if design == .tactile { ControlHaptic.tap() }; showDesignLab = true } label: {
+                        Button { if design.usesControls { ControlHaptic.tap() }; showDesignLab = true } label: {
                             Label("Design Lab", systemImage: "paintpalette").labelStyle(.iconOnly)
                                 .foregroundStyle(design.accent)
                         }.accessibilityLabel("Design Lab, \(design.name)")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button { if design == .tactile { ControlHaptic.tap() }; settings = true } label: { Image(systemName: "gearshape").foregroundStyle(palette.text) }.accessibilityLabel("Settings")
+                        Button { if design.usesControls { ControlHaptic.tap() }; settings = true } label: { Image(systemName: "gearshape").foregroundStyle(palette.text) }.accessibilityLabel("Settings")
                     }
                 }
                 .ghNavigation()
-                .toolbar(design == .tactile ? .hidden : .visible, for: .navigationBar)
+                .toolbar(design.usesControls ? .hidden : .visible, for: .navigationBar)
                 .navigationDestination(for: DashboardRoute.self) { route in
                     Group {
                         switch route {
@@ -438,7 +438,7 @@ struct DashboardView: View {
         .onOpenURL { url in receive(url) }
         .task(id: linkLoadKey) { await openIncomingLink() }
         .onChange(of: runObservations) { old, new in
-            guard design == .tactile, phase == .active else { return }
+            guard design.usesControls, phase == .active else { return }
             let prior = Set(old.filter(\.active).map(\.key))
             let finished = new.filter { prior.contains($0.key) && !$0.active }
             if finished.contains(where: { $0.conclusion == "failure" || $0.conclusion == "timed_out" }) {
@@ -448,16 +448,16 @@ struct DashboardView: View {
             }
         }
         .onChange(of: store.quickMessage) { _, message in
-            guard design == .tactile, phase == .active, let message else { return }
+            guard design.usesControls, phase == .active, let message else { return }
             if message.hasPrefix("Signing") || message.hasPrefix("Preparing installation") {
                 ControlHaptic.tap(.rigid)
             }
         }
         .onChange(of: store.quickError) { _, error in
-            if design == .tactile, phase == .active, error != nil { ControlHaptic.outcome(false) }
+            if design.usesControls, phase == .active, error != nil { ControlHaptic.outcome(false) }
         }
         .task(id: quickFeedbackKey) {
-            guard design == .tactile, phase == .active, let service = store.quickSession else { return }
+            guard design.usesControls, phase == .active, let service = store.quickSession else { return }
             let identity = ObjectIdentifier(service)
             while !Task.isCancelled {
                 let snapshot = service.deliverySnapshot()
@@ -513,7 +513,7 @@ struct DashboardView: View {
             }
             settings = false
             showDesignLab = false
-            if design == .tactile { ControlHaptic.tap(.medium) }
+            if design.usesControls { ControlHaptic.tap(.medium) }
             // Replace the navigation path; Back returns to the dashboard.
             path = [.run(repo, run)]
             openingLink = false; incomingLink = nil
@@ -601,8 +601,7 @@ struct DashboardView: View {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
-                        Image(systemName: repo.private ? "lock.fill" : "square.stack")
-                            .font(.caption.weight(.medium)).foregroundStyle(ControlMaterial.steel)
+                        GHIconTile(icon: repo.private ? "lock.fill" : "square.stack", color: ControlMaterial.steel, size: design == .clay ? 34 : 22)
                         Text(repo.name).font(.headline.weight(.semibold))
                             .foregroundStyle(ControlMaterial.ink).lineLimit(2)
                     }

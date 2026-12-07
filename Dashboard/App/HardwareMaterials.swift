@@ -48,6 +48,13 @@ import CoreGraphics
             ctx.fill(CGRect(x: 0,y: CGFloat(i)*0.5,width: 480,height: 0.5))
         }
     }
+    static let clayChassis: UIImage = raster(CGSize(width: 480, height: 800)) { ctx in
+        let bounds = CGRect(x: 0, y: 0, width: 480, height: 800)
+        ctx.setFillColor(UIColor(red: 0.065, green: 0.078, blue: 0.10, alpha: 1).cgColor); ctx.fill(bounds)
+        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [UIColor(red: 0.25, green: 0.29, blue: 0.35, alpha: 1).cgColor, UIColor(red: 0.065, green: 0.078, blue: 0.10, alpha: 1).cgColor] as CFArray, locations: [0, 1]) {
+            ctx.drawRadialGradient(gradient, startCenter: CGPoint(x: 90, y: 40), startRadius: 0, endCenter: CGPoint(x: 140, y: 120), endRadius: 610, options: [.drawsAfterEndLocation])
+        }
+    }
     private static func lamp(_ hue: CGFloat, _ lit: Bool = true) -> UIImage {
         raster(CGSize(width: 32, height: 48)) { ctx in
             let aperture = CGRect(x: 4,y: 3,width: 24,height: 42)
@@ -93,12 +100,20 @@ import CoreGraphics
 // Fixed metal backing with bright chamfer and dark lower edge.
 // Rendered images are reused; no sensor-driven SwiftUI state or per-frame Canvas.
 struct MachinedPlate: View {
+    @Environment(\.appPalette) private var palette
     var radius: CGFloat = 12
     var raised = false
     var pressed = false
     var body: some View {
+        if palette.clay {
+            ClaySurface(radius: radius >= 12 ? radius + 12 : radius + 6, pressed: pressed)
+        } else {
+            metalBody
+        }
+    }
+    private var metalBody: some View {
         let shape = RoundedRectangle(cornerRadius: radius,style: .continuous)
-        shape.fill(Color(white: 0.045))
+        return shape.fill(Color(white: 0.045))
             .overlay {
                 // GeometryReader receives the plate's actual dimensions.
                 // A fill-mode Image alone can grow beyond its parent's proposal;
@@ -179,18 +194,27 @@ struct HardwareParallax: UIViewRepresentable {
 }
 
 struct HardwareBackground: View {
+    @Environment(\.appPalette) private var palette
     @AppStorage("hardwareParallax") private var parallax = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var phase
     var body: some View {
-        HardwareParallax(enabled: parallax && !reduceMotion && phase == .active, image: HardwareArtwork.chassis)
+        HardwareParallax(enabled: parallax && !reduceMotion && phase == .active, travel: palette.clay ? 9 : 5, image: palette.clay ? HardwareArtwork.clayChassis : HardwareArtwork.chassis)
             .clipped().ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 struct HardwareGlass: ViewModifier {
+    @Environment(\.appPalette) private var palette
     @AppStorage("hardwareClearGlass") private var clearGlass = true
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     func body(content: Content) -> some View {
+        if palette.clay {
+            content.modifier(ClayGlassIfEnabled(radius: 25, interactive: false))
+        } else {
+            legacy(content)
+        }
+    }
+    @ViewBuilder private func legacy(_ content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), clearGlass && !reduceTransparency {
             content.background(.black.opacity(0.06),in: RoundedRectangle(cornerRadius: 17))
@@ -204,14 +228,21 @@ struct HardwareGlass: ViewModifier {
     }
 }
 struct HardwareLamp: View {
+    @Environment(\.appPalette) private var palette
     let state: String
     var body: some View {
-        Image(uiImage: HardwareArtwork.indicator(state)).resizable()
-            .interpolation(.high).accessibilityHidden(true)
+        if palette.clay { ClayStatusLens(state: state).accessibilityHidden(true) }
+        else { Image(uiImage: HardwareArtwork.indicator(state)).resizable()
+            .interpolation(.high).accessibilityHidden(true) }
     }
 }
 struct HardwareRailHousing: View {
+    @Environment(\.appPalette) private var palette
     var body: some View {
+        if palette.clay { ClayWell(radius: 14) }
+        else { metalHousing }
+    }
+    private var metalHousing: some View {
         RoundedRectangle(cornerRadius: 7).fill(.black)
             .overlay {
                 RoundedRectangle(cornerRadius: 7).strokeBorder(LinearGradient(colors: [.black,.gray.opacity(0.55),.white.opacity(0.4)],startPoint: .top,endPoint: .bottom),lineWidth: 1.5)

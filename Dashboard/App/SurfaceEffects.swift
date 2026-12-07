@@ -16,6 +16,7 @@ struct SurfaceActions: View {
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(ControlMaterial.steel).frame(width: 44, height: 44)
+                .modifier(ClayGlassIfEnabled(radius: 16, interactive: true))
         }.accessibilityLabel("Repository actions")
     }
 }
@@ -58,7 +59,7 @@ struct DeploymentFace: View {
             if let detail {
                 Text(detail).font(.caption2).foregroundStyle(ControlMaterial.secondary).lineLimit(3)
             }
-            if let fraction { ProgressView(value: fraction).tint(color) }
+            if let fraction { ClayAwareProgress(value: fraction, color: color) }
         }.foregroundStyle(ControlMaterial.ink)
             .padding(.horizontal, 14).padding(.vertical, 10).frame(minHeight: 50)
             .frame(maxWidth: .infinity, alignment: .leading)

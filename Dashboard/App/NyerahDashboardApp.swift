@@ -5,7 +5,7 @@ import SwiftUI
     @AppStorage("dashboardControlStyle") private var design: DashboardStyle = .tactile
     var body: some Scene {
         WindowGroup {
-            let palette = AppPalette(tactile: design != .classic)
+            let palette = AppPalette(tactile: design != .classic, clay: design == .clay)
             DashboardView()
                 .environment(store)
                 .environment(\.appPalette, palette)

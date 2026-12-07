@@ -17,14 +17,15 @@ enum GH {
 
 struct AppPalette {
     let tactile: Bool
-    var canvas: Color { tactile ? Color(red: 0.037, green: 0.04, blue: 0.049) : GH.canvas }
-    var surface: Color { tactile ? ControlMaterial.bottom : GH.surface }
-    var raised: Color { tactile ? ControlMaterial.top : GH.raised }
+    var clay: Bool = false
+    var canvas: Color { clay ? ClayMaterial.canvas : tactile ? Color(red: 0.037, green: 0.04, blue: 0.049) : GH.canvas }
+    var surface: Color { clay ? ClayMaterial.face : tactile ? ControlMaterial.bottom : GH.surface }
+    var raised: Color { clay ? ClayMaterial.light : tactile ? ControlMaterial.top : GH.raised }
     var border: Color { tactile ? Color.white.opacity(0.085) : GH.border }
-    var field: Color { tactile ? ControlMaterial.recess : GH.canvas }
+    var field: Color { clay ? ClayMaterial.well : tactile ? ControlMaterial.recess : GH.canvas }
     var text: Color { tactile ? ControlMaterial.ink : GH.text }
     var muted: Color { tactile ? ControlMaterial.secondary : GH.muted }
-    var accent: Color { tactile ? ControlMaterial.blue : GH.blue }
+    var accent: Color { clay ? ClayMaterial.accent : tactile ? ControlMaterial.blue : GH.blue }
 }
 private struct AppPaletteKey: EnvironmentKey {
     static let defaultValue = AppPalette(tactile: true)
@@ -41,26 +42,36 @@ private struct AppPanel: ViewModifier {
     func body(content: Content) -> some View {
         content.frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                if palette.tactile { MachinedPlate(radius: 12) }
+                if palette.clay { ClaySurface(radius: 24) }
+                else if palette.tactile { MachinedPlate(radius: 12) }
                 else { RoundedRectangle(cornerRadius: 12).fill(palette.surface) }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
+            .overlay {
+                if !palette.clay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
+            }
     }
 }
 private struct AppNavigation: ViewModifier {
     @Environment(\.appPalette) private var palette
     func body(content: Content) -> some View {
-        content.toolbarBackground(palette.canvas, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarColorScheme(.dark, for: .navigationBar)
+        if palette.clay {
+            content.toolbarBackground(.automatic, for: .navigationBar)
+                .toolbarColorScheme(.dark, for: .navigationBar)
+        } else {
+            content.toolbarBackground(palette.canvas, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+                .toolbarColorScheme(.dark, for: .navigationBar)
+        }
     }
 }
 private struct AppField: ViewModifier {
     @Environment(\.appPalette) private var palette
     func body(content: Content) -> some View {
-        content.padding(12).background(palette.field, in: RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
+        content.padding(12).background {
+            if palette.clay { ClayWell(radius: 15) }
+            else { RoundedRectangle(cornerRadius: 8).fill(palette.field)
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1) } }
+        }
     }
 }
 private struct AppCanvas: ViewModifier {
@@ -122,13 +133,17 @@ struct GHPageTitle: View {
     }
 }
 struct GHIconTile: View {
+    @Environment(\.appPalette) private var palette
     let icon: String
     var color: Color = GH.muted
     var size: CGFloat = 36
     var body: some View {
         Image(systemName: icon).font(.system(size: size * 0.43, weight: .medium))
             .foregroundStyle(color).frame(width: size, height: size)
-            .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+            .modifier(ClayGlassIfEnabled(radius: size * 0.36, tint: color, interactive: false))
+            .background {
+                if !palette.clay { RoundedRectangle(cornerRadius: 9).fill(color.opacity(0.09)) }
+            }
             .accessibilityHidden(true)
     }
 }
@@ -191,13 +206,17 @@ struct GHActionStyle: ButtonStyle {
             .frame(maxWidth: .infinity, minHeight: 44)
             .padding(.horizontal, 12)
             .background {
-                if palette.tactile && !prominent {
+                if palette.clay {
+                    ClaySurface(radius: 17, pressed: configuration.isPressed, tint: prominent ? GH.green : nil)
+                } else if palette.tactile && !prominent {
                     ControlMaterial.face(radius: 8, pressed: configuration.isPressed)
                 } else {
                     RoundedRectangle(cornerRadius: 8).fill(prominent ? (palette.tactile ? Color(red: 0.14, green: 0.39, blue: 0.26) : Color(red: 35/255, green: 134/255, blue: 54/255)) : palette.raised)
                 }
             }
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
+            .modifier(ClayGlassIfEnabled(radius: 17, tint: prominent ? GH.green : nil, interactive: true, fallback: false))
+            .overlay { if !palette.clay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) } }
+            .offset(y: palette.clay && !reduceMotion && configuration.isPressed ? 2 : 0)
             .opacity(!enabled ? 0.45 : configuration.isPressed ? 0.82 : 1)
             .scaleEffect(palette.tactile && !reduceMotion && configuration.isPressed ? 0.988 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
@@ -246,8 +265,11 @@ struct GHSearch: View {
                     .buttonStyle(.plain).accessibilityLabel("Clear search")
             }
         }.padding(.horizontal, 12).frame(minHeight: 44)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 9))
-            .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(palette.border, lineWidth: 1).allowsHitTesting(false) }
+            .background {
+                if palette.clay { ClayWell(radius: 16) }
+                else { RoundedRectangle(cornerRadius: 9).fill(palette.surface)
+                    .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(palette.border, lineWidth: 1) } }
+            }
     }
 }
 

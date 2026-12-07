@@ -1,11 +1,13 @@
 import SwiftUI
 
 enum DashboardStyle: String, CaseIterable, Identifiable {
-    case classic, graphite, liquid, mission, atlas, terminal, studio, tactile
+    case classic, graphite, liquid, mission, atlas, terminal, studio, tactile, clay
+    var usesControls: Bool { self == .tactile || self == .clay }
     var id: String { rawValue }
     var name: String {
         switch self {
         case .tactile: "Control Surface"
+        case .clay: "Clay & Glass"
         case .classic: "Classic"
         case .graphite: "Graphite"
         case .liquid: "Liquid Executive"
@@ -18,6 +20,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     var summary: String {
         switch self {
         case .tactile: "Physical controls, machined surfaces, recessed run lanes"
+        case .clay: "Sculpted graphite, optical glass, tactile controls and recessed lenses"
         case .classic: "Original GitHub-inspired dashboard"
         case .graphite: "Matte charcoal, editorial typography, precise rows"
         case .liquid: "Selective glass, steel blue, layered depth"
@@ -30,6 +33,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .tactile: "slider.horizontal.3"
+        case .clay: "square.stack.3d.up"
         case .classic: "list.bullet"
         case .graphite: "rectangle.split.1x2"
         case .liquid: "square.on.square"
@@ -42,6 +46,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     var accent: Color {
         switch self {
         case .tactile: Color(red: 0.55, green: 0.74, blue: 0.95)
+        case .clay: ClayMaterial.accent
         case .classic: GH.blue
         case .graphite: Color(red: 0.74, green: 0.82, blue: 0.93)
         case .liquid: Color(red: 0.43, green: 0.73, blue: 1)
@@ -54,6 +59,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     var canvas: Color {
         switch self {
         case .tactile: Color(red: 0.043, green: 0.047, blue: 0.055)
+        case .clay: ClayMaterial.canvas
         case .classic: GH.canvas
         case .graphite: Color(white: 0.065)
         case .liquid: Color(red: 0.035, green: 0.055, blue: 0.085)
@@ -66,6 +72,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     var panel: Color {
         switch self {
         case .tactile: Color(red: 0.10, green: 0.115, blue: 0.14)
+        case .clay: ClayMaterial.face
         case .classic: GH.surface
         case .graphite: Color(white: 0.10)
         case .liquid: Color(red: 0.09, green: 0.12, blue: 0.17)
@@ -78,6 +85,7 @@ enum DashboardStyle: String, CaseIterable, Identifiable {
     var corner: CGFloat {
         switch self {
         case .tactile: 11
+        case .clay: 24
         case .classic: 12
         case .graphite: 8
         case .liquid: 22
@@ -162,7 +170,7 @@ struct DesignLabPicker: View {
                         GHRule()
                         Toggle("Clear Liquid Glass", isOn: $clearGlass).tint(GH.green)
                     }.padding(12).ghPanel()
-                    ForEach([DashboardStyle.tactile, .classic]) { style in
+                    ForEach([DashboardStyle.clay, .tactile, .classic]) { style in
                         Button {
                             selected = style
                             dismiss()
@@ -176,7 +184,10 @@ struct DesignLabPicker: View {
                                 Spacer(minLength: 2)
                                 Image(systemName: selected == style ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(selected == style ? GH.green : palette.muted)
-                            }.padding(12).labPanel(style)
+                            }.padding(12).background {
+                                if style == .clay { ClaySurface(radius: 22) }
+                                else { RoundedRectangle(cornerRadius: style.corner).fill(style.panel) }
+                            }
                         }.buttonStyle(.plain)
                         .accessibilityAddTraits(selected == style ? .isSelected : [])
                     }
