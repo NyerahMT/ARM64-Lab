@@ -1,0 +1,30 @@
+name: Portable native Metal runtime
+on:
+  push:
+    branches: [portable-metal-runtime]
+    paths: ['portable-renderer/**', '.github/workflows/portable-metal-runtime.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.repository == 'NyerahMT/ARM64-Lab' && github.ref == 'refs/heads/portable-metal-runtime'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: portable-renderer
+      - name: Execute shared renderer on Apple Silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra portable-renderer/render_demo.m -framework Foundation -framework Metal -o "$RUNNER_TEMP/portable-renderer"
+          "$RUNNER_TEMP/portable-renderer"
+      - name: Compile the same portable ABI for iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -fobjc-arc -fsyntax-only portable-renderer/render_demo.m
