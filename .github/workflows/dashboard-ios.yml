@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     defaults:
       run:
         working-directory: Dashboard
@@ -19,7 +19,7 @@ jobs:
         run: |
           set -euo pipefail
           selected=""
-          for candidate in /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.0.1.app /Applications/Xcode_26.app; do
+          for candidate in "$(xcode-select -p | sed 's|/Contents/Developer$||')" /Applications/Xcode_26*.app /Applications/Xcode_27*.app /Applications/Xcode.app; do
             if [ -d "$candidate/Contents/Developer" ]; then
               sdk="$(DEVELOPER_DIR="$candidate/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || true)"
               if [[ "$sdk" =~ ^(26|27)\. ]]; then
