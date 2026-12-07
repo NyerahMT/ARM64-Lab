@@ -14,6 +14,30 @@ jobs:
         working-directory: Dashboard
     steps:
       - uses: actions/checkout@v4
+      - name: Select and verify Liquid Glass capable Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          selected=""
+          for candidate in /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.0.1.app /Applications/Xcode_26.app; do
+            if [ -d "$candidate/Contents/Developer" ]; then
+              sdk="$(DEVELOPER_DIR="$candidate/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || true)"
+              if [[ "$sdk" =~ ^(26|27)\. ]]; then
+                selected="$candidate/Contents/Developer"
+                break
+              fi
+            fi
+          done
+          if [ -z "$selected" ]; then
+            echo "::error::No supported Xcode 26 toolchain with iOS 26 SDK found"
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          export DEVELOPER_DIR="$selected"
+          echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun swiftc --version
+          xcrun --sdk iphoneos --show-sdk-version
       - name: Test run deep-link parser
         run: |
           swiftc App/RunDeepLink.swift Tests/RunDeepLinkTests.swift -o /tmp/nyerah-run-link-tests
@@ -26,6 +50,12 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild -project NyerahDashboard.xcodeproj -scheme NyerahDashboard -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build | tee build.log
+      - name: Verify linked Liquid Glass SDK
+        run: |
+          set -euo pipefail
+          binary=build/Build/Products/Release-iphoneos/NyerahDashboard.app/NyerahDashboard
+          xcrun vtool -show-build "$binary" | tee sdk-verification.log
+          awk '$1 == "sdk" { split($2, v, "."); if (v[1] >= 26) ok=1 } END { exit !ok }' sdk-verification.log
       - name: Verify URL scheme registration
         run: |
           /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' build/Build/Products/Release-iphoneos/NyerahDashboard.app/Info.plist | grep -Fx nyerahworks

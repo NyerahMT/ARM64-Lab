@@ -157,7 +157,13 @@ struct DesignLabPicker: View {
     @AppStorage("controlSurfaceHaptics") private var haptics = true
     @AppStorage("hardwareParallax") private var parallax = true
     @AppStorage("hardwareClearGlass") private var clearGlass = true
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.dismiss) private var dismiss
+    private var glassStatus: String {
+        if reduceTransparency { return "Solid fallback: Reduce Transparency is enabled in iOS." }
+        if #available(iOS 26.0, *) { return clearGlass ? "Native Liquid Glass · Clear" : "Native Liquid Glass · Regular" }
+        return "Solid fallback: iOS 26 or later is required."
+    }
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -169,6 +175,7 @@ struct DesignLabPicker: View {
                         Toggle("Depth parallax", isOn: $parallax).tint(GH.green)
                         GHRule()
                         Toggle("Clear Liquid Glass", isOn: $clearGlass).tint(GH.green)
+                        Text(glassStatus).font(.caption2).foregroundStyle(palette.muted)
                     }.padding(12).ghPanel()
                     ForEach([DashboardStyle.clay, .tactile, .classic]) { style in
                         Button {

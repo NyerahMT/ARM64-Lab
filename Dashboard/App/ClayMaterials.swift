@@ -2,6 +2,10 @@ import SwiftUI
 import UIKit
 import CoreGraphics
 
+#if !compiler(>=6.2)
+#error("Dashboard requires Swift 6.2+ and the iOS 26 SDK for native Liquid Glass; select a supported Xcode.")
+#endif
+
 // A material family, not another screen layout. All decoration is non-interactive.
 enum ClayMaterial {
     static let canvas = Color(red: 0.075, green: 0.088, blue: 0.11)
