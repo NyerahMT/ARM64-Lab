@@ -179,7 +179,7 @@ jobs:
                       }
                       func raw<T>(_ values:[T])->[UInt8] { values.withUnsafeBytes { Array($0) } }
                       do {
-                          guard let vb=r.vertexArguments.first(where: {$0.type == .buffer && $0.index==0 && $0.isActive}) else { throw ProbeError.missingResource }
+                          guard let vb=(r.vertexArguments ?? []).first(where: {$0.type == .buffer && $0.index==0 && $0.isActive}) else { throw ProbeError.missingResource }
                           if family=="texture" {
                               let m:[Float]=[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
                               let bytes=try pack(vb,[("transform",.float4x4,raw(m))])
@@ -188,8 +188,8 @@ jobs:
                               td.storageMode = .shared;td.usage = [.shaderRead]
                               let sd=MTLSamplerDescriptor()
                               guard let tex=device.makeTexture(descriptor:td),let sampler=device.makeSamplerState(descriptor:sd),
-                                    let ta=r.fragmentArguments.first(where: {$0.type == .texture && $0.isActive}),
-                                    let sa=r.fragmentArguments.first(where: {$0.type == .sampler && $0.isActive}) else { throw ProbeError.missingResource }
+                                    let ta=(r.fragmentArguments ?? []).first(where: {$0.type == .texture && $0.isActive}),
+                                    let sa=(r.fragmentArguments ?? []).first(where: {$0.type == .sampler && $0.isActive}) else { throw ProbeError.missingResource }
                               let rgba:[UInt8]=[0,255,0,255]
                               rgba.withUnsafeBytes { tex.replace(region:MTLRegionMake2D(0,0,1,1),mipmapLevel:0,withBytes:$0.baseAddress!,bytesPerRow:4) }
                               encoder.setFragmentTexture(tex,index:ta.index);encoder.setFragmentSamplerState(sampler,index:sa.index)
@@ -197,7 +197,7 @@ jobs:
                               let offsets:[Float]=[1,0,0,1, 0,0,0,0]
                               let bytes=try pack(vb,[("offsets",.array,raw(offsets)),("selector",.int,raw([Int32(1)]))])
                               bytes.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!,length:$0.count,index:0) }
-                              guard let fb=r.fragmentArguments.first(where: {$0.type == .buffer && $0.index==0 && $0.isActive}) else { throw ProbeError.missingResource }
+                              guard let fb=(r.fragmentArguments ?? []).first(where: {$0.type == .buffer && $0.index==0 && $0.isActive}) else { throw ProbeError.missingResource }
                               let tint:[Float]=[0.5,1,1,1]
                               let frag=try pack(fb,[("tint",.float4,raw(tint))])
                               frag.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!,length:$0.count,index:0) }
