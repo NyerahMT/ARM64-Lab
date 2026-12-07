@@ -47,7 +47,7 @@ xcrun --sdk iphoneos clang -target arm64-apple-ios26.0 -isysroot "$sdk" \
   -fobjc-arc -O2 -Wall -Wextra -Wno-deprecated-declarations \
   probe.m "$work/bridge.o" -F "$app/Frameworks" \
   -framework MesaEGL -framework MesaGallium -framework KosmicKrisp \
-  -framework UIKit -framework Foundation -framework Metal -framework QuartzCore \
+  -framework UIKit -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics \
   -Wl,-rpath,@executable_path/Frameworks -o "$app/NativeGL"
 cat > "$app/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
