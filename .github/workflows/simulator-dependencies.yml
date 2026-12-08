@@ -30,6 +30,7 @@ jobs:
             -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
             -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON \
             -DCMAKE_DISABLE_FIND_PACKAGE_SDL2=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS="-framework CoreFoundation" \
             -DLIBTYPE=SHARED -DALSOFT_UTILS=OFF -DALSOFT_EXAMPLES=OFF \
             -DALSOFT_TESTS=OFF -DALSOFT_RTKIT=OFF -DALSOFT_UPDATE_BUILD_VERSION=OFF \
             -DALSOFT_BACKEND_COREAUDIO=OFF -DALSOFT_INSTALL_CONFIG=OFF \
@@ -93,6 +94,8 @@ jobs:
           [binaries]
           c = ['$cc']
           cpp = ['$cxx']
+          objc = ['$cc']
+          objcpp = ['$cxx']
           ar = '$(xcrun --find ar)'
           strip = '$(xcrun --find strip)'
           pkg-config = '$(command -v pkg-config)'
@@ -107,16 +110,30 @@ jobs:
           [built-in options]
           c_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
           cpp_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
+          objc_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
+          objcpp_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
           c_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
           cpp_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
+          objc_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
+          objcpp_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
           EOF
           cp cross.ini "$out/"
+          # Prove all four compiler modes produce simulator Mach-O before Mesa configure.
+          for lang in c c++ objective-c objective-c++; do
+            printf "int main(void){return 0;}\n" | "$cc" -x "$lang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -o "$work/compiler-probe" -
+            xcrun vtool -show-build "$work/compiler-probe" > "$out/compiler-$lang.txt"
+            grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)' "$out/compiler-$lang.txt"
+          done
+          echo "SIM_MESA_COMPILER_PREFLIGHT_PASS"
+          # Preserve configuration diagnostics on a failure, without masking its status.
+          trap 'if [[ -f build/meson-logs/meson-log.txt ]]; then cp build/meson-logs/meson-log.txt "$out/meson-log.txt"; fi' EXIT
           meson setup build mesa-24.3.4 --cross-file cross.ini --buildtype=release \
             --prefix="$work/install" -Dplatforms=[] -Dgallium-drivers=softpipe \
             -Dvulkan-drivers=[] -Dosmesa=true -Dopengl=true -Degl=disabled \
             -Dglx=disabled -Dgles1=disabled -Dgles2=disabled -Dgbm=disabled \
             -Dllvm=disabled -Dzstd=disabled -Dvideo-codecs=[] \
             -Dbuild-tests=false 2>&1 | tee "$out/configure.log"
+          cp build/meson-logs/meson-log.txt "$out/meson-log.txt"
           meson compile -C build -j 3 2>&1 | tee "$out/build.log"
           meson install -C build 2>&1 | tee "$out/install.log"
           bin="$(find "$work/install" -type f -name 'libOSMesa*.dylib' | head -n 1)"
