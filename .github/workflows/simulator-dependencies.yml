@@ -1,4 +1,4 @@
-name: iOS simulator dependency builds
+name: iOS dependency builds and runtime checks
 on:
   push:
     branches: [native-gl-library-probe]
@@ -8,10 +8,42 @@ permissions:
   contents: read
 jobs:
   openal:
-    runs-on: macos-26-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-simulator
+            runner: macos-26-intel
+            arch: x86_64
+            meson_cpu: x86_64
+            sdk: iphonesimulator
+            triple: x86_64-apple-ios18.0-simulator
+            platform: IOSSIMULATOR
+          - target: arm64-simulator
+            runner: macos-15
+            arch: arm64
+            meson_cpu: aarch64
+            sdk: iphonesimulator
+            triple: arm64-apple-ios18.0-simulator
+            platform: IOSSIMULATOR
+          - target: arm64-device
+            runner: macos-15
+            arch: arm64
+            meson_cpu: aarch64
+            sdk: iphoneos
+            triple: arm64-apple-ios18.0
+            platform: IOS
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET_ID: ${{ matrix.target }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      TARGET_SDK: ${{ matrix.sdk }}
+      TARGET_TRIPLE: ${{ matrix.triple }}
+      TARGET_PLATFORM: ${{ matrix.platform }}
+      MESON_CPU: ${{ matrix.meson_cpu }}
     timeout-minutes: 30
     steps:
-      - name: Build OpenAL Soft for x86_64 iOS Simulator
+      - name: Build OpenAL Soft for ${{ matrix.target }}
         shell: bash
         run: |
           set -euo pipefail
@@ -22,10 +54,10 @@ jobs:
           cd "$work"
           git clone --depth 1 --branch 1.24.3 https://github.com/kcat/openal-soft.git source
           git -C source rev-parse HEAD | tee "$out/source-revision.txt"
-          sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          sdk="$(xcrun --sdk "$TARGET_SDK" --show-sdk-path)"
           cmake -S source -B build -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$sdk" \
-            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$work/install" \
             -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
             -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON \
@@ -41,9 +73,9 @@ jobs:
           bin="$(find "$work/install" -type f -name 'libopenal*.dylib' | head -n 1)"
           test -n "$bin"
           xcrun lipo -archs "$bin" | tee "$out/architecture.txt"
-          test "$(xcrun lipo -archs "$bin")" = x86_64
+          test "$(xcrun lipo -archs "$bin")" = "$TARGET_ARCH"
           xcrun vtool -show-build "$bin" | tee "$out/platform.txt"
-          grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)' "$out/platform.txt"
+          grep -Eq "platform ${TARGET_PLATFORM}([[:space:]]|$)" "$out/platform.txt"
           xcrun nm -gU "$bin" > "$out/exports.txt"
           for sym in alcOpenDevice alcCreateContext alcMakeContextCurrent alcGetProcAddress alGetProcAddress alGenBuffers alBufferData alGenSources alSourcePlay; do
             grep -Eq " _$sym$" "$out/exports.txt"
@@ -54,24 +86,56 @@ jobs:
           cp -R "$work/install/include" "$RUNNER_TEMP/openal-package/"
           git -C source archive --format=tar.gz --prefix=openal-soft-1.24.3/ HEAD > "$RUNNER_TEMP/openal-package/openal-soft-source.tar.gz"
           cp "$out/source-revision.txt" "$RUNNER_TEMP/openal-package/"
-          echo "SIM_OPENAL_BUILD_PASS architecture=x86_64 platform=IOSSIMULATOR execution_verified=0"
+          echo "SIM_OPENAL_BUILD_PASS architecture=$TARGET_ARCH platform=$TARGET_PLATFORM execution_verified=0"
       - uses: actions/upload-artifact@v4
         with:
-          name: simulator-openal-library
+          name: simulator-openal-library-${{ matrix.target }}
           path: ${{ runner.temp }}/openal-package
           retention-days: 7
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: simulator-openal-build-evidence
+          name: simulator-openal-build-evidence-${{ matrix.target }}
           path: ${{ runner.temp }}/audio-evidence
           if-no-files-found: warn
   mesa-softpipe:
-    runs-on: macos-26-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-simulator
+            runner: macos-26-intel
+            arch: x86_64
+            meson_cpu: x86_64
+            sdk: iphonesimulator
+            triple: x86_64-apple-ios18.0-simulator
+            platform: IOSSIMULATOR
+          - target: arm64-simulator
+            runner: macos-15
+            arch: arm64
+            meson_cpu: aarch64
+            sdk: iphonesimulator
+            triple: arm64-apple-ios18.0-simulator
+            platform: IOSSIMULATOR
+          - target: arm64-device
+            runner: macos-15
+            arch: arm64
+            meson_cpu: aarch64
+            sdk: iphoneos
+            triple: arm64-apple-ios18.0
+            platform: IOS
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET_ID: ${{ matrix.target }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      TARGET_SDK: ${{ matrix.sdk }}
+      TARGET_TRIPLE: ${{ matrix.triple }}
+      TARGET_PLATFORM: ${{ matrix.platform }}
+      MESON_CPU: ${{ matrix.meson_cpu }}
     timeout-minutes: 50
     steps:
-      - name: Cross-build software desktop OpenGL (OSMesa)
+      - name: Cross-build software desktop OpenGL (OSMesa) for ${{ matrix.target }}
         shell: bash
         run: |
           set -euo pipefail
@@ -88,13 +152,13 @@ jobs:
           export HOMEBREW_NO_AUTO_UPDATE=1
           brew install bison flex
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
-          sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-          cc="$(xcrun --sdk iphonesimulator --find clang)"
-          cxx="$(xcrun --sdk iphonesimulator --find clang++)"
+          sdk="$(xcrun --sdk "$TARGET_SDK" --show-sdk-path)"
+          cc="$(xcrun --sdk "$TARGET_SDK" --find clang)"
+          cxx="$(xcrun --sdk "$TARGET_SDK" --find clang++)"
           git clone --depth 1 --branch R_2_7_1 https://github.com/libexpat/libexpat.git expat
           cmake -S expat/expat -B expat-build -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$sdk" \
-            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_OSX_ARCHITECTURES="$TARGET_ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
             -DCMAKE_INSTALL_PREFIX="$work/target" -DCMAKE_BUILD_TYPE=Release \
             -DEXPAT_SHARED_LIBS=OFF -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_TESTS=OFF \
             -DEXPAT_BUILD_EXAMPLES=OFF -DEXPAT_BUILD_DOCS=OFF 2>&1 | tee "$out/expat-configure.log"
@@ -113,28 +177,28 @@ jobs:
           pkg-config = '$(command -v pkg-config)'
           [host_machine]
           system = 'darwin'
-          cpu_family = 'x86_64'
-          cpu = 'x86_64'
+          cpu_family = '$MESON_CPU'
+          cpu = '$MESON_CPU'
           endian = 'little'
           [properties]
           needs_exe_wrapper = true
           pkg_config_libdir = ['$work/target/lib/pkgconfig', '$work/target/share/pkgconfig']
           [built-in options]
-          c_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
-          cpp_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
-          objc_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
-          objcpp_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
-          c_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
-          cpp_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
-          objc_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
-          objcpp_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
+          c_args = ['-target','$TARGET_TRIPLE','-isysroot','$sdk','-I$work/target/include']
+          cpp_args = ['-target','$TARGET_TRIPLE','-isysroot','$sdk','-I$work/target/include']
+          objc_args = ['-target','$TARGET_TRIPLE','-isysroot','$sdk','-I$work/target/include']
+          objcpp_args = ['-target','$TARGET_TRIPLE','-isysroot','$sdk','-I$work/target/include']
+          c_link_args = ['-target','$TARGET_TRIPLE','-isysroot','$sdk','-L$work/target/lib']
+          cpp_link_args = ['-target','$TARGET_TRIPLE','-isysroot','$sdk','-L$work/target/lib']
+          objc_link_args = ['-target','$TARGET_TRIPLE','-isysroot','$sdk','-L$work/target/lib']
+          objcpp_link_args = ['-target','$TARGET_TRIPLE','-isysroot','$sdk','-L$work/target/lib']
           EOF
           cp cross.ini "$out/"
           # Prove all four compiler modes produce simulator Mach-O before Mesa configure.
           for lang in c c++ objective-c objective-c++; do
-            printf "int main(void){return 0;}\n" | "$cc" -x "$lang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -o "$work/compiler-probe" -
+            printf "int main(void){return 0;}\n" | "$cc" -x "$lang" -target $TARGET_TRIPLE -isysroot "$sdk" -o "$work/compiler-probe" -
             xcrun vtool -show-build "$work/compiler-probe" > "$out/compiler-$lang.txt"
-            grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)' "$out/compiler-$lang.txt"
+            grep -Eq "platform ${TARGET_PLATFORM}([[:space:]]|$)" "$out/compiler-$lang.txt"
           done
           echo "SIM_MESA_COMPILER_PREFLIGHT_PASS"
           # Preserve configuration diagnostics on a failure, without masking its status.
@@ -151,9 +215,9 @@ jobs:
           bin="$(find "$work/install" -type f -name 'libOSMesa*.dylib' | head -n 1)"
           test -n "$bin"
           xcrun lipo -archs "$bin" | tee "$out/architecture.txt"
-          test "$(xcrun lipo -archs "$bin")" = x86_64
+          test "$(xcrun lipo -archs "$bin")" = "$TARGET_ARCH"
           xcrun vtool -show-build "$bin" | tee "$out/platform.txt"
-          grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)' "$out/platform.txt"
+          grep -Eq "platform ${TARGET_PLATFORM}([[:space:]]|$)" "$out/platform.txt"
           xcrun nm -gU "$bin" > "$out/exports.txt"
           for sym in OSMesaCreateContextAttribs OSMesaMakeCurrent OSMesaGetProcAddress OSMesaDestroyContext; do
             grep -Eq " _$sym$" "$out/exports.txt"
@@ -162,41 +226,74 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mesa-package/lib"
           for lib in "$work/install/lib/"*.dylib; do
             [[ ! -L "$lib" ]] || continue
-            test "$(xcrun lipo -archs "$lib")" = x86_64
-            xcrun vtool -show-build "$lib" | grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)'
+            test "$(xcrun lipo -archs "$lib")" = "$TARGET_ARCH"
+            xcrun vtool -show-build "$lib" | grep -Eq "platform ${TARGET_PLATFORM}([[:space:]]|$)"
             cp "$lib" "$RUNNER_TEMP/mesa-package/lib/"
           done
           cp -R "$work/install/include" "$RUNNER_TEMP/mesa-package/"
           cp mesa.tar.xz "$RUNNER_TEMP/mesa-package/mesa-source.tar.xz"
           cp "$out/source-sha256.txt" "$RUNNER_TEMP/mesa-package/"
-          echo "SIM_OSMESA_BUILD_PASS architecture=x86_64 platform=IOSSIMULATOR driver=softpipe execution_verified=0"
+          echo "SIM_OSMESA_BUILD_PASS architecture=$TARGET_ARCH platform=$TARGET_PLATFORM driver=softpipe execution_verified=0"
       - uses: actions/upload-artifact@v4
         with:
-          name: simulator-mesa-library
+          name: simulator-mesa-library-${{ matrix.target }}
           path: ${{ runner.temp }}/mesa-package
           retention-days: 7
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: simulator-mesa-build-evidence
+          name: simulator-mesa-build-evidence-${{ matrix.target }}
           path: ${{ runner.temp }}/mesa-evidence
           if-no-files-found: warn
 
   runtime:
     needs: [openal, mesa-softpipe]
-    runs-on: macos-26-intel
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-simulator
+            runner: macos-26-intel
+            arch: x86_64
+            meson_cpu: x86_64
+            sdk: iphonesimulator
+            triple: x86_64-apple-ios18.0-simulator
+            platform: IOSSIMULATOR
+          - target: arm64-simulator
+            runner: macos-15
+            arch: arm64
+            meson_cpu: aarch64
+            sdk: iphonesimulator
+            triple: arm64-apple-ios18.0-simulator
+            platform: IOSSIMULATOR
+          - target: arm64-device
+            runner: macos-15
+            arch: arm64
+            meson_cpu: aarch64
+            sdk: iphoneos
+            triple: arm64-apple-ios18.0
+            platform: IOS
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET_ID: ${{ matrix.target }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      TARGET_SDK: ${{ matrix.sdk }}
+      TARGET_TRIPLE: ${{ matrix.triple }}
+      TARGET_PLATFORM: ${{ matrix.platform }}
+      MESON_CPU: ${{ matrix.meson_cpu }}
     timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: simulator-openal-library
+          name: simulator-openal-library-${{ matrix.target }}
           path: ${{ runner.temp }}/openal-package
       - uses: actions/download-artifact@v4
         with:
-          name: simulator-mesa-library
+          name: simulator-mesa-library-${{ matrix.target }}
           path: ${{ runner.temp }}/mesa-package
-      - name: Execute audio and desktop GL libraries inside an actual iOS simulator app
+      - name: Link dependency smoke app and execute on simulator when supported
         shell: bash
         run: |
           set -euo pipefail
@@ -204,6 +301,8 @@ jobs:
           app="$RUNNER_TEMP/DependencySmoke.app"
           mkdir -p "$out" "$app/Frameworks"
           # Select matching installed simulator SDK/runtime, newest first.
+          if [[ "$TARGET_SDK" = iphonesimulator ]]; then
+          test "$(uname -m)" = "$TARGET_ARCH"
           python3 - "$out/selection.txt" <<'PY'
           import glob,json,os,re,subprocess,sys
           candidates=[]
@@ -226,8 +325,9 @@ jobs:
           PY
           export DEVELOPER_DIR="$(sed -n '1p' "$out/selection.txt")"
           udid="$(sed -n '2p' "$out/selection.txt")"
-          sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-          clang="$(xcrun --sdk iphonesimulator --find clang)"
+          fi
+          sdk="$(xcrun --sdk "$TARGET_SDK" --show-sdk-path)"
+          clang="$(xcrun --sdk "$TARGET_SDK" --find clang)"
           # Package only source-built libraries; fix internal install names and reject unexpected dependencies.
           cp "$RUNNER_TEMP/openal-package/lib/"*.dylib "$app/Frameworks/"
           cp "$RUNNER_TEMP/mesa-package/lib/"*.dylib "$app/Frameworks/"
@@ -380,7 +480,7 @@ jobs:
           OBJC
           mesa="$(find "$app/Frameworks" -name 'libOSMesa*.dylib' -type f)"
           audio="$(find "$app/Frameworks" -name 'libopenal*.dylib' -type f)"
-          "$clang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -fobjc-arc \
+          "$clang" -target $TARGET_TRIPLE -isysroot "$sdk" -fobjc-arc \
             -I "$RUNNER_TEMP/mesa-package/include" -I "$RUNNER_TEMP/openal-package/include" \
             "$RUNNER_TEMP/dependency-smoke.m" "$mesa" "$audio" \
             -framework UIKit -framework Foundation -Wl,-rpath,@executable_path/Frameworks \
@@ -401,8 +501,19 @@ jobs:
           <key>UILaunchScreen</key><dict/>
           </dict></plist>
           PLIST
+          xcrun lipo -archs "$app/DependencySmoke" | tee "$out/app-architecture.txt"
+          test "$(xcrun lipo -archs "$app/DependencySmoke")" = "$TARGET_ARCH"
+          xcrun vtool -show-build "$app/DependencySmoke" | tee "$out/app-platform.txt"
+          grep -Eq "platform ${TARGET_PLATFORM}([[:space:]]|$)" "$out/app-platform.txt"
+          if [[ "$TARGET_SDK" = iphoneos ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleSupportedPlatforms:0 iPhoneOS" "$app/Info.plist"
+          fi
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
+          if [[ "$TARGET_SDK" = iphoneos ]]; then
+            echo "DEVICE_DEPENDENCY_LINK_PASS architecture=$TARGET_ARCH platform=$TARGET_PLATFORM execution_verified=0" | tee "$out/device-link.txt"
+            exit 0
+          fi
           bounded(){ python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[2:],timeout=int(sys.argv[1])).returncode)' "$@"; }
           trap 'bounded 60 xcrun simctl shutdown "$udid" || true' EXIT
           bounded 90 xcrun simctl boot "$udid" || true
@@ -435,6 +546,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: simulator-dependency-runtime-evidence
+          name: simulator-dependency-runtime-evidence-${{ matrix.target }}
           path: ${{ runner.temp }}/dependency-runtime-evidence
           if-no-files-found: warn
