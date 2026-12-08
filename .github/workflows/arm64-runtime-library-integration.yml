@@ -117,20 +117,43 @@ jobs:
           from capstone import Cs,CS_ARCH_X86,CS_MODE_64
           import mxb_ios_aot_modules as modules
           program=bytearray()
-          for value,target in [(4,0x2000),(0x3000,0x2010),(0x300c,0x2010),(0x3018,0x2010)]:
-              program.extend(b"\xb9"+struct.pack("<I",value))
+          rowsites=[]
+          tokens={}
+          # Authored fixture only; no original executable or assets.
+          sequence=[["OPENGL32.dll","glMatrixMode",[5889]],["OPENGL32.dll","glLoadIdentity",[]],["OPENGL32.dll","glPushMatrix",[]],["OPENGL32.dll","glPopMatrix",[]],["OPENGL32.dll","glMatrixMode",[5888]],["OPENGL32.dll","glLoadIdentity",[]],["OPENGL32.dll","glViewport",[0,0,64,64]],["OPENGL32.dll","glClear",[16384]],["OPENGL32.dll","glEnable",[3042]],["OPENGL32.dll","glBlendFunc",[1,0]],["OPENGL32.dll","glDisable",[3042]],["OPENGL32.dll","glColor3fv",[12544]],["OPENGL32.dll","glBegin",[4]],["OPENGL32.dll","glNormal3fv",[12556]],["OPENGL32.dll","glTexCoord2fv",[12568]],["OPENGL32.dll","glVertex3fv",[12288]],["OPENGL32.dll","glVertex3fv",[12300]],["OPENGL32.dll","glVertex3fv",[12312]],["OPENGL32.dll","glEnd",[]],["OPENGL32.dll","glFlush",[]],["OPENGL32.dll","glFinish",[]],["OPENGL32.dll","glGetIntegerv",[2978,16384]],["OPENGL32.dll","glIsEnabled",[3042]],["OpenAL32.dll","alSourcei",[1,4103,0]],["OpenAL32.dll","alSourcePlay",[1]],["OpenAL32.dll","alSourcePause",[1]],["OpenAL32.dll","alSourceRewind",[1]],["OpenAL32.dll","alSourceStop",[1]],["OpenAL32.dll","alSourcePlay",[1]],["OpenAL32.dll","alGetSourcei",[1,4112,16400]],["OpenAL32.dll","alIsSource",[1]]]
+          prefixes=[b"\xb9",b"\xba",b"\x41\xb8",b"\x41\xb9"]
+          for library,symbol,args in sequence:
+              token=tokens.setdefault(symbol,0x2000+16*len(tokens))
+              for prefix,value in zip(prefixes,args):
+                  program.extend(prefix+struct.pack("<I",value))
               pc=0x1000+len(program)
-              program.extend(b"\xe8"+struct.pack("<i",target-(pc+5)))
-          for target,value in [(0x2020,None),(0x2040,1)]:
-              if value is not None: program.extend(b"\xb9"+struct.pack("<I",value))
-              pc=0x1000+len(program)
-              program.extend(b"\xe8"+struct.pack("<i",target-(pc+5)))
+              program.extend(b"\xe8"+struct.pack("<i",token-(pc+5)))
+              rowsites.append((token,pc+5,library,symbol))
           decoder=Cs(CS_ARCH_X86,CS_MODE_64)
           rows={i.address:(bytes(i.bytes),i.mnemonic,i.op_str) for i in decoder.disasm(bytes(program),0x1000)}
-          assert len(rows)==11 and sum(len(x[0]) for x in rows.values())==55
+          assert len(rows)==64 and sum(len(x[0]) for x in rows.values())==len(program)
           report,selected=modules.generate(rows,Path(sys.argv[1]),group_nodes=4,shard_nodes=2)
           assert selected==set(rows),report
+          header=Path(sys.argv[1])/"native-fixture-sites.h"
+          with header.open("w") as h:
+              print("#define FIXTURE_STOP 0x%x"%(0x1000+len(program)),file=h)
+              print("#define FIXTURE_INSTRUCTIONS %d"%len(rows),file=h)
+              print("#define FIXTURE_IMPORTS %d"%len(rowsites),file=h)
+              print("static const mxb_observed_import_site sites[]={",file=h)
+              for tok,ret,lib,sym in rowsites:
+                  print('    {0x%x,0x%x,"%s","%s"},'%(tok,ret,lib,sym),file=h)
+              print('    {0x2ff0,FIXTURE_STOP,"OPENGL32.dll","glUnsupportedFixture"}',file=h)
+              print("};",file=h)
+              for tok,ret,lib,sym in rowsites:
+                  if sym=="glVertex3fv":
+                      print("#define VERTEX_TOKEN 0x%x\n#define VERTEX_RETURN 0x%x"%(tok,ret),file=h)
+                      break
+              print("#define BEGIN_TOKEN 0x%x"%tokens["glBegin"],file=h)
+              for tok,ret,lib,sym in rowsites:
+                  if sym=="glGetIntegerv": print("#define GET_TOKEN 0x%x\n#define GET_RETURN 0x%x"%(tok,ret),file=h)
+                  if sym=="alIsSource": print("#define AL_TOKEN 0x%x\n#define AL_RETURN 0x%x"%(tok,ret),file=h)
           print("AOT_FIXTURE_GENERATED",report)
+          print("IMPORT_BATCH",len(rowsites),"calls",len(tokens),"unique symbols")
           PY
           cp "$generated/plan.json" "$out/aot-plan.json"
           cat > "$RUNNER_TEMP/library-integration.c" <<'C'
@@ -149,50 +172,96 @@ jobs:
               unsigned graphics,audio;
               int in_primitive;
           } NativeServices;
+          static int floats(NativeServices *g,uint64_t addr,float *out,unsigned n){
+              uint64_t v;
+              if(!mxb_observed_permitted(g->memory,addr,n*4,MXB_MEM_R))return 0;
+              for(unsigned i=0;i<n;i++){
+                  if(!mxb_observed_read(g->memory,addr+4*i,4,&v))return 0;
+                  uint32_t bits=(uint32_t)v;memcpy(out+i,&bits,4);
+              }
+              return 1;
+          }
+          static int write_ints(NativeServices *g,uint64_t addr,const int *v,unsigned n){
+              if(!mxb_observed_permitted(g->memory,addr,4*n,MXB_MEM_W))return 0;
+              for(unsigned i=0;i<n;i++)if(!mxb_observed_write(g->memory,addr+4*i,4,(uint32_t)v[i]))return 0;
+              return 1;
+          }
           static int service(void *opaque,const mxb_observed_import_site *site,mxb_observed_cpu *cpu){
               NativeServices *g=opaque;
               if(!g||!site||!cpu||cpu->ctx!=g->memory)return -1;
+              const char *sym=site->symbol;
+              uint64_t a=cpu->r[1],b=cpu->r[2],c=cpu->r[8],d=cpu->r[9];
+              #define IS(name) (!strcmp(sym,#name))
               if(!strcmp(site->library,"OPENGL32.dll")){
-                  if(!strcmp(site->symbol,"glBegin")){
-                      if(g->in_primitive||cpu->r[1]!=GL_TRIANGLES)return -1;
-                      glBegin(GL_TRIANGLES);g->in_primitive=1;
-                  }else if(!strcmp(site->symbol,"glVertex3fv")){
-                      float xyz[3];uint64_t v;uint64_t addr=cpu->r[1];
-                      if(!g->in_primitive||!mxb_observed_permitted(g->memory,addr,sizeof xyz,MXB_MEM_R))return -1;
-                      for(unsigned i=0;i<3;i++){
-                          if(!mxb_observed_read(g->memory,addr+4*i,4,&v))return -1;
-                          uint32_t bits=(uint32_t)v;memcpy(&xyz[i],&bits,4);
-                      }
+                  float xyz[3];int vals[4];
+                  if(IS(glBegin)){
+                      if(g->in_primitive||a!=GL_TRIANGLES)return -1;
+                      glBegin((GLenum)a);g->in_primitive=1;
+                  }else if(IS(glVertex3fv)){
+                      if(!g->in_primitive||!floats(g,a,xyz,3))return -1;
                       glVertex3fv(xyz);
-                  }else if(!strcmp(site->symbol,"glEnd")){
-                      if(!g->in_primitive)return -1;
-                      glEnd();g->in_primitive=0;
-                      if(glGetError()!=GL_NO_ERROR)return -1;
-                  }else return 0;
+                  }else if(IS(glColor3fv)){
+                      if(!floats(g,a,xyz,3))return -1;glColor3fv(xyz);
+                  }else if(IS(glNormal3fv)){
+                      if(!floats(g,a,xyz,3))return -1;glNormal3fv(xyz);
+                  }else if(IS(glTexCoord2fv)){
+                      if(!floats(g,a,xyz,2))return -1;glTexCoord2fv(xyz);
+                  }else if(IS(glEnd)){
+                      if(!g->in_primitive)return -1;glEnd();g->in_primitive=0;
+                  }else{
+                      if(g->in_primitive)return -1;
+                      if(IS(glMatrixMode))glMatrixMode((GLenum)a);
+                      else if(IS(glLoadIdentity))glLoadIdentity();
+                      else if(IS(glPushMatrix))glPushMatrix();
+                      else if(IS(glPopMatrix))glPopMatrix();
+                      else if(IS(glViewport)){
+                          if(a>4096||b>4096||c>4096||d>4096)return -1;
+                          glViewport((GLint)a,(GLint)b,(GLsizei)c,(GLsizei)d);
+                      }
+                      else if(IS(glClear))glClear((GLbitfield)a);
+                      else if(IS(glEnable))glEnable((GLenum)a);
+                      else if(IS(glDisable))glDisable((GLenum)a);
+                      else if(IS(glBlendFunc))glBlendFunc((GLenum)a,(GLenum)b);
+                      else if(IS(glFlush))glFlush();
+                      else if(IS(glFinish))glFinish();
+                      else if(IS(glIsEnabled))cpu->r[0]=glIsEnabled((GLenum)a);
+                      else if(IS(glGetIntegerv)){
+                          if(a!=GL_VIEWPORT||!mxb_observed_permitted(g->memory,b,sizeof vals,MXB_MEM_W))return -1;
+                          glGetIntegerv(GL_VIEWPORT,vals);
+                          if(!write_ints(g,b,vals,4))return -1;
+                      }else return 0;
+                  }
+                  if(!g->in_primitive&&glGetError()!=GL_NO_ERROR)return -1;
                   ++g->graphics;return 1;
               }
               if(!strcmp(site->library,"OpenAL32.dll")){
-                  if(strcmp(site->symbol,"alSourcePlay"))return 0;
-                  /* Explicit fixture handle mapping, not a guest pointer or native handle cast. */
-                  if(cpu->r[1]!=1||!g->source)return -1;
-                  alSourcePlay(g->source);
+                  if(!(IS(alSourcePlay)||IS(alSourcePause)||IS(alSourceRewind)||IS(alSourceStop)||IS(alSourcei)||IS(alGetSourcei)||IS(alIsSource)))return 0;
+                  if(a!=1||!g->source)return -1;
+                  if(IS(alSourcePlay))alSourcePlay(g->source);
+                  else if(IS(alSourcePause))alSourcePause(g->source);
+                  else if(IS(alSourceRewind))alSourceRewind(g->source);
+                  else if(IS(alSourceStop))alSourceStop(g->source);
+                  else if(IS(alIsSource))cpu->r[0]=alIsSource(g->source);
+                  else if(IS(alSourcei)){
+                      if(b!=AL_LOOPING||c>1)return -1;
+                      alSourcei(g->source,AL_LOOPING,(ALint)c);
+                  }else{
+                      ALint v=0;
+                      if(b!=AL_SOURCE_STATE||!mxb_observed_permitted(g->memory,c,4,MXB_MEM_W))return -1;
+                      alGetSourcei(g->source,AL_SOURCE_STATE,&v);
+                      if(!write_ints(g,c,&v,1))return -1;
+                  }
                   if(alGetError()!=AL_NO_ERROR)return -1;
                   ++g->audio;return 1;
               }
+              #undef IS
               return 0;
           }
-          static const mxb_observed_import_site sites[]={
-              {0x2000,0x100a,"OPENGL32.dll","glBegin"},
-              {0x2010,0x1014,"OPENGL32.dll","glVertex3fv"},
-              {0x2010,0x101e,"OPENGL32.dll","glVertex3fv"},
-              {0x2010,0x1028,"OPENGL32.dll","glVertex3fv"},
-              {0x2020,0x102d,"OPENGL32.dll","glEnd"},
-              {0x2040,0x1037,"OpenAL32.dll","alSourcePlay"},
-              {0x2030,0x102d,"OPENGL32.dll","glUnsupportedFixture"}
-          };
+          #include "native-fixture-sites.h"
           static mxb_startup_imports startup;
           static mxb_observed_memory mem;
-          static uint8_t code[64],stack[256];
+          static uint8_t code[1024],stack[256],outputs[32];
+          static float state_vectors[8]={0,1,0,0,0,1,0,0};
           static float vertices[9]={-.8f,-.8f,0,.8f,-.8f,0,0,.8f,0};
           /* Return 0 only after translated execution, guest return handling, GL
            * pixel readback, AL mixing and negative-path checks all succeed. */
@@ -222,12 +291,16 @@ jobs:
               if(!mxb_startup_init(&startup,root,sizeof root,module,sizeof module,0x1000,123,42)||
                  !mxb_observed_map(&mem,0x1000,sizeof code,code,MXB_MEM_R|MXB_MEM_X)||
                  !mxb_observed_map(&mem,0x3000,sizeof vertices,(uint8_t*)vertices,MXB_MEM_R)||
+                 !mxb_observed_map(&mem,0x3100,sizeof state_vectors,(uint8_t*)state_vectors,MXB_MEM_R)||
+                 !mxb_observed_map(&mem,0x4000,sizeof outputs,outputs,MXB_MEM_R|MXB_MEM_W)||
                  !mxb_observed_map(&mem,0x8000,sizeof stack,stack,MXB_MEM_R|MXB_MEM_W)){rc=5;goto cleanup;}
-              if(!mxb_observed_session_init(&session,&mem,&startup,sites,sizeof sites/sizeof sites[0],mxb_auto_step,0x1000,0x80c0,0x1037)||
+              if(!mxb_observed_session_init(&session,&mem,&startup,sites,sizeof sites/sizeof sites[0],mxb_auto_step,0x1000,0x80c0,FIXTURE_STOP)||
                  !mxb_observed_session_attach_platform(&session,service,&services)){rc=6;goto cleanup;}
-              mxb_observed_result r=mxb_observed_session_tick(&session,64);
+              mxb_observed_result r=mxb_observed_session_tick(&session,256);
               counts[0]=(unsigned)session.instructions;counts[1]=(unsigned)session.services;counts[2]=services.graphics;counts[3]=services.audio;
-              if(r.status!=MXB_RUN_STOP||session.instructions!=11||session.services!=6||services.graphics!=5||services.audio!=1||session.cpu.r[4]!=0x80c0){rc=7;goto cleanup;}
+              if(r.status!=MXB_RUN_STOP||session.instructions!=FIXTURE_INSTRUCTIONS||session.services!=FIXTURE_IMPORTS||services.graphics!=23||services.audio!=8||session.cpu.r[4]!=0x80c0){rc=7;goto cleanup;}
+              uint32_t actual[5];memcpy(actual,outputs,sizeof actual);
+              if(actual[0]!=0||actual[1]!=0||actual[2]!=64||actual[3]!=64||actual[4]!=AL_PLAYING||session.cpu.r[0]!=AL_TRUE){rc=14;goto cleanup;}
               unsigned char center[4],edge[4];glFinish();
               glReadPixels(32,32,1,1,GL_RGBA,GL_UNSIGNED_BYTE,center);
               glReadPixels(0,63,1,1,GL_RGBA,GL_UNSIGNED_BYTE,edge);
@@ -237,24 +310,31 @@ jobs:
               render(d,samples,1024);
               for(unsigned i=0;i<2048;i++){unsigned v=(unsigned)abs((int)samples[i]);if(v>counts[4])counts[4]=v;}
               if(counts[4]<=100||alcGetError(d)!=ALC_NO_ERROR){rc=10;goto cleanup;}
-              session.cpu.r[4]=0x80b8;session.cpu.rip=0x2030;
-              if(!mxb_observed_write(&mem,session.cpu.r[4],8,0x102d)||
+              session.cpu.r[4]=0x80b8;session.cpu.rip=0x2ff0;
+              if(!mxb_observed_write(&mem,session.cpu.r[4],8,FIXTURE_STOP)||
                  mxb_observed_import_dispatch(&session.imports,&session.cpu)!=0){rc=11;goto cleanup;}
-              session.cpu.rip=0x2000;
+              session.cpu.rip=BEGIN_TOKEN;
               if(mxb_observed_import_dispatch(&session.imports,&session.cpu)!=-1){rc=12;goto cleanup;}
-              session.cpu.rip=0x2010;session.cpu.r[1]=0x5000;
+              session.cpu.rip=VERTEX_TOKEN;session.cpu.r[1]=0x5000;
               services.in_primitive=1;
-              if(!mxb_observed_write(&mem,session.cpu.r[4],8,0x1014)||
+              if(!mxb_observed_write(&mem,session.cpu.r[4],8,VERTEX_RETURN)||
+                 mxb_observed_import_dispatch(&session.imports,&session.cpu)!=-1){rc=13;goto cleanup;}
+              services.in_primitive=0;
+              session.cpu.rip=GET_TOKEN;session.cpu.r[1]=GL_VIEWPORT;session.cpu.r[2]=0x3000;
+              if(!mxb_observed_write(&mem,session.cpu.r[4],8,GET_RETURN)||
+                 mxb_observed_import_dispatch(&session.imports,&session.cpu)!=-1){rc=15;goto cleanup;}
+              session.cpu.rip=AL_TOKEN;session.cpu.r[1]=999;
+              if(!mxb_observed_write(&mem,session.cpu.r[4],8,AL_RETURN)||
                  mxb_observed_import_dispatch(&session.imports,&session.cpu)!=-1||
-                 services.graphics!=5||services.audio!=1){rc=13;goto cleanup;}
-              counts[5]=3;rc=0;
+                 services.graphics!=23||services.audio!=8){rc=16;goto cleanup;}
+              counts[5]=5;rc=0;
           cleanup:
               if(c){if(src){alSourceStop(src);alDeleteSources(1,&src);}if(buffer)alDeleteBuffers(1,&buffer);alcMakeContextCurrent(NULL);alcDestroyContext(c);}
               if(d)alcCloseDevice(d);if(gl)OSMesaDestroyContext(gl);
               return rc;
           }
           C
-          common=(-target "$TARGET_TRIPLE" -isysroot "$sdk" -O2 -I "$rt" -I "$RUNNER_TEMP/mesa-package/include" -I "$RUNNER_TEMP/openal-package/include")
+          common=(-target "$TARGET_TRIPLE" -isysroot "$sdk" -O2 -I "$rt" -I "$generated" -I "$RUNNER_TEMP/mesa-package/include" -I "$RUNNER_TEMP/openal-package/include")
           objects=()
           for name in mxb_observed_runtime mxb_observed_memory mxb_observed_imports mxb_observed_session mxb_standalone_crt mxb_standalone_platform mxb_standalone_heap mxb_standalone_memory mxb_standalone_imports mxb_standalone_winsock mxb_standalone_format mxb_standalone_files; do
             obj="$RUNNER_TEMP/$name.o"
@@ -520,7 +600,7 @@ jobs:
           print(f"DEPENDENCY CHECKS: {14-len(failed)}/14 PASSED; {len(failed)} FAILED",failed)
           if failed: raise SystemExit(1)
           i=r.get('integration',{})
-          expected={'result':0,'instructions':11,'imports':6,'graphics_calls':5,'audio_calls':1,'negative_checks':3}
+          expected={'result':0,'instructions':64,'imports':31,'graphics_calls':23,'audio_calls':8,'negative_checks':5}
           bad=[k for k,v in expected.items() if i.get(k)!=v]
           if i.get('pcm_peak',0)<=100: bad.append('pcm_peak')
           print("TRANSLATED RUNTIME INTEGRATION:", "FAIL" if bad else "PASS", i)
