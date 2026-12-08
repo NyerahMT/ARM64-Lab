@@ -26,6 +26,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
+          sparse-checkout: native-gl-probe
+      - uses: actions/checkout@v4
+        with:
           ref: da43f9b9e903e7ced000d0f8a542d721bf10bf08
           path: runtime-source
           persist-credentials: false
@@ -348,6 +352,8 @@ jobs:
           done
           "$clang" "${common[@]}" -std=c11 -c "$RUNNER_TEMP/library-integration.c" -o "$RUNNER_TEMP/library-integration.o"
           objects+=("$RUNNER_TEMP/library-integration.o")
+          "$clang" "${common[@]}" -std=c11 -I "$GITHUB_WORKSPACE/native-gl-probe" -c "$GITHUB_WORKSPACE/native-gl-probe/osmesa_session_smoke.c" -o "$RUNNER_TEMP/osmesa-session-smoke.o"
+          objects+=("$RUNNER_TEMP/osmesa-session-smoke.o")
           echo "INTEGRATION_BUILD_OBJECTS=${#objects[@]}"
           cat > "$RUNNER_TEMP/dependency-smoke.m" <<'OBJC'
           #import <UIKit/UIKit.h>
@@ -362,6 +368,7 @@ jobs:
           #include <AL/alc.h>
           #include <AL/alext.h>
           extern int native_integration(unsigned char *,unsigned *);
+          extern int mxb_host_gl_smoke(unsigned *);
           static NSDictionary *graphics(void){
               NSMutableDictionary *r=[NSMutableDictionary dictionary];
               setenv("GALLIUM_DRIVER","softpipe",1);
@@ -468,7 +475,8 @@ jobs:
                   NSDictionary *g=graphics(),*a=audio();
                   unsigned char pixels[64*64*4]={0};unsigned counts[6]={0};
                   int integration=native_integration(pixels,counts);
-                  NSDictionary *r=@{@"graphics":g,@"audio":a,@"integration":@{@"result":@(integration),@"instructions":@(counts[0]),@"imports":@(counts[1]),@"graphics_calls":@(counts[2]),@"audio_calls":@(counts[3]),@"pcm_peak":@(counts[4]),@"negative_checks":@(counts[5])},@"game_tested":@NO};
+                  unsigned resolved=0;int host_rc=mxb_host_gl_smoke(&resolved);
+                  NSDictionary *r=@{@"graphics":g,@"audio":a,@"host_gl":@{@"result":@(host_rc),@"resolved":@(resolved)},@"integration":@{@"result":@(integration),@"instructions":@(counts[0]),@"imports":@(counts[1]),@"graphics_calls":@(counts[2]),@"audio_calls":@(counts[3]),@"pcm_peak":@(counts[4]),@"negative_checks":@(counts[5])},@"game_tested":@NO};
                   NSData *raw=[NSData dataWithBytes:pixels length:sizeof pixels];
                   CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)raw);
                   CGColorSpaceRef color=CGColorSpaceCreateDeviceRGB();
@@ -605,6 +613,9 @@ jobs:
           if i.get('pcm_peak',0)<=100: bad.append('pcm_peak')
           print("TRANSLATED RUNTIME INTEGRATION:", "FAIL" if bad else "PASS", i)
           if bad: raise SystemExit("Failed integration checks: "+str(bad))
+          host=r.get("host_gl",{})
+          print("FULL HOST GL ADAPTER:",host)
+          if host.get("result")!=0 or host.get("resolved")!=102: raise SystemExit("Host GL adapter failed")
           PY
       - uses: actions/upload-artifact@v4
         if: always()
