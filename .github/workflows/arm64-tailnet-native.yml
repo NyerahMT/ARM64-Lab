@@ -29,6 +29,12 @@ on:
         options: [synthetic, native]
         default: synthetic
         required: true
+      execution_target:
+        description: Native macOS or iOS simulator session
+        type: choice
+        options: [macos, simulator]
+        default: macos
+        required: true
 permissions: {}
 concurrency:
   group: mxb-tailnet-native
@@ -41,6 +47,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -51,6 +58,24 @@ jobs:
           ref: da43f9b9e903e7ced000d0f8a542d721bf10bf08
           path: runtime-source
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.mode == 'native' && inputs.execution_target == 'simulator'
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47975465623'
+          name: simulator-mesa-library-arm64-simulator
+          path: ${{ runner.temp }}/mesa-package
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.mode == 'native' && inputs.execution_target == 'simulator'
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47975465623'
+          name: simulator-openal-library-arm64-simulator
+          path: ${{ runner.temp }}/openal-package
+      - name: Prepare publisher archive extraction tool
+        if: inputs.mode == 'native' && inputs.execution_target == 'simulator'
+        run: |
+          if ! command -v 7zz >/dev/null && ! command -v 7z >/dev/null; then brew install sevenzip; fi
       - name: Validate bounded inputs before joining network
         env:
           RELAY_IP: ${{ inputs.relay_ip }}
@@ -92,8 +117,14 @@ jobs:
           RELAY_SESSION: ${{ inputs.session }}
           RELAY_KEY: ${{ inputs.relay_key }}
           RELAY_MODE: ${{ inputs.mode }}
+          RELAY_EXECUTION_TARGET: ${{ inputs.execution_target }}
         run: |
-          "$RUNNER_TEMP/mxb-relay-client/bin/python" -u mxbikes-ios/oidc-relay/tailnet_client.py
+          case "$RELAY_EXECUTION_TARGET" in
+            macos) script=tailnet_client.py ;;
+            simulator) script=simulator_client.py ;;
+            *) exit 2 ;;
+          esac
+          "$RUNNER_TEMP/mxb-relay-client/bin/python" -u "mxbikes-ios/oidc-relay/$script"
       - name: Remove transient private data
         if: always()
         run: |
