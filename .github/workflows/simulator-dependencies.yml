@@ -1,0 +1,138 @@
+name: iOS simulator dependency builds
+on:
+  push:
+    branches: [native-gl-library-probe]
+    paths: ['.github/workflows/simulator-dependencies.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  openal:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - name: Build OpenAL Soft for x86_64 iOS Simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/audio-evidence"
+          mkdir -p "$out"
+          work="$RUNNER_TEMP/openal-build"
+          mkdir -p "$work"
+          cd "$work"
+          git clone --depth 1 --branch 1.24.3 https://github.com/kcat/openal-soft.git source
+          git -C source rev-parse HEAD | tee "$out/source-revision.txt"
+          sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          cmake -S source -B build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$sdk" \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$work/install" \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_SDL2=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON \
+            -DLIBTYPE=SHARED -DALSOFT_UTILS=OFF -DALSOFT_EXAMPLES=OFF \
+            -DALSOFT_TESTS=OFF -DALSOFT_RTKIT=OFF -DALSOFT_UPDATE_BUILD_VERSION=OFF \
+            -DALSOFT_BACKEND_COREAUDIO=OFF -DALSOFT_INSTALL_CONFIG=OFF \
+            -DALSOFT_INSTALL_HRTF_DATA=OFF -DALSOFT_INSTALL_AMBDEC_PRESETS=OFF \
+            2>&1 | tee "$out/configure.log"
+          cmake --build build --parallel 3 2>&1 | tee "$out/build.log"
+          cmake --install build 2>&1 | tee "$out/install.log"
+          bin="$(find "$work/install" -type f -name 'libopenal*.dylib' | head -n 1)"
+          test -n "$bin"
+          xcrun lipo -verify_arch x86_64 "$bin"
+          xcrun vtool -show-build "$bin" | tee "$out/platform.txt"
+          grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)' "$out/platform.txt"
+          xcrun nm -gU "$bin" > "$out/exports.txt"
+          for sym in alcOpenDevice alcCreateContext alcMakeContextCurrent alcGetProcAddress alGetProcAddress alGenBuffers alBufferData alGenSources alSourcePlay; do
+            grep -Eq " _$sym$" "$out/exports.txt"
+          done
+          xcrun otool -L "$bin" | tee "$out/dependencies.txt"
+          echo "SIM_OPENAL_BUILD_PASS architecture=x86_64 platform=IOSSIMULATOR execution_verified=0"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simulator-openal-build-evidence
+          path: ${{ runner.temp }}/audio-evidence
+          if-no-files-found: warn
+  mesa-softpipe:
+    runs-on: macos-26-intel
+    timeout-minutes: 50
+    steps:
+      - name: Cross-build software desktop OpenGL (OSMesa)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/mesa-evidence"
+          work="$RUNNER_TEMP/mesa-build"
+          mkdir -p "$out" "$work"
+          cd "$work"
+          curl -fL --retry 3 https://archive.mesa3d.org/mesa-24.3.4.tar.xz -o mesa.tar.xz
+          shasum -a 256 mesa.tar.xz | tee "$out/source-sha256.txt"
+          tar -xf mesa.tar.xz
+          python3 -m venv "$work/venv"
+          source "$work/venv/bin/activate"
+          python -m pip install 'meson>=1.4,<2' 'ninja>=1.11,<2' Mako PyYAML packaging
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install bison flex
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          cc="$(xcrun --sdk iphonesimulator --find clang)"
+          cxx="$(xcrun --sdk iphonesimulator --find clang++)"
+          git clone --depth 1 --branch R_2_7_1 https://github.com/libexpat/libexpat.git expat
+          cmake -S expat/expat -B expat-build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$sdk" \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_INSTALL_PREFIX="$work/target" -DCMAKE_BUILD_TYPE=Release \
+            -DEXPAT_SHARED_LIBS=OFF -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_TESTS=OFF \
+            -DEXPAT_BUILD_EXAMPLES=OFF -DEXPAT_BUILD_DOCS=OFF 2>&1 | tee "$out/expat-configure.log"
+          cmake --build expat-build --parallel 3 2>&1 | tee "$out/expat-build.log"
+          cmake --install expat-build 2>&1 | tee "$out/expat-install.log"
+          export PKG_CONFIG_LIBDIR="$work/target/lib/pkgconfig:$work/target/share/pkgconfig"
+          unset PKG_CONFIG_PATH
+          cat > cross.ini <<EOF
+          [binaries]
+          c = ['$cc']
+          cpp = ['$cxx']
+          ar = '$(xcrun --find ar)'
+          strip = '$(xcrun --find strip)'
+          pkg-config = '$(command -v pkg-config)'
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'x86_64'
+          cpu = 'x86_64'
+          endian = 'little'
+          [properties]
+          needs_exe_wrapper = true
+          pkg_config_libdir = ['$work/target/lib/pkgconfig', '$work/target/share/pkgconfig']
+          [built-in options]
+          c_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
+          cpp_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-I$work/target/include']
+          c_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
+          cpp_link_args = ['-target','x86_64-apple-ios18.0-simulator','-isysroot','$sdk','-L$work/target/lib']
+          EOF
+          cp cross.ini "$out/"
+          meson setup build mesa-24.3.4 --cross-file cross.ini --buildtype=release \
+            --prefix="$work/install" -Dplatforms=[] -Dgallium-drivers=softpipe \
+            -Dvulkan-drivers=[] -Dosmesa=true -Dopengl=true -Degl=disabled \
+            -Dglx=disabled -Dgles1=disabled -Dgles2=disabled -Dgbm=disabled \
+            -Dllvm=disabled -Dzstd=disabled -Dvideo-codecs=[] \
+            -Dbuild-tests=false 2>&1 | tee "$out/configure.log"
+          meson compile -C build -j 3 2>&1 | tee "$out/build.log"
+          meson install -C build 2>&1 | tee "$out/install.log"
+          bin="$(find "$work/install" -type f -name 'libOSMesa*.dylib' | head -n 1)"
+          test -n "$bin"
+          xcrun lipo -verify_arch x86_64 "$bin"
+          xcrun vtool -show-build "$bin" | tee "$out/platform.txt"
+          grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)' "$out/platform.txt"
+          xcrun nm -gU "$bin" > "$out/exports.txt"
+          for sym in OSMesaCreateContextAttribs OSMesaMakeCurrent OSMesaGetProcAddress OSMesaDestroyContext; do
+            grep -Eq " _$sym$" "$out/exports.txt"
+          done
+          xcrun otool -L "$bin" | tee "$out/dependencies.txt"
+          echo "SIM_OSMESA_BUILD_PASS architecture=x86_64 platform=IOSSIMULATOR driver=softpipe execution_verified=0"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simulator-mesa-build-evidence
+          path: ${{ runner.temp }}/mesa-evidence
+          if-no-files-found: warn
