@@ -22,6 +22,12 @@ jobs:
             native-gl-probe
             mxbikes-ios/runtime
             mxbikes-ios/tests
+      - name: Checkout pinned portable CPU and session runtime
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: da43f9b9e903e7ced000d0f8a542d721bf10bf08
+          path: runtime-source
+          persist-credentials: false
       - name: Verify native graphics frameworks and compile independent iOS client
         run: bash native-gl-probe/build.sh
 
@@ -122,6 +128,8 @@ jobs:
           extern int sim_test_win64(void);
           extern int sim_test_indexed(void);
           extern int sim_test_texture(void);
+          extern int sim_test_cpu_loop(void);
+          extern int sim_aot_geometry(float packed[24]);
           static uint64_t float_bits(float x) {
               uint32_t n=0; memcpy(&n,&x,sizeof n); return n;
           }
@@ -195,6 +203,13 @@ jobs:
                   float packed[24]={0};
                   BOOL runtime_ok=runtime_vertices(packed)!=0;
                   r[@"runtime_geometry"]=@(runtime_ok);
+                  int cpu_rc=sim_test_cpu_loop();
+                  r[@"runtime_cpu_loop_rc"]=@(cpu_rc);
+                  r[@"runtime_cpu_loop"]=@(cpu_rc==0);
+                  int aot_rc=sim_aot_geometry(packed);
+                  r[@"runtime_aot_rc"]=@(aot_rc);
+                  r[@"runtime_aot"]=@(aot_rc==0);
+                  runtime_ok=runtime_ok && aot_rc==0 && cpu_rc==0;
                   UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];
                   [button addTarget:self action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
                   [button sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -240,14 +255,18 @@ jobs:
                                   [tex getBytes:px bytesPerRow:4 fromRegion:MTLRegionMake2D(16,16,1,1) mipmapLevel:0];
                                   r[@"pixel"]=@[@(px[0]),@(px[1]),@(px[2]),@(px[3])];
                                   r[@"pixel_match"]=@(px[0]<=2 && px[1]>=253 && px[2]<=2 && px[3]>=253);
+                                  uint8_t outside[4]={0};
+                                  [tex getBytes:outside bytesPerRow:4 fromRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0];
+                                  r[@"aot_outside_pixel"]=@[@(outside[0]),@(outside[1]),@(outside[2]),@(outside[3])];
+                                  r[@"aot_triangle_coverage"]=@(outside[0]>=253 && outside[1]<=2 && outside[2]<=2 && outside[3]>=253);
                               }
                           }
                       }
                   }
                   BOOL ok=YES;
-                  for(NSString *key in @[@"launch",@"ui_event_dispatch",@"metal_device",@"shader_compile",@"pipeline",@"command_complete",@"pixel_match",@"runtime_surface",@"runtime_win64",@"runtime_indexed",@"runtime_texture",@"runtime_geometry"]) if(![r[key] boolValue]) ok=NO;
+                  for(NSString *key in @[@"launch",@"ui_event_dispatch",@"metal_device",@"shader_compile",@"pipeline",@"command_complete",@"pixel_match",@"runtime_surface",@"runtime_win64",@"runtime_indexed",@"runtime_texture",@"runtime_geometry",@"runtime_cpu_loop",@"runtime_aot",@"aot_triangle_coverage"]) if(![r[key] boolValue]) ok=NO;
                   r[@"passed"]=@(ok);
-                  label.text=ok?@"PASS\nLaunch / UI dispatch / Metal shader / draw / pixel readback":@"FAIL\nSee simulator result JSON";
+                  label.text=ok?@"PASS\nTranslated x64 fixture / Windows imports / Metal pixel readback":@"FAIL\nSee simulator result JSON";
                   vc.view.backgroundColor=ok?[UIColor colorWithRed:0 green:0.3 blue:0 alpha:1]:[UIColor colorWithRed:0.4 green:0 blue:0 alpha:1];
                   NSData *data=[NSJSONSerialization dataWithJSONObject:r options:NSJSONWritingPrettyPrinted error:NULL];
                   NSURL *docs=[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
@@ -277,8 +296,56 @@ jobs:
           PLIST
           sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
           clang=$(xcrun --sdk iphonesimulator --find clang)
-          rt="$GITHUB_WORKSPACE/mxbikes-ios/runtime"
-          tests="$GITHUB_WORKSPACE/mxbikes-ios/tests"
+          source="$GITHUB_WORKSPACE/runtime-source/mxbikes-ios"
+          rt="$source/runtime"
+          tests="$source/tests"
+          # Translate a wholly authored x64 fixture using the existing production translator.
+          python3 -m venv "$RUNNER_TEMP/aot-venv"
+          bounded 180 "$RUNNER_TEMP/aot-venv/bin/python" -m pip install --disable-pip-version-check 'capstone>=5,<6' 'unicorn>=2,<3' 'pyelftools>=0.31,<1'
+          export PYTHONPATH="$source/scripts"
+          generated="$RUNNER_TEMP/sim-aot-generated"
+          "$RUNNER_TEMP/aot-venv/bin/python" - "$generated" <<'PY'
+          from pathlib import Path
+          import sys, struct
+          from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+          import mxb_ios_aot_modules as modules
+          # The PCs and calls match the authored observed-graphics regression.
+          program=bytearray()
+          for value,target in [(4,0x2000),(0x3000,0x2010),(0x300c,0x2010),(0x3018,0x2010)]:
+              program.extend(b"\xb9"+struct.pack("<I",value))
+              pc=0x1000+len(program)
+              program.extend(b"\xe8"+struct.pack("<i",target-(pc+5)))
+          pc=0x1000+len(program)
+          program.extend(b"\xe8"+struct.pack("<i",0x2020-(pc+5)))
+          decoder=Cs(CS_ARCH_X86,CS_MODE_64)
+          rows={i.address:(bytes(i.bytes),i.mnemonic,i.op_str) for i in decoder.disasm(bytes(program),0x1000)}
+          assert len(rows)==9 and sum(len(x[0]) for x in rows.values())==45
+          report,selected=modules.generate(rows,Path(sys.argv[1]),group_nodes=4,shard_nodes=2)
+          assert selected==set(rows),report
+          print("SIM_AOT_GENERATED",report)
+          PY
+          cp "$generated/plan.json" "$out/aot-plan.json"
+          cat > "$RUNNER_TEMP/sim-aot-geometry.c" <<'C'
+          #include <string.h>
+          #define main sim_unused_aot_fixture_main
+          #include "mxb_observed_graphics_smoke.c"
+          #undef main
+          int sim_aot_geometry(float packed[24]){
+              MXBGLSurface *s=mxb_gl_create();
+              if(!s)return 100;
+              if(!mxb_gl_color4f(s,0,1,0,1)){mxb_gl_destroy(s);return 101;}
+              int rc=test(s);
+              if(rc==0){
+                  const MXBGLVertex *v=mxb_gl_vertices(s);
+                  for(int i=0;i<3;i++){
+                      memcpy(packed+8*i,v[i].position,4*sizeof(float));
+                      memcpy(packed+8*i+4,v[i].color,4*sizeof(float));
+                      if(v[i].color[0]!=0||v[i].color[1]!=1||v[i].color[2]!=0||v[i].color[3]!=1)rc=102;
+                  }
+              }
+              mxb_gl_destroy(s);return rc;
+          }
+          C
           common=(-target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -O0 -I "$rt")
           objects=()
           for name in mxb_gl_surface mxb_gl_win64_abi mxb_gl_indexed_probe mxb_gl_texture mxb_gl_texture_probe; do
@@ -292,6 +359,20 @@ jobs:
             bounded 90 "$clang" "${common[@]}" -std=c11 -Dmain="sim_test_$key" -c "$tests/$name.c" -o "$obj"
             objects+=("$obj")
           done
+          for name in mxb_observed_runtime mxb_observed_memory mxb_observed_imports mxb_observed_graphics mxb_observed_session mxb_standalone_crt mxb_standalone_platform mxb_standalone_heap mxb_standalone_memory mxb_standalone_imports mxb_standalone_winsock mxb_standalone_format mxb_standalone_files; do
+            obj="$RUNNER_TEMP/$name.o"
+            bounded 90 "$clang" "${common[@]}" -std=c11 -c "$rt/$name.c" -o "$obj"
+            objects+=("$obj")
+          done
+          for c in "$generated"/*.c; do
+            obj="$RUNNER_TEMP/aot-$(basename "$c" .c).o"
+            bounded 90 "$clang" "${common[@]}" -std=c11 -DMXB_USE_OBSERVED_RUNTIME_ABI -c "$c" -o "$obj"
+            objects+=("$obj")
+          done
+          bounded 90 "$clang" "${common[@]}" -std=c11 -Dmain=sim_test_cpu_loop -c "$tests/mxb_observed_runtime_smoke.c" -o "$RUNNER_TEMP/cpu-loop.o"
+          objects+=("$RUNNER_TEMP/cpu-loop.o")
+          bounded 90 "$clang" "${common[@]}" -I "$tests" -std=c11 -c "$RUNNER_TEMP/sim-aot-geometry.c" -o "$RUNNER_TEMP/aot-geometry.o"
+          objects+=("$RUNNER_TEMP/aot-geometry.o")
           bounded 300 "$clang" "${common[@]}" -fobjc-arc -c "$RUNNER_TEMP/sim-smoke.m" -o "$RUNNER_TEMP/sim-smoke.o"
           resources after-compile
           bounded 300 "$clang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" "$RUNNER_TEMP/sim-smoke.o" "${objects[@]}" -framework UIKit -framework Foundation -framework Metal -lm -o "$app/GraphicsSmoke"
@@ -409,7 +490,7 @@ jobs:
           python3 - "$out/result.json" <<'PY'
           import json,sys
           r=json.load(open(sys.argv[1]))
-          required=("launch","ui_event_dispatch","metal_device","shader_compile","pipeline","command_complete","pixel_match","runtime_surface","runtime_win64","runtime_indexed","runtime_texture","runtime_geometry")
+          required=("launch","ui_event_dispatch","metal_device","shader_compile","pipeline","command_complete","pixel_match","runtime_surface","runtime_win64","runtime_indexed","runtime_texture","runtime_geometry","runtime_cpu_loop","runtime_aot","aot_triangle_coverage")
           def passed(v):
               return v is True or (type(v) is int and v==1)
           failed=[k for k in required if not passed(r.get(k))]
