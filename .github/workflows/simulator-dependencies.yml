@@ -40,7 +40,8 @@ jobs:
           cmake --install build 2>&1 | tee "$out/install.log"
           bin="$(find "$work/install" -type f -name 'libopenal*.dylib' | head -n 1)"
           test -n "$bin"
-          xcrun lipo -verify_arch x86_64 "$bin"
+          xcrun lipo -archs "$bin" | tee "$out/architecture.txt"
+          test "$(xcrun lipo -archs "$bin")" = x86_64
           xcrun vtool -show-build "$bin" | tee "$out/platform.txt"
           grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)' "$out/platform.txt"
           xcrun nm -gU "$bin" > "$out/exports.txt"
@@ -48,7 +49,18 @@ jobs:
             grep -Eq " _$sym$" "$out/exports.txt"
           done
           xcrun otool -L "$bin" | tee "$out/dependencies.txt"
+          mkdir -p "$RUNNER_TEMP/openal-package/lib"
+          cp "$bin" "$RUNNER_TEMP/openal-package/lib/"
+          cp -R "$work/install/include" "$RUNNER_TEMP/openal-package/"
+          git -C source archive --format=tar.gz --prefix=openal-soft-1.24.3/ HEAD > "$RUNNER_TEMP/openal-package/openal-soft-source.tar.gz"
+          cp "$out/source-revision.txt" "$RUNNER_TEMP/openal-package/"
           echo "SIM_OPENAL_BUILD_PASS architecture=x86_64 platform=IOSSIMULATOR execution_verified=0"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: simulator-openal-library
+          path: ${{ runner.temp }}/openal-package
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -138,7 +150,8 @@ jobs:
           meson install -C build 2>&1 | tee "$out/install.log"
           bin="$(find "$work/install" -type f -name 'libOSMesa*.dylib' | head -n 1)"
           test -n "$bin"
-          xcrun lipo -verify_arch x86_64 "$bin"
+          xcrun lipo -archs "$bin" | tee "$out/architecture.txt"
+          test "$(xcrun lipo -archs "$bin")" = x86_64
           xcrun vtool -show-build "$bin" | tee "$out/platform.txt"
           grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)' "$out/platform.txt"
           xcrun nm -gU "$bin" > "$out/exports.txt"
@@ -146,10 +159,282 @@ jobs:
             grep -Eq " _$sym$" "$out/exports.txt"
           done
           xcrun otool -L "$bin" | tee "$out/dependencies.txt"
+          mkdir -p "$RUNNER_TEMP/mesa-package/lib"
+          for lib in "$work/install/lib/"*.dylib; do
+            [[ ! -L "$lib" ]] || continue
+            test "$(xcrun lipo -archs "$lib")" = x86_64
+            xcrun vtool -show-build "$lib" | grep -Eq 'platform IOSSIMULATOR([[:space:]]|$)'
+            cp "$lib" "$RUNNER_TEMP/mesa-package/lib/"
+          done
+          cp -R "$work/install/include" "$RUNNER_TEMP/mesa-package/"
+          cp mesa.tar.xz "$RUNNER_TEMP/mesa-package/mesa-source.tar.xz"
+          cp "$out/source-sha256.txt" "$RUNNER_TEMP/mesa-package/"
           echo "SIM_OSMESA_BUILD_PASS architecture=x86_64 platform=IOSSIMULATOR driver=softpipe execution_verified=0"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: simulator-mesa-library
+          path: ${{ runner.temp }}/mesa-package
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: simulator-mesa-build-evidence
           path: ${{ runner.temp }}/mesa-evidence
+          if-no-files-found: warn
+
+  runtime:
+    needs: [openal, mesa-softpipe]
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: simulator-openal-library
+          path: ${{ runner.temp }}/openal-package
+      - uses: actions/download-artifact@v4
+        with:
+          name: simulator-mesa-library
+          path: ${{ runner.temp }}/mesa-package
+      - name: Execute audio and desktop GL libraries inside an actual iOS simulator app
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dependency-runtime-evidence"
+          app="$RUNNER_TEMP/DependencySmoke.app"
+          mkdir -p "$out" "$app/Frameworks"
+          # Select matching installed simulator SDK/runtime, newest first.
+          python3 - "$out/selection.txt" <<'PY'
+          import glob,json,os,re,subprocess,sys
+          candidates=[]
+          for x in glob.glob('/Applications/Xcode*.app'):
+              env=dict(os.environ,DEVELOPER_DIR=x+'/Contents/Developer')
+              try:
+                  sdk=subprocess.check_output(['xcrun','--sdk','iphonesimulator','--show-sdk-version'],env=env,text=True,timeout=25).strip()
+                  d=json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','-j'],env=env,timeout=30))
+                  for runtime,devices in d['devices'].items():
+                      m=re.search(r'iOS-([0-9-]+)$',runtime)
+                      if not m: continue
+                      ver=m.group(1).replace('-','.')
+                      for dev in devices:
+                          if dev.get('isAvailable') and dev['name'].startswith('iPhone') and dev['state']=='Shutdown':
+                              candidates.append((ver==sdk,tuple(map(int,ver.split('.'))),env['DEVELOPER_DIR'],dev['udid']))
+              except (OSError,ValueError,subprocess.SubprocessError): pass
+          if not candidates: raise SystemExit('No installed iPhone simulator')
+          _,_,xc,udid=max(candidates)
+          open(sys.argv[1],'w').write(xc+'\n'+udid+'\n')
+          PY
+          export DEVELOPER_DIR="$(sed -n '1p' "$out/selection.txt")"
+          udid="$(sed -n '2p' "$out/selection.txt")"
+          sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          clang="$(xcrun --sdk iphonesimulator --find clang)"
+          # Package only source-built libraries; fix internal install names and reject unexpected dependencies.
+          cp "$RUNNER_TEMP/openal-package/lib/"*.dylib "$app/Frameworks/"
+          cp "$RUNNER_TEMP/mesa-package/lib/"*.dylib "$app/Frameworks/"
+          python3 - "$app/Frameworks" <<'PY' | tee "$out/relocation.log"
+          import pathlib,subprocess,sys
+          root=pathlib.Path(sys.argv[1])
+          libs=list(root.glob('*.dylib'))
+          def resolve(dep):
+              name=pathlib.PurePosixPath(dep).name
+              matches=[p for p in libs if p.name==name]
+              if not matches:
+                  stem=name.split('.')[0]+'.'
+                  matches=[p for p in libs if p.name.startswith(stem)]
+              if len(matches)!=1: raise SystemExit('Unexpected non-system dependency: '+dep)
+              return '@rpath/'+matches[0].name
+          for p in libs:
+              deps=subprocess.check_output(['xcrun','otool','-L',str(p)],text=True).splitlines()[1:]
+              subprocess.run(['xcrun','install_name_tool','-id','@rpath/'+p.name,str(p)],check=True)
+              for line in deps[1:]:
+                  dep=line.strip().split(' (',1)[0]
+                  if dep.startswith(('/usr/lib/','/System/Library/')): continue
+                  dest=resolve(dep)
+                  if dest!=dep: subprocess.run(['xcrun','install_name_tool','-change',dep,dest,str(p)],check=True)
+              subprocess.run(['codesign','--force','--sign','-',str(p)],check=True)
+              subprocess.run(['xcrun','otool','-L',str(p)],check=True)
+          PY
+          cat > "$RUNNER_TEMP/dependency-smoke.m" <<'OBJC'
+          #import <UIKit/UIKit.h>
+          #include <stdlib.h>
+          #include <stdint.h>
+          #include <string.h>
+          #define GL_GLEXT_PROTOTYPES 1
+          #include <GL/osmesa.h>
+          #include <GL/glext.h>
+          #include <AL/al.h>
+          #include <AL/alc.h>
+          #include <AL/alext.h>
+          static NSDictionary *graphics(void){
+              NSMutableDictionary *r=[NSMutableDictionary dictionary];
+              setenv("GALLIUM_DRIVER","softpipe",1);
+              setenv("LIBGL_ALWAYS_SOFTWARE","1",1);
+              int a[]={OSMESA_FORMAT,OSMESA_RGBA,OSMESA_DEPTH_BITS,24,
+                   OSMESA_PROFILE,OSMESA_COMPAT_PROFILE,OSMESA_CONTEXT_MAJOR_VERSION,2,
+                   OSMESA_CONTEXT_MINOR_VERSION,1,0};
+              OSMesaContext ctx=OSMesaCreateContextAttribs(a,NULL);
+              r[@"context"]=@(ctx!=NULL);
+              if(!ctx)return r;
+              unsigned char buf[64*64*4]={0};
+              BOOL current=OSMesaMakeCurrent(ctx,buf,GL_UNSIGNED_BYTE,64,64);
+              r[@"current"]=@(current);
+              if(!current){OSMesaDestroyContext(ctx);return r;}
+              const char *renderer=(const char *)glGetString(GL_RENDERER);
+              r[@"renderer"]=renderer?[NSString stringWithUTF8String:renderer]:@"";
+              r[@"softpipe"]=@(renderer&&strstr(renderer,"softpipe")!=NULL);
+              const char *names[]={"glBegin","glEnd","glMatrixMode","glTexImage2D","glCreateShader","glLinkProgram","glGenFramebuffers","glFramebufferTexture2D","glReadPixels"};
+              int found=0;
+              for(unsigned i=0;i<sizeof(names)/sizeof(*names);i++)found+=OSMesaGetProcAddress(names[i])!=NULL;
+              r[@"proc_count"]=@(found);
+              glViewport(0,0,64,64);glClearColor(1,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
+              glMatrixMode(GL_PROJECTION);glLoadIdentity();glMatrixMode(GL_MODELVIEW);glLoadIdentity();
+              glColor4f(0,1,0,1);glBegin(GL_TRIANGLES);glVertex2f(-.8,-.8);glVertex2f(.8,-.8);glVertex2f(0,.8);glEnd();glFinish();
+              unsigned char center[4]={0},edge[4]={0};
+              glReadPixels(32,32,1,1,GL_RGBA,GL_UNSIGNED_BYTE,center);
+              glReadPixels(0,63,1,1,GL_RGBA,GL_UNSIGNED_BYTE,edge);
+              r[@"fixed_pixels"]=@(glGetError()==GL_NO_ERROR&&center[0]<5&&center[1]>250&&edge[0]>250&&edge[1]<5);
+              #define PROC(T,n) T n=(T)OSMesaGetProcAddress(#n)
+              PROC(PFNGLCREATESHADERPROC,glCreateShader);PROC(PFNGLSHADERSOURCEPROC,glShaderSource);
+              PROC(PFNGLCOMPILESHADERPROC,glCompileShader);PROC(PFNGLGETSHADERIVPROC,glGetShaderiv);
+              PROC(PFNGLCREATEPROGRAMPROC,glCreateProgram);PROC(PFNGLATTACHSHADERPROC,glAttachShader);
+              PROC(PFNGLLINKPROGRAMPROC,glLinkProgram);PROC(PFNGLGETPROGRAMIVPROC,glGetProgramiv);
+              PROC(PFNGLUSEPROGRAMPROC,glUseProgram);
+              PROC(PFNGLGENFRAMEBUFFERSPROC,glGenFramebuffers);PROC(PFNGLBINDFRAMEBUFFERPROC,glBindFramebuffer);
+              PROC(PFNGLFRAMEBUFFERTEXTURE2DPROC,glFramebufferTexture2D);PROC(PFNGLCHECKFRAMEBUFFERSTATUSPROC,glCheckFramebufferStatus);
+              if(glCreateShader&&glShaderSource&&glCompileShader&&glGetShaderiv&&glCreateProgram&&glAttachShader&&glLinkProgram&&glGetProgramiv&&glUseProgram&&glGenFramebuffers&&glBindFramebuffer&&glFramebufferTexture2D&&glCheckFramebufferStatus){
+                  const char *vs="#version 120\nvoid main(){gl_Position=gl_Vertex;}";
+                  const char *fs="#version 120\nvoid main(){gl_FragColor=vec4(0,0,1,1);}";
+                  GLuint v=glCreateShader(GL_VERTEX_SHADER),f=glCreateShader(GL_FRAGMENT_SHADER);
+                  GLint vok=0,fok=0,linked=0;
+                  glShaderSource(v,1,&vs,NULL);glCompileShader(v);glGetShaderiv(v,GL_COMPILE_STATUS,&vok);
+                  glShaderSource(f,1,&fs,NULL);glCompileShader(f);glGetShaderiv(f,GL_COMPILE_STATUS,&fok);
+                  GLuint p=glCreateProgram();glAttachShader(p,v);glAttachShader(p,f);glLinkProgram(p);glGetProgramiv(p,GL_LINK_STATUS,&linked);
+                  r[@"shader_link"]=@(vok&&fok&&linked);
+                  GLuint tex=0,fb=0;glGenTextures(1,&tex);glBindTexture(GL_TEXTURE_2D,tex);
+                  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                  glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,16,16,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+                  glGenFramebuffers(1,&fb);glBindFramebuffer(GL_FRAMEBUFFER,fb);
+                  glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex,0);
+                  BOOL complete=glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
+                  r[@"fbo_complete"]=@(complete);
+                  if(complete&&linked){
+                      glViewport(0,0,16,16);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
+                      glUseProgram(p);glBegin(GL_TRIANGLES);glVertex2f(-.8,-.8);glVertex2f(.8,-.8);glVertex2f(0,.8);glEnd();
+                      glReadPixels(8,8,1,1,GL_RGBA,GL_UNSIGNED_BYTE,center);
+                      r[@"shader_pixels"]=@(glGetError()==GL_NO_ERROR&&center[0]<5&&center[1]<5&&center[2]>250);
+                  }
+                  glUseProgram(0);glBindFramebuffer(GL_FRAMEBUFFER,0);
+              }
+              OSMesaDestroyContext(ctx);return r;
+          }
+          static NSDictionary *audio(void){
+              NSMutableDictionary *r=[NSMutableDictionary dictionary];
+              setenv("ALSOFT_DRIVERS","null",1);
+              ALCdevice *d=alcOpenDevice(NULL);
+              r[@"null_device"]=@(d!=NULL);
+              ALCcontext *c=d?alcCreateContext(d,NULL):NULL;
+              r[@"null_context"]=@(c&&alcMakeContextCurrent(c));
+              if(c){alcMakeContextCurrent(NULL);alcDestroyContext(c);}if(d)alcCloseDevice(d);
+              LPALCLOOPBACKOPENDEVICESOFT open=(LPALCLOOPBACKOPENDEVICESOFT)alcGetProcAddress(NULL,"alcLoopbackOpenDeviceSOFT");
+              LPALCRENDERSAMPLESSOFT render=(LPALCRENDERSAMPLESSOFT)alcGetProcAddress(NULL,"alcRenderSamplesSOFT");
+              r[@"loopback_symbols"]=@(open&&render);
+              if(!open||!render)return r;
+              d=open(NULL);if(!d)return r;
+              ALCint attrs[]={ALC_FORMAT_CHANNELS_SOFT,ALC_STEREO_SOFT,ALC_FORMAT_TYPE_SOFT,ALC_SHORT_SOFT,ALC_FREQUENCY,48000,0};
+              c=alcCreateContext(d,attrs);BOOL ok=c&&alcMakeContextCurrent(c);
+              r[@"loopback_context"]=@(ok);
+              if(ok){
+                  int16_t tone[2048],samples[2048]={0};for(int i=0;i<2048;i++)tone[i]=(i%64<32)?12000:-12000;
+                  ALuint b=0,s=0;alGenBuffers(1,&b);alBufferData(b,AL_FORMAT_MONO16,tone,sizeof(tone),48000);
+                  alGenSources(1,&s);alSourcei(s,AL_BUFFER,b);alSourcePlay(s);
+                  ALint state=0;alGetSourcei(s,AL_SOURCE_STATE,&state);
+                  r[@"source_playing"]=@(alGetError()==AL_NO_ERROR&&state==AL_PLAYING);
+                  render(d,samples,1024);
+                  int peak=0;for(int i=0;i<2048;i++){int v=abs((int)samples[i]);if(v>peak)peak=v;}
+                  r[@"pcm_peak"]=@(peak);r[@"pcm_output"]=@(peak>100&&alcGetError(d)==ALC_NO_ERROR);
+                  alSourceStop(s);alDeleteSources(1,&s);alDeleteBuffers(1,&b);
+              }
+              if(c){alcMakeContextCurrent(NULL);alcDestroyContext(c);}alcCloseDevice(d);return r;
+          }
+          @interface Delegate : UIResponder<UIApplicationDelegate>
+          @property(nonatomic,strong) UIWindow *window;
+          @end
+          @implementation Delegate
+          - (BOOL)application:(UIApplication*)a didFinishLaunchingWithOptions:(NSDictionary*)o{
+              (void)a;(void)o;
+              self.window=[[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+              UIViewController *v=[UIViewController new];v.view.backgroundColor=UIColor.whiteColor;
+              UILabel *l=[[UILabel alloc] initWithFrame:CGRectMake(10,100,350,200)];l.numberOfLines=0;l.text=@"Testing dependencies";[v.view addSubview:l];
+              self.window.rootViewController=v;[self.window makeKeyAndVisible];
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                  NSDictionary *g=graphics(),*a=audio();
+                  NSDictionary *r=@{@"graphics":g,@"audio":a,@"game_tested":@NO};
+                  NSString *p=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject stringByAppendingPathComponent:@"result.json"];
+                  [[NSJSONSerialization dataWithJSONObject:r options:NSJSONWritingPrettyPrinted error:nil] writeToFile:p atomically:YES];
+                  dispatch_async(dispatch_get_main_queue(),^{l.text=@"Dependency tests completed; see result.json";});
+              });return YES;
+          }
+          @end
+          int main(int argc,char **argv){@autoreleasepool{return UIApplicationMain(argc,argv,nil,NSStringFromClass(Delegate.class));}}
+          OBJC
+          mesa="$(find "$app/Frameworks" -name 'libOSMesa*.dylib' -type f)"
+          audio="$(find "$app/Frameworks" -name 'libopenal*.dylib' -type f)"
+          "$clang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -fobjc-arc \
+            -I "$RUNNER_TEMP/mesa-package/include" -I "$RUNNER_TEMP/openal-package/include" \
+            "$RUNNER_TEMP/dependency-smoke.m" "$mesa" "$audio" \
+            -framework UIKit -framework Foundation -Wl,-rpath,@executable_path/Frameworks \
+            -o "$app/DependencySmoke" 2>&1 | tee "$out/app-build.log"
+          cat > "$app/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.nyerahworks.dependencysmoke</string>
+          <key>CFBundleExecutable</key><string>DependencySmoke</string>
+          <key>CFBundleName</key><string>DependencySmoke</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>MinimumOSVersion</key><string>18.0</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>UILaunchScreen</key><dict/>
+          </dict></plist>
+          PLIST
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          bounded(){ python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[2:],timeout=int(sys.argv[1])).returncode)' "$@"; }
+          trap 'bounded 60 xcrun simctl shutdown "$udid" || true' EXIT
+          bounded 90 xcrun simctl boot "$udid" || true
+          for i in $(seq 1 6); do
+            if bounded 20 xcrun simctl spawn "$udid" launchctl print system/com.apple.SpringBoard > "$out/springboard-$i.txt" 2>&1 &&
+               grep -Eq 'state = running|pid = [1-9][0-9]*' "$out/springboard-$i.txt"; then break; fi
+            sleep 5
+          done
+          bounded 180 xcrun simctl install "$udid" "$app"
+          bundle=com.nyerahworks.dependencysmoke
+          bounded 90 xcrun simctl launch "$udid" "$bundle"
+          data="$(bounded 45 xcrun simctl get_app_container "$udid" "$bundle" data)"
+          for i in $(seq 1 90); do
+            [[ ! -s "$data/Documents/result.json" ]] || break
+            sleep 2
+          done
+          bounded 30 xcrun simctl spawn "$udid" log show --last 5m --predicate 'process == "DependencySmoke"' > "$out/app.log" 2>&1 || true
+          cp "$data/Documents/result.json" "$out/result.json"
+          cat "$out/result.json"
+          python3 - "$out/result.json" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]))
+          checks={'graphics':['context','current','softpipe','fixed_pixels','shader_link','fbo_complete','shader_pixels'],
+                  'audio':['null_device','null_context','loopback_symbols','loopback_context','source_playing','pcm_output']}
+          failed=[f'{k}.{v}' for k,values in checks.items() for v in values if r.get(k,{}).get(v) not in (True,1)]
+          if r.get('graphics',{}).get('proc_count')!=9: failed.append('graphics.proc_count')
+          print('SIM_DEPENDENCY_RUNTIME_CHECKS',14-len(failed),'/14 failed',failed)
+          if failed: raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simulator-dependency-runtime-evidence
+          path: ${{ runner.temp }}/dependency-runtime-evidence
           if-no-files-found: warn
