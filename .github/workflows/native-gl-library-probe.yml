@@ -18,7 +18,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          sparse-checkout: native-gl-probe
+          sparse-checkout: |
+            native-gl-probe
+            mxbikes-ios/runtime
+            mxbikes-ios/tests
       - name: Verify native graphics frameworks and compile independent iOS client
         run: bash native-gl-probe/build.sh
 
@@ -113,6 +116,53 @@ jobs:
           #import <UIKit/UIKit.h>
           #import <Metal/Metal.h>
           #include <stdint.h>
+          #include <string.h>
+          #include "mxb_gl_win64_abi.h"
+          extern int sim_test_surface(void);
+          extern int sim_test_win64(void);
+          extern int sim_test_indexed(void);
+          extern int sim_test_texture(void);
+          static uint64_t float_bits(float x) {
+              uint32_t n=0; memcpy(&n,&x,sizeof n); return n;
+          }
+          static int call_gl(MXBGLSurface *s,MXBGLWin64Call *g,const char *name) {
+              return mxb_gl_dispatch_win64(s,"OPENGL32.dll",name,g,NULL,NULL)==MXB_GL_GUEST_OK;
+          }
+          // Synthetic Win64 import calls, using the project's actual dispatcher.
+          // Output is packed as two float4s per vertex for the Metal shader.
+          static int runtime_vertices(float packed[24]) {
+              MXBGLSurface *s=mxb_gl_create();
+              if(!s) return 0;
+              MXBGLWin64Call g={0}; g.rsp=UINT64_C(0x750000008);
+              int ok=1;
+              g.rcx=MXB_GL_PROJECTION; ok &= call_gl(s,&g,"glMatrixMode");
+              ok &= call_gl(s,&g,"glLoadIdentity");
+              g.rcx=MXB_GL_MODELVIEW; ok &= call_gl(s,&g,"glMatrixMode");
+              ok &= call_gl(s,&g,"glLoadIdentity");
+              g.rcx=MXB_GL_TRIANGLES; ok &= call_gl(s,&g,"glBegin");
+              g.xmm_low64[0]=float_bits(0); g.xmm_low64[1]=float_bits(1);
+              g.xmm_low64[2]=float_bits(0); g.xmm_low64[3]=float_bits(1);
+              ok &= call_gl(s,&g,"glColor4f");
+              const float p[3][3]={{-1,-1,0},{3,-1,0},{-1,3,0}};
+              for(int i=0;i<3;i++){
+                  for(int j=0;j<3;j++) g.xmm_low64[j]=float_bits(p[i][j]);
+                  ok &= call_gl(s,&g,"glVertex3f");
+              }
+              ok &= call_gl(s,&g,"glEnd");
+              ok &= mxb_gl_vertex_count(s)==3 && mxb_gl_batch_count(s)==1 && mxb_gl_faults(s)==0;
+              if(ok){
+                  const MXBGLVertex *v=mxb_gl_vertices(s);
+                  for(int i=0;i<3;i++){
+                      memcpy(packed+8*i,v[i].position,4*sizeof(float));
+                      memcpy(packed+8*i+4,v[i].color,4*sizeof(float));
+                      for(int j=0;j<3;j++) if(v[i].position[j]!=p[i][j]) ok=0;
+                      if(v[i].position[3]!=1 || v[i].color[0]!=0 || v[i].color[1]!=1 ||
+                         v[i].color[2]!=0 || v[i].color[3]!=1) ok=0;
+                  }
+              }
+              mxb_gl_destroy(s);
+              return ok;
+          }
           @interface SmokeDelegate : UIResponder <UIApplicationDelegate>
           @property(nonatomic,strong) UIWindow *window;
           @property(nonatomic) NSUInteger taps;
@@ -132,6 +182,19 @@ jobs:
               [self.window makeKeyAndVisible];
               dispatch_async(dispatch_get_main_queue(), ^{
                   NSMutableDictionary *r=[@{@"launch":@YES,@"mesa_backend_tested":@NO,@"game_tested":@NO} mutableCopy];
+                  int surface_rc=sim_test_surface(), win64_rc=sim_test_win64();
+                  int indexed_rc=sim_test_indexed(), texture_rc=sim_test_texture();
+                  r[@"runtime_surface_rc"]=@(surface_rc);
+                  r[@"runtime_win64_rc"]=@(win64_rc);
+                  r[@"runtime_indexed_rc"]=@(indexed_rc);
+                  r[@"runtime_texture_rc"]=@(texture_rc);
+                  r[@"runtime_surface"]=@(surface_rc==0);
+                  r[@"runtime_win64"]=@(win64_rc==0);
+                  r[@"runtime_indexed"]=@(indexed_rc==0);
+                  r[@"runtime_texture"]=@(texture_rc==0);
+                  float packed[24]={0};
+                  BOOL runtime_ok=runtime_vertices(packed)!=0;
+                  r[@"runtime_geometry"]=@(runtime_ok);
                   UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];
                   [button addTarget:self action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
                   [button sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -145,7 +208,7 @@ jobs:
                       td.storageMode=MTLStorageModeShared; td.usage=MTLTextureUsageRenderTarget;
                       id<MTLTexture> tex=[dev newTextureWithDescriptor:td];
                       NSError *err=nil;
-                      NSString *src=@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint i [[vertex_id]]){const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};return float4(p[i],0,1);}\nfragment float4 f(){return float4(0,1,0,1);}";
+                      NSString *src=@"#include <metal_stdlib>\nusing namespace metal;\nstruct V {float4 p;float4 c;}; struct O {float4 p [[position]];float4 c;};\nvertex O v(const device V* data [[buffer(0)]],uint i [[vertex_id]]){O o;o.p=data[i].p;o.c=data[i].c;return o;}\nfragment float4 f(O in [[stage_in]]){return in.c;}";
                       id<MTLLibrary> lib=[dev newLibraryWithSource:src options:nil error:&err];
                       r[@"shader_compile"]=@(lib!=nil);
                       if(err) r[@"shader_error"]=err.localizedDescription;
@@ -157,7 +220,7 @@ jobs:
                       id<MTLRenderPipelineState> ps=lib?[dev newRenderPipelineStateWithDescriptor:pd error:&err]:nil;
                       r[@"pipeline"]=@(ps!=nil);
                       if(err) r[@"pipeline_error"]=err.localizedDescription;
-                      if(q && tex && ps) {
+                      if(q && tex && ps && runtime_ok) {
                           MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
                           rp.colorAttachments[0].texture=tex;
                           rp.colorAttachments[0].loadAction=MTLLoadActionClear;
@@ -167,6 +230,7 @@ jobs:
                           id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:rp];
                           if(enc) {
                               [enc setRenderPipelineState:ps];
+                              [enc setVertexBytes:packed length:sizeof packed atIndex:0];
                               [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                               [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                               r[@"command_complete"]=@(cb.status==MTLCommandBufferStatusCompleted);
@@ -181,7 +245,7 @@ jobs:
                       }
                   }
                   BOOL ok=YES;
-                  for(NSString *key in @[@"launch",@"ui_event_dispatch",@"metal_device",@"shader_compile",@"pipeline",@"command_complete",@"pixel_match"]) if(![r[key] boolValue]) ok=NO;
+                  for(NSString *key in @[@"launch",@"ui_event_dispatch",@"metal_device",@"shader_compile",@"pipeline",@"command_complete",@"pixel_match",@"runtime_surface",@"runtime_win64",@"runtime_indexed",@"runtime_texture",@"runtime_geometry"]) if(![r[key] boolValue]) ok=NO;
                   r[@"passed"]=@(ok);
                   label.text=ok?@"PASS\nLaunch / UI dispatch / Metal shader / draw / pixel readback":@"FAIL\nSee simulator result JSON";
                   vc.view.backgroundColor=ok?[UIColor colorWithRed:0 green:0.3 blue:0 alpha:1]:[UIColor colorWithRed:0.4 green:0 blue:0 alpha:1];
@@ -213,9 +277,24 @@ jobs:
           PLIST
           sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
           clang=$(xcrun --sdk iphonesimulator --find clang)
-          bounded 300 "$clang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -fobjc-arc -O0 -c "$RUNNER_TEMP/sim-smoke.m" -o "$RUNNER_TEMP/sim-smoke.o"
+          rt="$GITHUB_WORKSPACE/mxbikes-ios/runtime"
+          tests="$GITHUB_WORKSPACE/mxbikes-ios/tests"
+          common=(-target x86_64-apple-ios18.0-simulator -isysroot "$sdk" -O0 -I "$rt")
+          objects=()
+          for name in mxb_gl_surface mxb_gl_win64_abi mxb_gl_indexed_probe mxb_gl_texture mxb_gl_texture_probe; do
+            obj="$RUNNER_TEMP/$name.o"
+            bounded 90 "$clang" "${common[@]}" -std=c11 -c "$rt/$name.c" -o "$obj"
+            objects+=("$obj")
+          done
+          for pair in surface:mxb_gl_surface_smoke win64:mxb_gl_win64_abi_smoke indexed:mxb_gl_indexed_fixture_smoke texture:mxb_gl_texture_batch_smoke; do
+            key=${pair%%:*}; name=${pair#*:}
+            obj="$RUNNER_TEMP/sim_test_$key.o"
+            bounded 90 "$clang" "${common[@]}" -std=c11 -Dmain="sim_test_$key" -c "$tests/$name.c" -o "$obj"
+            objects+=("$obj")
+          done
+          bounded 300 "$clang" "${common[@]}" -fobjc-arc -c "$RUNNER_TEMP/sim-smoke.m" -o "$RUNNER_TEMP/sim-smoke.o"
           resources after-compile
-          bounded 300 "$clang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" "$RUNNER_TEMP/sim-smoke.o" -framework UIKit -framework Foundation -framework Metal -o "$app/GraphicsSmoke"
+          bounded 300 "$clang" -target x86_64-apple-ios18.0-simulator -isysroot "$sdk" "$RUNNER_TEMP/sim-smoke.o" "${objects[@]}" -framework UIKit -framework Foundation -framework Metal -lm -o "$app/GraphicsSmoke"
           resources after-link
           bounded 20 xcrun vtool -show-build "$app/GraphicsSmoke"
           bounded 30 codesign --force --sign - "$app"
@@ -330,10 +409,12 @@ jobs:
           python3 - "$out/result.json" <<'PY'
           import json,sys
           r=json.load(open(sys.argv[1]))
-          required=("launch","ui_event_dispatch","metal_device","shader_compile","pipeline","command_complete","pixel_match")
-          failed=[k for k in required if r.get(k) is not True]
+          required=("launch","ui_event_dispatch","metal_device","shader_compile","pipeline","command_complete","pixel_match","runtime_surface","runtime_win64","runtime_indexed","runtime_texture","runtime_geometry")
+          def passed(v):
+              return v is True or (type(v) is int and v==1)
+          failed=[k for k in required if not passed(r.get(k))]
           print("SIM_SMOKE_CHECKS",len(required)-len(failed),"/",len(required),"failed",failed)
-          if failed or r.get("passed") is not True:
+          if failed or not passed(r.get("passed")):
               raise SystemExit(1)
           PY
       - name: Upload synthetic simulator diagnostics
