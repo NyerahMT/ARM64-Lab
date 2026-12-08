@@ -1,0 +1,534 @@
+name: ARM64 translated runtime library integration
+on:
+  push:
+    branches: [native-gl-library-probe]
+    paths: ['.github/workflows/arm64-runtime-library-integration.yml']
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: 'Successful ARM64 dependency build run ID'
+        required: true
+        default: '47975465623'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  runtime:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      TARGET_ID: arm64-simulator
+      TARGET_ARCH: arm64
+      TARGET_SDK: iphonesimulator
+      TARGET_TRIPLE: arm64-apple-ios18.0-simulator
+      TARGET_PLATFORM: IOSSIMULATOR
+      SOURCE_RUN: ${{ inputs.source_run || '47975465623' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: da43f9b9e903e7ced000d0f8a542d721bf10bf08
+          path: runtime-source
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN }}
+          name: simulator-openal-library-arm64-simulator
+          path: ${{ runner.temp }}/openal-package
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN }}
+          name: simulator-mesa-library-arm64-simulator
+          path: ${{ runner.temp }}/mesa-package
+      - name: Link dependency smoke app and execute on simulator when supported
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dependency-runtime-evidence"
+          app="$RUNNER_TEMP/DependencySmoke.app"
+          mkdir -p "$out" "$app/Frameworks"
+          # Select matching installed simulator SDK/runtime, newest first.
+          if [[ "$TARGET_SDK" = iphonesimulator ]]; then
+          test "$(uname -m)" = "$TARGET_ARCH"
+          python3 - "$out/selection.txt" <<'PY'
+          import glob,json,os,re,subprocess,sys
+          candidates=[]
+          for x in glob.glob('/Applications/Xcode*.app'):
+              env=dict(os.environ,DEVELOPER_DIR=x+'/Contents/Developer')
+              try:
+                  sdk=subprocess.check_output(['xcrun','--sdk','iphonesimulator','--show-sdk-version'],env=env,text=True,timeout=25).strip()
+                  d=json.loads(subprocess.check_output(['xcrun','simctl','list','devices','available','-j'],env=env,timeout=30))
+                  for runtime,devices in d['devices'].items():
+                      m=re.search(r'iOS-([0-9-]+)$',runtime)
+                      if not m: continue
+                      ver=m.group(1).replace('-','.')
+                      for dev in devices:
+                          if dev.get('isAvailable') and dev['name'].startswith('iPhone') and dev['state']=='Shutdown':
+                              candidates.append((ver==sdk,tuple(map(int,ver.split('.'))),env['DEVELOPER_DIR'],dev['udid']))
+              except (OSError,ValueError,subprocess.SubprocessError): pass
+          if not candidates: raise SystemExit('No installed iPhone simulator')
+          _,_,xc,_=max(candidates)
+          devices=[]
+          for _,_,x,udid in sorted(candidates,reverse=True):
+              if x==xc and udid not in devices: devices.append(udid)
+          open(sys.argv[1],'w').write(xc+'\n'+'\n'.join(devices[:2])+'\n')
+          PY
+          export DEVELOPER_DIR="$(sed -n '1p' "$out/selection.txt")"
+          fi
+          sdk="$(xcrun --sdk "$TARGET_SDK" --show-sdk-path)"
+          clang="$(xcrun --sdk "$TARGET_SDK" --find clang)"
+          echo "INTEGRATION_BUILD_BEGIN target=$TARGET_TRIPLE"
+          # Package only source-built libraries; fix internal install names and reject unexpected dependencies.
+          cp "$RUNNER_TEMP/openal-package/lib/"*.dylib "$app/Frameworks/"
+          cp "$RUNNER_TEMP/mesa-package/lib/"*.dylib "$app/Frameworks/"
+          python3 - "$app/Frameworks" <<'PY' | tee "$out/relocation.log"
+          import pathlib,subprocess,sys
+          root=pathlib.Path(sys.argv[1])
+          libs=list(root.glob('*.dylib'))
+          def resolve(dep):
+              name=pathlib.PurePosixPath(dep).name
+              matches=[p for p in libs if p.name==name]
+              if not matches:
+                  stem=name.split('.')[0]+'.'
+                  matches=[p for p in libs if p.name.startswith(stem)]
+              if len(matches)!=1: raise SystemExit('Unexpected non-system dependency: '+dep)
+              return '@rpath/'+matches[0].name
+          for p in libs:
+              deps=subprocess.check_output(['xcrun','otool','-L',str(p)],text=True).splitlines()[1:]
+              subprocess.run(['xcrun','install_name_tool','-id','@rpath/'+p.name,str(p)],check=True)
+              for line in deps[1:]:
+                  dep=line.strip().split(' (',1)[0]
+                  if dep.startswith(('/usr/lib/','/System/Library/')): continue
+                  dest=resolve(dep)
+                  if dest!=dep: subprocess.run(['xcrun','install_name_tool','-change',dep,dest,str(p)],check=True)
+              subprocess.run(['codesign','--force','--sign','-',str(p)],check=True)
+              subprocess.run(['xcrun','otool','-L',str(p)],check=True)
+          PY
+          rt="$GITHUB_WORKSPACE/runtime-source/mxbikes-ios/runtime"
+          source="$GITHUB_WORKSPACE/runtime-source/mxbikes-ios"
+          python3 -m venv "$RUNNER_TEMP/aot-venv"
+          "$RUNNER_TEMP/aot-venv/bin/python" -m pip install --disable-pip-version-check 'capstone>=5,<6' 'unicorn>=2,<3' 'pyelftools>=0.31,<1'
+          export PYTHONPATH="$source/scripts"
+          generated="$RUNNER_TEMP/aot-generated"
+          "$RUNNER_TEMP/aot-venv/bin/python" - "$generated" <<'PY'
+          from pathlib import Path
+          import sys,struct
+          from capstone import Cs,CS_ARCH_X86,CS_MODE_64
+          import mxb_ios_aot_modules as modules
+          program=bytearray()
+          for value,target in [(4,0x2000),(0x3000,0x2010),(0x300c,0x2010),(0x3018,0x2010)]:
+              program.extend(b"\xb9"+struct.pack("<I",value))
+              pc=0x1000+len(program)
+              program.extend(b"\xe8"+struct.pack("<i",target-(pc+5)))
+          for target,value in [(0x2020,None),(0x2040,1)]:
+              if value is not None: program.extend(b"\xb9"+struct.pack("<I",value))
+              pc=0x1000+len(program)
+              program.extend(b"\xe8"+struct.pack("<i",target-(pc+5)))
+          decoder=Cs(CS_ARCH_X86,CS_MODE_64)
+          rows={i.address:(bytes(i.bytes),i.mnemonic,i.op_str) for i in decoder.disasm(bytes(program),0x1000)}
+          assert len(rows)==11 and sum(len(x[0]) for x in rows.values())==55
+          report,selected=modules.generate(rows,Path(sys.argv[1]),group_nodes=4,shard_nodes=2)
+          assert selected==set(rows),report
+          print("AOT_FIXTURE_GENERATED",report)
+          PY
+          cp "$generated/plan.json" "$out/aot-plan.json"
+          cat > "$RUNNER_TEMP/library-integration.c" <<'C'
+          #include <stdint.h>
+          #include <string.h>
+          #include <stdlib.h>
+          #include <GL/osmesa.h>
+          #include <AL/al.h>
+          #include <AL/alc.h>
+          #include <AL/alext.h>
+          #include "mxb_observed_session.h"
+          extern int mxb_auto_step(mxb_observed_cpu *);
+          typedef struct {
+              mxb_observed_memory *memory;
+              ALuint source;
+              unsigned graphics,audio;
+              int in_primitive;
+          } NativeServices;
+          static int service(void *opaque,const mxb_observed_import_site *site,mxb_observed_cpu *cpu){
+              NativeServices *g=opaque;
+              if(!g||!site||!cpu||cpu->ctx!=g->memory)return -1;
+              if(!strcmp(site->library,"OPENGL32.dll")){
+                  if(!strcmp(site->symbol,"glBegin")){
+                      if(g->in_primitive||cpu->r[1]!=GL_TRIANGLES)return -1;
+                      glBegin(GL_TRIANGLES);g->in_primitive=1;
+                  }else if(!strcmp(site->symbol,"glVertex3fv")){
+                      float xyz[3];uint64_t v;uint64_t addr=cpu->r[1];
+                      if(!g->in_primitive||!mxb_observed_permitted(g->memory,addr,sizeof xyz,MXB_MEM_R))return -1;
+                      for(unsigned i=0;i<3;i++){
+                          if(!mxb_observed_read(g->memory,addr+4*i,4,&v))return -1;
+                          uint32_t bits=(uint32_t)v;memcpy(&xyz[i],&bits,4);
+                      }
+                      glVertex3fv(xyz);
+                  }else if(!strcmp(site->symbol,"glEnd")){
+                      if(!g->in_primitive)return -1;
+                      glEnd();g->in_primitive=0;
+                      if(glGetError()!=GL_NO_ERROR)return -1;
+                  }else return 0;
+                  ++g->graphics;return 1;
+              }
+              if(!strcmp(site->library,"OpenAL32.dll")){
+                  if(strcmp(site->symbol,"alSourcePlay"))return 0;
+                  /* Explicit fixture handle mapping, not a guest pointer or native handle cast. */
+                  if(cpu->r[1]!=1||!g->source)return -1;
+                  alSourcePlay(g->source);
+                  if(alGetError()!=AL_NO_ERROR)return -1;
+                  ++g->audio;return 1;
+              }
+              return 0;
+          }
+          static const mxb_observed_import_site sites[]={
+              {0x2000,0x100a,"OPENGL32.dll","glBegin"},
+              {0x2010,0x1014,"OPENGL32.dll","glVertex3fv"},
+              {0x2010,0x101e,"OPENGL32.dll","glVertex3fv"},
+              {0x2010,0x1028,"OPENGL32.dll","glVertex3fv"},
+              {0x2020,0x102d,"OPENGL32.dll","glEnd"},
+              {0x2040,0x1037,"OpenAL32.dll","alSourcePlay"},
+              {0x2030,0x102d,"OPENGL32.dll","glUnsupportedFixture"}
+          };
+          static mxb_startup_imports startup;
+          static mxb_observed_memory mem;
+          static uint8_t code[64],stack[256];
+          static float vertices[9]={-.8f,-.8f,0,.8f,-.8f,0,0,.8f,0};
+          /* Return 0 only after translated execution, guest return handling, GL
+           * pixel readback, AL mixing and negative-path checks all succeed. */
+          int native_integration(unsigned char *pixels,unsigned *counts){
+              int rc=1;
+              OSMesaContext gl=NULL;
+              ALCdevice *d=NULL;ALCcontext *c=NULL;
+              ALuint buffer=0,src=0;
+              NativeServices services={.memory=&mem};
+              mxb_observed_session session={0};
+              static const uint8_t root[]="C:\\Fixture",module[]="C:\\Fixture\\fixture.exe";
+              int attrs[]={OSMESA_FORMAT,OSMESA_RGBA,OSMESA_DEPTH_BITS,24,OSMESA_PROFILE,OSMESA_COMPAT_PROFILE,OSMESA_CONTEXT_MAJOR_VERSION,2,OSMESA_CONTEXT_MINOR_VERSION,1,0};
+              gl=OSMesaCreateContextAttribs(attrs,NULL);
+              if(!gl||!OSMesaMakeCurrent(gl,pixels,GL_UNSIGNED_BYTE,64,64))goto cleanup;
+              glViewport(0,0,64,64);glClearColor(1,0,0,1);glClear(GL_COLOR_BUFFER_BIT);glColor4f(0,1,0,1);
+              LPALCLOOPBACKOPENDEVICESOFT open=(LPALCLOOPBACKOPENDEVICESOFT)alcGetProcAddress(NULL,"alcLoopbackOpenDeviceSOFT");
+              LPALCRENDERSAMPLESSOFT render=(LPALCRENDERSAMPLESSOFT)alcGetProcAddress(NULL,"alcRenderSamplesSOFT");
+              if(!open||!render||!(d=open(NULL))) {rc=2;goto cleanup;}
+              ALCint aa[]={ALC_FORMAT_CHANNELS_SOFT,ALC_STEREO_SOFT,ALC_FORMAT_TYPE_SOFT,ALC_SHORT_SOFT,ALC_FREQUENCY,48000,0};
+              if(!(c=alcCreateContext(d,aa))||!alcMakeContextCurrent(c)){rc=3;goto cleanup;}
+              int16_t tone[2048],samples[2048]={0};
+              for(unsigned i=0;i<2048;i++)tone[i]=(i%64<32)?12000:-12000;
+              alGenBuffers(1,&buffer);alBufferData(buffer,AL_FORMAT_MONO16,tone,sizeof tone,48000);
+              alGenSources(1,&src);alSourcei(src,AL_BUFFER,buffer);
+              if(alGetError()!=AL_NO_ERROR){rc=4;goto cleanup;}
+              services.source=src;
+              if(!mxb_startup_init(&startup,root,sizeof root,module,sizeof module,0x1000,123,42)||
+                 !mxb_observed_map(&mem,0x1000,sizeof code,code,MXB_MEM_R|MXB_MEM_X)||
+                 !mxb_observed_map(&mem,0x3000,sizeof vertices,(uint8_t*)vertices,MXB_MEM_R)||
+                 !mxb_observed_map(&mem,0x8000,sizeof stack,stack,MXB_MEM_R|MXB_MEM_W)){rc=5;goto cleanup;}
+              if(!mxb_observed_session_init(&session,&mem,&startup,sites,sizeof sites/sizeof sites[0],mxb_auto_step,0x1000,0x80c0,0x1037)||
+                 !mxb_observed_session_attach_platform(&session,service,&services)){rc=6;goto cleanup;}
+              mxb_observed_result r=mxb_observed_session_tick(&session,64);
+              counts[0]=(unsigned)session.instructions;counts[1]=(unsigned)session.services;counts[2]=services.graphics;counts[3]=services.audio;
+              if(r.status!=MXB_RUN_STOP||session.instructions!=11||session.services!=6||services.graphics!=5||services.audio!=1||session.cpu.r[4]!=0x80c0){rc=7;goto cleanup;}
+              unsigned char center[4],edge[4];glFinish();
+              glReadPixels(32,32,1,1,GL_RGBA,GL_UNSIGNED_BYTE,center);
+              glReadPixels(0,63,1,1,GL_RGBA,GL_UNSIGNED_BYTE,edge);
+              if(glGetError()!=GL_NO_ERROR||center[0]>4||center[1]<251||edge[0]<251||edge[1]>4){rc=8;goto cleanup;}
+              ALint state=0;alGetSourcei(src,AL_SOURCE_STATE,&state);
+              if(state!=AL_PLAYING||alGetError()!=AL_NO_ERROR){rc=9;goto cleanup;}
+              render(d,samples,1024);
+              for(unsigned i=0;i<2048;i++){unsigned v=(unsigned)abs((int)samples[i]);if(v>counts[4])counts[4]=v;}
+              if(counts[4]<=100||alcGetError(d)!=ALC_NO_ERROR){rc=10;goto cleanup;}
+              session.cpu.r[4]=0x80b8;session.cpu.rip=0x2030;
+              if(!mxb_observed_write(&mem,session.cpu.r[4],8,0x102d)||
+                 mxb_observed_import_dispatch(&session.imports,&session.cpu)!=0){rc=11;goto cleanup;}
+              session.cpu.rip=0x2000;
+              if(mxb_observed_import_dispatch(&session.imports,&session.cpu)!=-1){rc=12;goto cleanup;}
+              session.cpu.rip=0x2010;session.cpu.r[1]=0x5000;
+              services.in_primitive=1;
+              if(!mxb_observed_write(&mem,session.cpu.r[4],8,0x1014)||
+                 mxb_observed_import_dispatch(&session.imports,&session.cpu)!=-1||
+                 services.graphics!=5||services.audio!=1){rc=13;goto cleanup;}
+              counts[5]=3;rc=0;
+          cleanup:
+              if(c){if(src){alSourceStop(src);alDeleteSources(1,&src);}if(buffer)alDeleteBuffers(1,&buffer);alcMakeContextCurrent(NULL);alcDestroyContext(c);}
+              if(d)alcCloseDevice(d);if(gl)OSMesaDestroyContext(gl);
+              return rc;
+          }
+          C
+          common=(-target "$TARGET_TRIPLE" -isysroot "$sdk" -O2 -I "$rt" -I "$RUNNER_TEMP/mesa-package/include" -I "$RUNNER_TEMP/openal-package/include")
+          objects=()
+          for name in mxb_observed_runtime mxb_observed_memory mxb_observed_imports mxb_observed_session mxb_standalone_crt mxb_standalone_platform mxb_standalone_heap mxb_standalone_memory mxb_standalone_imports mxb_standalone_winsock mxb_standalone_format mxb_standalone_files; do
+            obj="$RUNNER_TEMP/$name.o"
+            "$clang" "${common[@]}" -std=c11 -c "$rt/$name.c" -o "$obj"
+            objects+=("$obj")
+          done
+          for c in "$generated"/*.c; do
+            obj="$RUNNER_TEMP/aot-$(basename "$c" .c).o"
+            "$clang" "${common[@]}" -std=c11 -DMXB_USE_OBSERVED_RUNTIME_ABI -c "$c" -o "$obj"
+            objects+=("$obj")
+          done
+          "$clang" "${common[@]}" -std=c11 -c "$RUNNER_TEMP/library-integration.c" -o "$RUNNER_TEMP/library-integration.o"
+          objects+=("$RUNNER_TEMP/library-integration.o")
+          echo "INTEGRATION_BUILD_OBJECTS=${#objects[@]}"
+          cat > "$RUNNER_TEMP/dependency-smoke.m" <<'OBJC'
+          #import <UIKit/UIKit.h>
+          #import <QuartzCore/QuartzCore.h>
+          #include <stdlib.h>
+          #include <stdint.h>
+          #include <string.h>
+          #define GL_GLEXT_PROTOTYPES 1
+          #include <GL/osmesa.h>
+          #include <GL/glext.h>
+          #include <AL/al.h>
+          #include <AL/alc.h>
+          #include <AL/alext.h>
+          extern int native_integration(unsigned char *,unsigned *);
+          static NSDictionary *graphics(void){
+              NSMutableDictionary *r=[NSMutableDictionary dictionary];
+              setenv("GALLIUM_DRIVER","softpipe",1);
+              setenv("LIBGL_ALWAYS_SOFTWARE","1",1);
+              int a[]={OSMESA_FORMAT,OSMESA_RGBA,OSMESA_DEPTH_BITS,24,
+                   OSMESA_PROFILE,OSMESA_COMPAT_PROFILE,OSMESA_CONTEXT_MAJOR_VERSION,2,
+                   OSMESA_CONTEXT_MINOR_VERSION,1,0};
+              OSMesaContext ctx=OSMesaCreateContextAttribs(a,NULL);
+              r[@"context"]=@(ctx!=NULL);
+              if(!ctx)return r;
+              unsigned char buf[64*64*4]={0};
+              BOOL current=OSMesaMakeCurrent(ctx,buf,GL_UNSIGNED_BYTE,64,64);
+              r[@"current"]=@(current);
+              if(!current){OSMesaDestroyContext(ctx);return r;}
+              const char *renderer=(const char *)glGetString(GL_RENDERER);
+              r[@"renderer"]=renderer?[NSString stringWithUTF8String:renderer]:@"";
+              r[@"softpipe"]=@(renderer&&strstr(renderer,"softpipe")!=NULL);
+              const char *names[]={"glBegin","glEnd","glMatrixMode","glTexImage2D","glCreateShader","glLinkProgram","glGenFramebuffers","glFramebufferTexture2D","glReadPixels"};
+              int found=0;
+              for(unsigned i=0;i<sizeof(names)/sizeof(*names);i++)found+=OSMesaGetProcAddress(names[i])!=NULL;
+              r[@"proc_count"]=@(found);
+              glViewport(0,0,64,64);glClearColor(1,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
+              glMatrixMode(GL_PROJECTION);glLoadIdentity();glMatrixMode(GL_MODELVIEW);glLoadIdentity();
+              glColor4f(0,1,0,1);glBegin(GL_TRIANGLES);glVertex2f(-.8,-.8);glVertex2f(.8,-.8);glVertex2f(0,.8);glEnd();glFinish();
+              unsigned char center[4]={0},edge[4]={0};
+              glReadPixels(32,32,1,1,GL_RGBA,GL_UNSIGNED_BYTE,center);
+              glReadPixels(0,63,1,1,GL_RGBA,GL_UNSIGNED_BYTE,edge);
+              r[@"fixed_pixels"]=@(glGetError()==GL_NO_ERROR&&center[0]<5&&center[1]>250&&edge[0]>250&&edge[1]<5);
+              #define PROC(T,n) T n=(T)OSMesaGetProcAddress(#n)
+              PROC(PFNGLCREATESHADERPROC,glCreateShader);PROC(PFNGLSHADERSOURCEPROC,glShaderSource);
+              PROC(PFNGLCOMPILESHADERPROC,glCompileShader);PROC(PFNGLGETSHADERIVPROC,glGetShaderiv);
+              PROC(PFNGLCREATEPROGRAMPROC,glCreateProgram);PROC(PFNGLATTACHSHADERPROC,glAttachShader);
+              PROC(PFNGLLINKPROGRAMPROC,glLinkProgram);PROC(PFNGLGETPROGRAMIVPROC,glGetProgramiv);
+              PROC(PFNGLUSEPROGRAMPROC,glUseProgram);
+              PROC(PFNGLGENFRAMEBUFFERSPROC,glGenFramebuffers);PROC(PFNGLBINDFRAMEBUFFERPROC,glBindFramebuffer);
+              PROC(PFNGLFRAMEBUFFERTEXTURE2DPROC,glFramebufferTexture2D);PROC(PFNGLCHECKFRAMEBUFFERSTATUSPROC,glCheckFramebufferStatus);
+              if(glCreateShader&&glShaderSource&&glCompileShader&&glGetShaderiv&&glCreateProgram&&glAttachShader&&glLinkProgram&&glGetProgramiv&&glUseProgram&&glGenFramebuffers&&glBindFramebuffer&&glFramebufferTexture2D&&glCheckFramebufferStatus){
+                  const char *vs="#version 120\nvoid main(){gl_Position=gl_Vertex;}";
+                  const char *fs="#version 120\nvoid main(){gl_FragColor=vec4(0,0,1,1);}";
+                  GLuint v=glCreateShader(GL_VERTEX_SHADER),f=glCreateShader(GL_FRAGMENT_SHADER);
+                  GLint vok=0,fok=0,linked=0;
+                  glShaderSource(v,1,&vs,NULL);glCompileShader(v);glGetShaderiv(v,GL_COMPILE_STATUS,&vok);
+                  glShaderSource(f,1,&fs,NULL);glCompileShader(f);glGetShaderiv(f,GL_COMPILE_STATUS,&fok);
+                  GLuint p=glCreateProgram();glAttachShader(p,v);glAttachShader(p,f);glLinkProgram(p);glGetProgramiv(p,GL_LINK_STATUS,&linked);
+                  r[@"shader_link"]=@(vok&&fok&&linked);
+                  GLuint tex=0,fb=0;glGenTextures(1,&tex);glBindTexture(GL_TEXTURE_2D,tex);
+                  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                  glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,16,16,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+                  glGenFramebuffers(1,&fb);glBindFramebuffer(GL_FRAMEBUFFER,fb);
+                  glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex,0);
+                  BOOL complete=glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
+                  r[@"fbo_complete"]=@(complete);
+                  if(complete&&linked){
+                      glViewport(0,0,16,16);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
+                      glUseProgram(p);glBegin(GL_TRIANGLES);glVertex2f(-.8,-.8);glVertex2f(.8,-.8);glVertex2f(0,.8);glEnd();
+                      glReadPixels(8,8,1,1,GL_RGBA,GL_UNSIGNED_BYTE,center);
+                      r[@"shader_pixels"]=@(glGetError()==GL_NO_ERROR&&center[0]<5&&center[1]<5&&center[2]>250);
+                  }
+                  glUseProgram(0);glBindFramebuffer(GL_FRAMEBUFFER,0);
+              }
+              OSMesaDestroyContext(ctx);return r;
+          }
+          static NSDictionary *audio(void){
+              NSMutableDictionary *r=[NSMutableDictionary dictionary];
+              setenv("ALSOFT_DRIVERS","null",1);
+              ALCdevice *d=alcOpenDevice(NULL);
+              r[@"null_device"]=@(d!=NULL);
+              ALCcontext *c=d?alcCreateContext(d,NULL):NULL;
+              r[@"null_context"]=@(c&&alcMakeContextCurrent(c));
+              if(c){alcMakeContextCurrent(NULL);alcDestroyContext(c);}if(d)alcCloseDevice(d);
+              LPALCLOOPBACKOPENDEVICESOFT open=(LPALCLOOPBACKOPENDEVICESOFT)alcGetProcAddress(NULL,"alcLoopbackOpenDeviceSOFT");
+              LPALCRENDERSAMPLESSOFT render=(LPALCRENDERSAMPLESSOFT)alcGetProcAddress(NULL,"alcRenderSamplesSOFT");
+              r[@"loopback_symbols"]=@(open&&render);
+              if(!open||!render)return r;
+              d=open(NULL);if(!d)return r;
+              ALCint attrs[]={ALC_FORMAT_CHANNELS_SOFT,ALC_STEREO_SOFT,ALC_FORMAT_TYPE_SOFT,ALC_SHORT_SOFT,ALC_FREQUENCY,48000,0};
+              c=alcCreateContext(d,attrs);BOOL ok=c&&alcMakeContextCurrent(c);
+              r[@"loopback_context"]=@(ok);
+              if(ok){
+                  int16_t tone[2048],samples[2048]={0};for(int i=0;i<2048;i++)tone[i]=(i%64<32)?12000:-12000;
+                  ALuint b=0,s=0;alGenBuffers(1,&b);alBufferData(b,AL_FORMAT_MONO16,tone,sizeof(tone),48000);
+                  alGenSources(1,&s);alSourcei(s,AL_BUFFER,b);alSourcePlay(s);
+                  ALint state=0;alGetSourcei(s,AL_SOURCE_STATE,&state);
+                  r[@"source_playing"]=@(alGetError()==AL_NO_ERROR&&state==AL_PLAYING);
+                  render(d,samples,1024);
+                  int peak=0;for(int i=0;i<2048;i++){int v=abs((int)samples[i]);if(v>peak)peak=v;}
+                  r[@"pcm_peak"]=@(peak);r[@"pcm_output"]=@(peak>100&&alcGetError(d)==ALC_NO_ERROR);
+                  alSourceStop(s);alDeleteSources(1,&s);alDeleteBuffers(1,&b);
+              }
+              if(c){alcMakeContextCurrent(NULL);alcDestroyContext(c);}alcCloseDevice(d);return r;
+          }
+          @interface Delegate : UIResponder<UIApplicationDelegate>
+          @property(nonatomic,strong) UIWindow *window;
+          @end
+          @implementation Delegate
+          - (BOOL)application:(UIApplication*)a didFinishLaunchingWithOptions:(NSDictionary*)o{
+              (void)a;(void)o;
+              self.window=[[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+              UIViewController *v=[UIViewController new];v.view.backgroundColor=UIColor.whiteColor;
+              UILabel *l=[[UILabel alloc] initWithFrame:CGRectMake(10,100,350,200)];l.numberOfLines=0;l.text=@"Testing dependencies";[v.view addSubview:l];
+              self.window.rootViewController=v;[self.window makeKeyAndVisible];
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                  NSDictionary *g=graphics(),*a=audio();
+                  unsigned char pixels[64*64*4]={0};unsigned counts[6]={0};
+                  int integration=native_integration(pixels,counts);
+                  NSDictionary *r=@{@"graphics":g,@"audio":a,@"integration":@{@"result":@(integration),@"instructions":@(counts[0]),@"imports":@(counts[1]),@"graphics_calls":@(counts[2]),@"audio_calls":@(counts[3]),@"pcm_peak":@(counts[4]),@"negative_checks":@(counts[5])},@"game_tested":@NO};
+                  NSData *raw=[NSData dataWithBytes:pixels length:sizeof pixels];
+                  CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)raw);
+                  CGColorSpaceRef color=CGColorSpaceCreateDeviceRGB();
+                  CGImageRef cg=CGImageCreate(64,64,8,32,256,color,kCGImageAlphaLast|kCGBitmapByteOrderDefault,provider,NULL,false,kCGRenderingIntentDefault);
+                  UIImage *image=cg?[UIImage imageWithCGImage:cg]:nil;
+                  if(cg)CGImageRelease(cg);CGColorSpaceRelease(color);CGDataProviderRelease(provider);
+                  NSString *dir=NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject;
+                  if(image)[UIImagePNGRepresentation(image) writeToFile:[dir stringByAppendingPathComponent:@"translated-frame.png"] atomically:YES];
+                  dispatch_async(dispatch_get_main_queue(),^{
+                      UIImageView *iv=[[UIImageView alloc] initWithImage:image];
+                      iv.frame=CGRectMake(20,300,256,256);iv.contentMode=UIViewContentModeScaleAspectFit;iv.layer.magnificationFilter=kCAFilterNearest;
+                      [v.view addSubview:iv];
+                  });
+                  NSString *p=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject stringByAppendingPathComponent:@"result.json"];
+                  [[NSJSONSerialization dataWithJSONObject:r options:NSJSONWritingPrettyPrinted error:nil] writeToFile:p atomically:YES];
+                  dispatch_async(dispatch_get_main_queue(),^{l.text=@"Dependency tests completed; see result.json";});
+              });return YES;
+          }
+          @end
+          int main(int argc,char **argv){@autoreleasepool{return UIApplicationMain(argc,argv,nil,NSStringFromClass(Delegate.class));}}
+          OBJC
+          mesa="$(find "$app/Frameworks" -name 'libOSMesa*.dylib' -type f)"
+          audio="$(find "$app/Frameworks" -name 'libopenal*.dylib' -type f)"
+          "$clang" -target $TARGET_TRIPLE -isysroot "$sdk" -fobjc-arc \
+            -I "$RUNNER_TEMP/mesa-package/include" -I "$RUNNER_TEMP/openal-package/include" \
+            "$RUNNER_TEMP/dependency-smoke.m" "$mesa" "$audio" "${objects[@]}" \
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -lm -Wl,-rpath,@executable_path/Frameworks \
+            -o "$app/DependencySmoke" 2>&1 | tee "$out/app-build.log"
+          cat > "$app/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.nyerahworks.dependencysmoke</string>
+          <key>CFBundleExecutable</key><string>DependencySmoke</string>
+          <key>CFBundleName</key><string>DependencySmoke</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>MinimumOSVersion</key><string>18.0</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>UILaunchScreen</key><dict/>
+          </dict></plist>
+          PLIST
+          xcrun lipo -archs "$app/DependencySmoke" | tee "$out/app-architecture.txt"
+          test "$(xcrun lipo -archs "$app/DependencySmoke")" = "$TARGET_ARCH"
+          xcrun vtool -show-build "$app/DependencySmoke" | tee "$out/app-platform.txt"
+          grep -Eq "platform ${TARGET_PLATFORM}([[:space:]]|$)" "$out/app-platform.txt"
+          if [[ "$TARGET_SDK" = iphoneos ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleSupportedPlatforms:0 iPhoneOS" "$app/Info.plist"
+          fi
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          if [[ "$TARGET_SDK" = iphoneos ]]; then
+            echo "DEVICE_DEPENDENCY_LINK_PASS architecture=$TARGET_ARCH platform=$TARGET_PLATFORM execution_verified=0" | tee "$out/device-link.txt"
+            exit 0
+          fi
+          bounded(){ python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[2:],timeout=int(sys.argv[1])).returncode)' "$@"; }
+          bundle=com.nyerahworks.dependencysmoke
+          udid=
+          trap 'if [[ -n "$udid" ]]; then bounded 60 xcrun simctl shutdown "$udid" || true; fi' EXIT
+          attempt=0
+          while IFS= read -r device; do
+            [[ -n "$device" ]] || continue
+            udid="$device"
+            attempt=$((attempt+1))
+            diag="$out/attempt-$attempt"
+            mkdir -p "$diag"
+            echo "SIM_ATTEMPT=$attempt UDID=$udid SOURCE_RUN=$SOURCE_RUN"
+            # Wait for bootstatus, but retain a bounded fallback for hosted runner bootstatus hangs.
+            bounded 240 xcrun simctl bootstatus "$udid" -b > "$diag/bootstatus.log" 2>&1 || true
+            ready=0
+            for i in $(seq 1 8); do
+              if bounded 20 xcrun simctl spawn "$udid" launchctl print system/com.apple.SpringBoard > "$diag/springboard-$i.txt" 2>&1 &&
+                 grep -Eq 'state = running|pid = [1-9][0-9]*' "$diag/springboard-$i.txt"; then
+                ready=1
+                break
+              fi
+              sleep 5
+            done
+            echo "SPRINGBOARD_READY=$ready"
+            if [[ "$ready" = 1 ]] && bounded 120 xcrun simctl install "$udid" "$app" > "$diag/install.log" 2>&1; then
+              data="$(bounded 45 xcrun simctl get_app_container "$udid" "$bundle" data 2>"$diag/container.log" || true)"
+              if [[ -n "$data" && -d "$data/Documents" ]]; then
+                rm -f "$data/Documents/result.json"
+              fi
+              for launch_attempt in 1 2; do
+                echo "SIM_LAUNCH_ATTEMPT=$launch_attempt"
+                # A simctl launch timeout does not prove the application itself failed.
+                bounded 150 xcrun simctl launch --terminate-running-process "$udid" "$bundle" > "$diag/launch-$launch_attempt.log" 2>&1 || true
+                if [[ -z "$data" ]]; then
+                  data="$(bounded 45 xcrun simctl get_app_container "$udid" "$bundle" data 2>>"$diag/container.log" || true)"
+                fi
+                if [[ -n "$data" ]]; then
+                  for i in $(seq 1 45); do
+                    if [[ -s "$data/Documents/result.json" ]]; then
+                      cp "$data/Documents/result.json" "$out/result.json"
+                      if [[ -s "$data/Documents/translated-frame.png" ]]; then cp "$data/Documents/translated-frame.png" "$out/translated-frame.png"; fi
+                      break
+                    fi
+                    sleep 2
+                  done
+                fi
+                [[ ! -s "$out/result.json" ]] || break
+              done
+            fi
+            bounded 30 xcrun simctl spawn "$udid" log show --last 8m --predicate 'process == "DependencySmoke" OR process == "SpringBoard" OR process == "runningboardd"' > "$diag/app.log" 2>&1 || true
+            bounded 20 xcrun simctl list devices > "$diag/devices.txt" 2>&1 || true
+            if [[ -s "$out/result.json" ]]; then
+              bounded 30 xcrun simctl io "$udid" screenshot "$out/smoke-screen.png" > "$diag/screenshot.log" 2>&1 || true
+              break
+            fi
+            bounded 60 xcrun simctl shutdown "$udid" > "$diag/shutdown.log" 2>&1 || true
+            udid=
+          done < <(tail -n +2 "$out/selection.txt")
+          if [[ ! -s "$out/result.json" ]]; then
+            echo "SIMULATOR_EXECUTION_UNVERIFIED: no result after bounded launch attempts"
+            exit 1
+          fi
+          test -s "$out/translated-frame.png"
+          cat "$out/result.json"
+          python3 - "$out/result.json" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]))
+          checks={'graphics':['context','current','softpipe','fixed_pixels','shader_link','fbo_complete','shader_pixels'],
+                  'audio':['null_device','null_context','loopback_symbols','loopback_context','source_playing','pcm_output']}
+          failed=[f'{k}.{v}' for k,values in checks.items() for v in values if r.get(k,{}).get(v) not in (True,1)]
+          if r.get('graphics',{}).get('proc_count')!=9: failed.append('graphics.proc_count')
+          print(f"DEPENDENCY CHECKS: {14-len(failed)}/14 PASSED; {len(failed)} FAILED",failed)
+          if failed: raise SystemExit(1)
+          i=r.get('integration',{})
+          expected={'result':0,'instructions':11,'imports':6,'graphics_calls':5,'audio_calls':1,'negative_checks':3}
+          bad=[k for k,v in expected.items() if i.get(k)!=v]
+          if i.get('pcm_peak',0)<=100: bad.append('pcm_peak')
+          print("TRANSLATED RUNTIME INTEGRATION:", "FAIL" if bad else "PASS", i)
+          if bad: raise SystemExit("Failed integration checks: "+str(bad))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arm64-runtime-integration-evidence
+          path: ${{ runner.temp }}/dependency-runtime-evidence
+          if-no-files-found: warn
