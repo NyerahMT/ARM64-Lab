@@ -1,0 +1,120 @@
+name: MX Bikes iOS simulator via approved private tailnet
+run-name: MXB simulator tailnet ${{ inputs.session }}
+on:
+  workflow_dispatch:
+    inputs:
+      client_id:
+        description: Reviewed production federated identity client ID (not a secret)
+        required: true
+        type: string
+      audience:
+        description: Production federation audience (not a secret)
+        required: true
+        type: string
+      relay_ip:
+        description: Windows Tailscale IPv4 address
+        required: true
+        type: string
+      session:
+        description: Single-use session identifier
+        required: true
+        type: string
+      relay_key:
+        description: Ephemeral X25519 public key
+        required: true
+        type: string
+      mode:
+        description: Synthetic proof or explicitly approved native run
+        type: choice
+        options: [synthetic, native]
+        default: synthetic
+        required: true
+permissions: {}
+concurrency:
+  group: mxb-tailnet-native
+  cancel-in-progress: false
+jobs:
+  native:
+    if: github.repository == 'NyerahMT/ARM64-Lab' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.actor_id == '68287092' && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: ${{ inputs.mode == 'synthetic' && 8 || 45 }}
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: inputs.mode == 'native'
+        with:
+          ref: da43f9b9e903e7ced000d0f8a542d721bf10bf08
+          path: runtime-source
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: inputs.mode == 'native'
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47975465623'
+          name: simulator-mesa-library-arm64-simulator
+          path: ${{ runner.temp }}/mesa-package
+      - uses: actions/download-artifact@v4
+        if: inputs.mode == 'native'
+        with:
+          github-token: ${{ github.token }}
+          run-id: '47975465623'
+          name: simulator-openal-library-arm64-simulator
+          path: ${{ runner.temp }}/openal-package
+      - name: Prepare publisher archive extraction tool
+        if: inputs.mode == 'native'
+        run: |
+          if ! command -v 7zz >/dev/null && ! command -v 7z >/dev/null; then brew install sevenzip; fi
+      - name: Validate bounded inputs before joining network
+        env:
+          RELAY_IP: ${{ inputs.relay_ip }}
+          RELAY_SESSION: ${{ inputs.session }}
+          RELAY_KEY: ${{ inputs.relay_key }}
+        run: |
+          python3 - <<'PY'
+          import base64, ipaddress, os, platform, re
+          assert platform.system() == "Darwin" and platform.machine() == "arm64"
+          assert ipaddress.IPv4Address(os.environ["RELAY_IP"]) in ipaddress.ip_network("100.64.0.0/10")
+          assert re.fullmatch("[0-9a-f]{64}", os.environ["RELAY_SESSION"])
+          assert len(base64.b64decode(os.environ["RELAY_KEY"], validate=True)) == 32
+          PY
+          python3 -m venv "$RUNNER_TEMP/mxb-relay-client"
+          "$RUNNER_TEMP/mxb-relay-client/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: cryptography==45.0.7
+      - name: Preserve the runner Ethernet resolver
+        id: preserve_resolver
+        env:
+          LC_ALL: C
+        run: |
+          umask 077
+          python3 mxbikes-ios/oidc-relay/runner_dns.py capture
+      - name: Join restricted production tailnet with reviewed OIDC identity
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+        with:
+          oauth-client-id: ${{ inputs.client_id }}
+          audience: ${{ inputs.audience }}
+          tags: tag:mxb-ci
+          version: 1.106.4
+          use-cache: 'false'
+          log-mode: quiet
+          args: --accept-dns=false
+      - name: Restore the runner Ethernet resolver after joining
+        if: ${{ always() && steps.preserve_resolver.outcome == 'success' }}
+        run: python3 mxbikes-ios/oidc-relay/runner_dns.py restore
+      - name: Private encrypted transfer and native execution
+        env:
+          RELAY_IP: ${{ inputs.relay_ip }}
+          RELAY_SESSION: ${{ inputs.session }}
+          RELAY_KEY: ${{ inputs.relay_key }}
+          RELAY_MODE: ${{ inputs.mode }}
+        run: |
+          "$RUNNER_TEMP/mxb-relay-client/bin/python" -u mxbikes-ios/oidc-relay/simulator_client.py
+      - name: Remove transient private data
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/mxb-tailnet-ethernet-resolver.json"
+          rm -rf "$RUNNER_TEMP/mxb-native-private" "$RUNNER_TEMP/mxb-relay-client"

@@ -1,0 +1,5 @@
+# Simulator relay candidate (not approved for private transfer)
+
+This is a separate workflow from the established native macOS relay. The workflow only accepts manual dispatch on main, by the existing owner, and first attempt. No private artifacts are uploaded. Existing production identity and previous proof must not be reused to authorize a new workflow. Review, merge, pin the exact final main SHA in the private controller, configure a separate scoped federation identity for arm64-tailnet-simulator.yml, confirm remaining free minutes, and obtain an encrypted synthetic proof before native mode. No fallback to paid private macOS runners.
+
+Native mode consumes source-built simulator libraries from run 47975465623, with the exact OSMesa adapter validated in run 47981837319. The private bundle must use the separately reviewed private simulator harness revision and exact allowlist. Only bounded encrypted status, diagnostics and PNG outputs return to the Windows owner. No public game binaries, memory, credentials or assets.
