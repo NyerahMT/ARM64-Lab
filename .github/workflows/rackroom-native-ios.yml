@@ -17,7 +17,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Cache official Godot editor and iOS template
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         continue-on-error: true
         with:
           path: |
@@ -26,6 +26,15 @@ jobs:
           key: rackroom-godot-ios-4.5.1-macos-arm64-v1
       - name: Godot native export and unsigned Xcode device build
         run: bash godot/build_ci.sh
+      - name: Save official Godot tools for retries
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.rackroom-godot-4.5.1
+            ~/Library/Application Support/Godot/export_templates/4.5.1.stable/ios.zip
+          key: rackroom-godot-ios-4.5.1-macos-arm64-v1
       - name: Upload actual IPA
         uses: actions/upload-artifact@v4
         with:
