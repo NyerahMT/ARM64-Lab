@@ -3,6 +3,12 @@ const Facility=preload("res://facility.gd")
 const Art=preload("res://art.gd")
 const Route=preload("res://routing.gd")
 var cable_layer="floor"
+var manual_route=false
+var editing_link=-1
+var manual_btn: Button
+var cable_caption: Label
+var cable_panel: PanelContainer
+var cable_meter: ProgressBar
 var category_filter="Compute"
 var feedback=""
 var feedback_time=0.0
@@ -113,6 +119,25 @@ func _ready():
   if mid.y<2.0 and model.cable_clear_for(obstacle):
    push_error("PLACEMENT INTERSECTION FAILED");get_tree().quit(11);return
   print("CLEARANCE PASS: routed cable volumes, forbidden bends, placement guards, voltage conversion and treated water")
+  var old: Dictionary=model.links[0].duplicate(true);var old_id=int(old.id);var balance=model.cash
+  if model.connect_ports(old.from,old.to,old.k,old.fs,old.ts,[[model.object(10).x,model.object(10).z]],-1,"floor",false,old_id):
+   push_error("BLOCKED EDIT ACCEPTED");get_tree().quit(22);return
+  if model.link_by_id(old_id)!=old or model.cash!=balance:
+   push_error("EDIT TRANSACTION FAILED");get_tree().quit(23);return
+  var quote=model.prepare_connection(old.from,old.to,old.k,old.fs,old.ts,old.points,old.layer,false,old_id)
+  if not quote.ok or not model.connect_ports(old.from,old.to,old.k,old.fs,old.ts,old.points,-1,old.layer,false,old_id):
+   push_error("EDIT COMMIT FAILED");get_tree().quit(24);return
+  if model.link_by_id(old_id).route!=Route.encode(quote.route) or absf(model.cash-(balance-quote.cost))>.01:
+   push_error("PREVIEW COMMIT MISMATCH");get_tree().quit(25);return
+  var aa=Vector3(-2,.05,0);var bb=Vector3(2,.05,0)
+  var occupied=[{"a":aa,"b":bb,"r":.035}]
+  var lane=Route.leg(aa,bb,[],occupied,"power",false)
+  if lane.size()<4 or Route.cost_path(lane,occupied,"power")>=Route.cost_path([aa,bb],occupied,"power"):
+   push_error("PARALLEL LANE FAILED");get_tree().quit(26);return
+  var barrier=[AABB(Vector3(-.4,0,-.5),Vector3(.8,1,1))]
+  if not Route.leg(aa,bb,barrier,[],"power",true).is_empty() or Route.leg(aa,bb,barrier,[],"power",false).is_empty():
+   push_error("MANUAL ROUTE GATE FAILED");get_tree().quit(27);return
+  print("WIRING PASS: lane separation, manual obstacle gate, stable ID, transactional edit, preview and price parity")
   rebuild()
   await get_tree().process_frame
   print("GODOT NATIVE SMOKE PASS: scene, meshes, UI, physical sockets, starter, closed cooling loop")
@@ -179,7 +204,7 @@ func rebuild():
  var s=model.tick();sim_cache=s;previous_status=s.status;route_key=""
  for o in model.objects:art.device(gear,o,model,s.status.get(int(o.id),false))
  for l in model.links:
-  art.tube(wiring,Route.decode(l.route),l.k)
+  art.tube(wiring,Route.decode(l.route),l.k,false,int(l.id))
 func ui_label(text: String,sz: int=19) -> Label:
  var l=Label.new();l.text=text;l.add_theme_font_size_override("font_size",sz);l.add_theme_color_override("font_color",Color("#edf7fa"));return l
 func btn(text: String,cb: Callable) -> Button:
@@ -204,8 +229,15 @@ func make_ui():
  task_bar=HBoxContainer.new();hud_layer.add_child(task_bar);task_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);task_bar.offset_left=-225;task_bar.offset_right=225;task_bar.offset_top=-65;task_bar.offset_bottom=-18;task_bar.alignment=BoxContainer.ALIGNMENT_CENTER;task_bar.mouse_filter=Control.MOUSE_FILTER_IGNORE
  rotate_btn=style.icon_button("rotate","Rotate",func():rotation_index=(rotation_index+1)%4,Vector2(112,48));task_bar.add_child(rotate_btn)
  undo_btn=style.icon_button("undo","Undo",func():if not bends.is_empty():bends.pop_back(),Vector2(112,48));task_bar.add_child(undo_btn)
- layer_btn=style.icon_button("layers","Floor",func():cable_layer="over" if cable_layer=="floor" else "floor";layer_btn.text="Overhead" if cable_layer=="over" else "Floor",Vector2(135,48));task_bar.add_child(layer_btn)
+ layer_btn=style.icon_button("layers","Floor",toggle_cable_layer,Vector2(135,48));task_bar.add_child(layer_btn)
+ manual_btn=style.icon_button("layers","Auto",toggle_route_mode,Vector2(112,48));task_bar.add_child(manual_btn)
  task_bar.add_child(style.icon_button("close","Cancel",cancel_task,Vector2(112,48)));task_bar.hide()
+ cable_panel=PanelContainer.new();hud_layer.add_child(cable_panel);cable_panel.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);cable_panel.offset_left=-245;cable_panel.offset_right=245;cable_panel.offset_top=-197;cable_panel.offset_bottom=-119
+ cable_panel.mouse_filter=Control.MOUSE_FILTER_IGNORE;cable_panel.add_theme_stylebox_override("panel",style.panel(Color("#13202bef"),9))
+ var cable_col=VBoxContainer.new();cable_panel.add_child(cable_col);cable_col.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ cable_caption=ui_label("",14);cable_caption.mouse_filter=Control.MOUSE_FILTER_IGNORE;cable_col.add_child(cable_caption)
+ cable_meter=ProgressBar.new();cable_meter.min_value=0;cable_meter.max_value=45;cable_meter.show_percentage=false;cable_meter.custom_minimum_size=Vector2(0,7);cable_meter.mouse_filter=Control.MOUSE_FILTER_IGNORE;cable_col.add_child(cable_meter)
+ cable_panel.hide()
  stick=style.joystick();hud_layer.add_child(stick);stick.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);stick.offset_left=46;stick.offset_top=-174;stick.offset_right=184;stick.offset_bottom=-36
  menu_back=ColorRect.new();menu_back.color=Color("#071018a8");root.add_child(menu_back);menu_back.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);menu_back.mouse_filter=Control.MOUSE_FILTER_STOP;menu_back.hide()
  menu=PanelContainer.new();root.add_child(menu);menu.set_anchors_and_offsets_preset(Control.PRESET_CENTER);menu.offset_left=-460;menu.offset_right=460;menu.offset_top=-252;menu.offset_bottom=252;menu.add_theme_stylebox_override("panel",style.panel(Color("#15232fff"),16))
@@ -263,22 +295,39 @@ func show_device(id: int):
    for slot in range(model.slots(o,k,out)):
     var s={"id":id,"k":k,"out":out,"slot":slot}
     var b=style.icon_button("plug",str(slot+1),grab.bind(s),Vector2(78,49));b.modulate=Art.PORT_COLORS[k].lightened(.22) if is_occupied(s) else Color.WHITE;grid.add_child(b)
+func toggle_route_mode():
+ manual_route=not manual_route;manual_btn.text="Manual" if manual_route else "Auto";route_key=""
+func toggle_cable_layer():
+ cable_layer="over" if cable_layer=="floor" else "floor";layer_btn.text="Overhead" if cable_layer=="over" else "Floor";route_key=""
 func is_occupied(s: Dictionary) -> bool:
- for l in model.links:
-  if l.k==s.k and ((s.out and int(l.from)==s.id and int(l.fs)==s.slot) or (not s.out and int(l.to)==s.id and int(l.ts)==s.slot)):return true
- return false
+ return not model.port_link(s,editing_link).is_empty()
 func grab(s: Dictionary):
- var id=int(s.id);var k:String=s.k;var out:bool=s.out;var slot=int(s.slot)
- for l in model.links:
-  if l.k==k and ((out and int(l.from)==id and int(l.fs)==slot) or (not out and int(l.to)==id and int(l.ts)==slot)):
-   clear_menu("Connected "+k+" socket")
-   menu_col.add_child(btn("Disconnect",disconnect_link.bind(l)));return
- held=s.duplicate();bends=[];placing="";cable_layer="floor";layer_btn.text="Floor";close_menu();task_bar.show()
+ if not held.is_empty():finish(s);return
+ var l=model.port_link(s)
+ if not l.is_empty():show_link(l);return
+ begin_wire(s)
+func begin_wire(s: Dictionary):
+ held=s.duplicate();bends=[];placing="";editing_link=-1;manual_route=false;cable_layer="floor"
+ manual_btn.text="Auto";layer_btn.text="Floor";close_menu();task_bar.show();cable_panel.show();route_key=""
+func show_link(l: Dictionary):
+ if l.is_empty():return
+ clear_menu(style.resource_name(l.k)+" cable")
+ var src=model.object(int(l.from));var dst=model.object(int(l.to))
+ menu_col.add_child(ui_label("%s %02d / %d  →  %s %02d / %d"%[Facility.TYPES[src.type].name,int(src.id),int(l.fs)+1,Facility.TYPES[dst.type].name,int(dst.id),int(l.ts)+1],18))
+ menu_col.add_child(ui_label("%.2f m  •  %s  •  %d bends"%[Route.length(Route.decode(l.route)),"Overhead" if l.layer=="over" else "Floor",l.points.size()],16))
+ menu_col.add_child(btn("Edit route",edit_wire.bind(int(l.id))))
+ menu_col.add_child(btn("Disconnect cable",disconnect_link.bind(l)))
+func edit_wire(id: int):
+ var l=model.link_by_id(id)
+ if l.is_empty():return
+ begin_wire(model.socket_from(l,true));editing_link=id;bends=l.points.duplicate(true);cable_layer=l.layer;manual_route=l.get("manual",false)
+ manual_btn.text="Manual" if manual_route else "Auto";layer_btn.text="Overhead" if cable_layer=="over" else "Floor"
 func disconnect_link(l: Dictionary):
- model.links.erase(l);model.persist();rebuild();close_menu()
+ model.links.erase(l);model.persist();cancel_task();rebuild();close_menu()
 func cancel_task():
- held={};bends=[];placing="";has_point=false
+ held={};bends=[];placing="";has_point=false;editing_link=-1;route_key=""
  if is_instance_valid(task_bar):task_bar.hide()
+ if is_instance_valid(cable_panel):cable_panel.hide()
  if is_instance_valid(task):task.text=""
 func toggle_plan():
  plan=not plan
@@ -305,14 +354,28 @@ func socket_data(hit: Dictionary) -> Dictionary:
  if not b.has_meta("slot"):return {}
  return {"id":int(b.get_meta("id")),"k":str(b.get_meta("k")),"out":bool(b.get_meta("out")),"slot":int(b.get_meta("slot"))}
 func usable(s: Dictionary) -> bool:
- return not held.is_empty() and not s.is_empty() and s.k==held.k and s.out!=held.out and s.id!=held.id and not is_occupied(s)
-func finish(s: Dictionary):
- if not usable(s):feedback="Choose a free compatible socket";feedback_time=2.5;return
- var a=held if held.out else s;var b=s if held.out else held;var pts=bends.duplicate()
+ if held.is_empty() or s.is_empty() or s.k!=held.k or s.out==held.out or s.id==held.id or is_occupied(s):return false
+ if editing_link>=0:return s==model.socket_from(model.link_by_id(editing_link),not held.out)
+ return true
+func quote_wire(s: Dictionary) -> Dictionary:
+ if not usable(s):return {"ok":false,"error":"Choose the matching free socket","route":PackedVector3Array(),"length":0.0,"cost":0.0}
+ var a=held if held.out else s;var b=s if held.out else held;var pts=bends.duplicate(true)
  if not held.out:pts.reverse()
- if model.connect_ports(a.id,b.id,a.k,a.slot,b.slot,pts,-1,cable_layer):
+ return model.prepare_connection(a.id,b.id,a.k,a.slot,b.slot,pts,cable_layer,manual_route,editing_link)
+func finish(s: Dictionary):
+ var q=quote_wire(s)
+ if not q.ok:feedback=q.error;feedback_time=2.5;return
+ var a=held if held.out else s;var b=s if held.out else held;var pts=bends.duplicate(true)
+ if not held.out:pts.reverse()
+ if model.connect_ports(a.id,b.id,a.k,a.slot,b.slot,pts,-1,cable_layer,manual_route,editing_link):
   cancel_task();model.persist();rebuild()
  else:feedback=model.last_error;feedback_time=2.5
+func cable_at(pos: Vector2) -> Dictionary:
+ var hit=ray(pos,16)
+ if hit.is_empty() or (not plan and camera.global_position.distance_to(hit.position)>3.6):return {}
+ var obstruction=ray(pos,1)
+ if not obstruction.is_empty() and camera.global_position.distance_to(obstruction.position)+.025<camera.global_position.distance_to(hit.position):return {}
+ return model.link_by_id(int(hit.collider.get_meta("cable_id",-1)))
 func valid_pos(p: Vector3) -> bool:
  if placing.is_empty():return false
  var s=Facility.TYPES[placing].size;var w:float=s[2] if rotation_index%2 else s[0];var d:float=s[0] if rotation_index%2 else s[2]
@@ -361,10 +424,16 @@ func interact_at(pos: Vector2):
  if not held.is_empty():
   var f=floor_at(pos)
   if not f.is_empty() and bends.size()<48:
-   var point:Vector3=f.p;point.y=2.98 if cable_layer=="over" else .055
-   if Route.usable(point,Route.boxes_for(model.objects,Facility.TYPES),Route.EDGE):bends.append([point.x,point.z]);route_key=""
-   else:feedback="Bend blocked by equipment";feedback_time=2.5
+   var point:Vector3=f.p;point.y=Route.height(held.k,cable_layer)
+   if not Route.usable(point,Route.boxes_for(model.objects,Facility.TYPES),Route.EDGE):feedback="Bend blocked by equipment";feedback_time=2.5;return
+   var proposed=bends+[[point.x,point.z]]
+   var origin=model.object(held.id)
+   var trial=Route.make(model.port_world(origin,held.k,held.out,held.slot),model.normal(origin,held.out),point,Vector3.ZERO,held.k,proposed,cable_layer,Route.boxes_for(model.objects,Facility.TYPES),Route.occupied_runs(model.links,cable_layer,editing_link),manual_route)
+   if trial.is_empty():feedback="No clear route to bend";feedback_time=2.5;return
+   if bends.is_empty() or bends.back()!=proposed.back():bends=proposed;route_key=""
   return
+ var selected=cable_at(pos)
+ if not selected.is_empty():show_link(selected);return
  var body=ray(pos,1)
  if not body.is_empty() and body.collider.has_meta("equipment") and (plan or camera.global_position.distance_to(body.position)<3.6):show_device(int(body.collider.get_meta("equipment")))
 func interact():
@@ -415,7 +484,8 @@ func _process(dt):
  stick.set_meta("value",joy);stick.queue_redraw()
  sim_time+=dt
  clock+=dt;last_preview+=dt;feedback_time=maxf(0,feedback_time-dt)
- rotate_btn.visible=not placing.is_empty();undo_btn.visible=not held.is_empty();layer_btn.visible=not held.is_empty()
+ rotate_btn.visible=not placing.is_empty();undo_btn.visible=not held.is_empty();layer_btn.visible=not held.is_empty();manual_btn.visible=not held.is_empty()
+ cable_panel.visible=not held.is_empty()
  if sim_time>=.25 or sim_cache.is_empty():sim_cache=model.tick();sim_time=0.0
  var s=sim_cache
  if not menu_open and not visual:model.cash+=dt*s.net
@@ -425,7 +495,7 @@ func _process(dt):
  if s.status!=previous_status:rebuild()
  hud.text="$%s"%str(int(model.cash))
  status.text="%d/%d ONLINE   •   $%.1f/s"%[s.online,s.total,s.net]
- action_btn.text=""
+ action_btn.text="" if held.is_empty() else "Lay"
  if last_preview<.12:return
  last_preview=0
  var center=get_viewport().get_visible_rect().size*.5
@@ -436,12 +506,16 @@ func _process(dt):
   aim_name.text=style.resource_name(sock.k)+"  "+str(sock.slot+1)
   aim_detail.text="Connected" if is_occupied(sock) else ("Output" if sock.out else "Input")+" • "+("Tap to connect" if usable(sock) else "Tap to pick up")
   aim_card.show();reticle.modulate=Art.PORT_COLORS[sock.k]
+ elif held.is_empty() and not cable_at(center).is_empty():
+  var l=cable_at(center);aim_name.text=style.resource_name(l.k)+" cable";aim_detail.text="%.2f m • Edit / disconnect"%Route.length(Route.decode(l.route));aim_card.show();reticle.modulate=Art.PORT_COLORS[l.k]
  elif held.is_empty() and not body.is_empty() and body.collider.has_meta("equipment") and (plan or camera.global_position.distance_to(body.position)<3.6):
   var o=model.object(int(body.collider.get_meta("equipment")));aim_name.text=Facility.TYPES[o.type].name;aim_detail.text="Inspect equipment";aim_card.show()
  action_btn.visible=not placing.is_empty() or not held.is_empty() or aim_card.visible
  action_btn.icon=style.icon("check" if not placing.is_empty() or usable(sock) else "plug" if not sock.is_empty() or not held.is_empty() else "hand")
  action_btn.disabled=not placing.is_empty() and (not has_point or not valid_pos(target_point))
- var key=str([held,bends,cable_layer,placing,rotation_index,target_point,has_point,sock, floor_at(center) if not held.is_empty() else {}])
+ if not held.is_empty():action_btn.text="Plug" if usable(sock) else "Lay";action_btn.expand_icon=false
+ else:action_btn.expand_icon=true
+ var key=str([held,bends,cable_layer,manual_route,editing_link,placing,rotation_index,target_point,has_point,sock,floor_at(center) if not held.is_empty() else {},feedback if feedback_time>0 else ""])
  if key==route_key and feedback_time<=0:return
  route_key=key
  for n in preview.get_children():preview.remove_child(n);n.queue_free()
@@ -450,13 +524,23 @@ func _process(dt):
   var start=model.port_world(o,held.k,held.out,held.slot)
   var hit=floor_at(center)
   var end=start;var normal=Vector3.ZERO
+  var points=PackedVector3Array();var price=0.0;var error=""
   if usable(sock):
-   var dst=model.object(sock.id);end=model.port_world(dst,sock.k,sock.out,sock.slot);normal=model.normal(dst,sock.out)
-  elif not hit.is_empty():end=hit.p+Vector3(0,2.98 if cable_layer=="over" else .055,0)
-  elif not bends.is_empty():end=Vector3(bends.back()[0],2.98 if cable_layer=="over" else .055,bends.back()[1])
-  var points=Route.make(start,model.normal(o,held.out),end,normal,held.k,bends,cable_layer,Route.boxes_for(model.objects,Facility.TYPES))
+   var quote=quote_wire(sock);points=quote.route;price=quote.cost;error=quote.error
+  else:
+   if not hit.is_empty():end=hit.p+Vector3(0,Route.height(held.k,cable_layer),0)
+   elif not bends.is_empty():end=Vector3(bends.back()[0],Route.height(held.k,cable_layer),bends.back()[1])
+   points=Route.make(start,model.normal(o,held.out),end,normal,held.k,bends,cable_layer,Route.boxes_for(model.objects,Facility.TYPES),Route.occupied_runs(model.links,cable_layer,editing_link),manual_route)
+   var old=model.link_by_id(editing_link)
+   var previous=Route.length(Route.decode(old.route)) if not old.is_empty() else 0.0
+   price=ceilf(maxf(0,Route.length(points)-previous)*Facility.PRICE[held.k])
+  var distance=Route.length(points)
   if not points.is_empty():art.tube(preview,points,held.k,true)
-  task.text="Route blocked" if points.is_empty() else "%s  %.1f m  •  $%d"%[held.k.capitalize(),Route.length(points),ceilf(Route.length(points)*Facility.PRICE[held.k])]
+  for bend in bends:
+   art.cylinder(preview,Vector3(bend[0],Route.height(held.k,cable_layer)+.012,bend[1]),.045,.018,art.mat(Art.PORT_COLORS[held.k],.05,.45,.9))
+  cable_caption.text="%s  /  %s %02d   ·   %.2f / %.0f m"%[("EDIT" if editing_link>=0 else style.resource_name(held.k).to_upper()),Facility.TYPES[o.type].name,int(o.id),distance,Route.limit(held.k)]
+  cable_meter.max_value=Route.limit(held.k);cable_meter.value=distance;cable_meter.modulate=Art.PORT_COLORS[held.k]
+  task.text=(error if not error.is_empty() else "Route blocked" if points.is_empty() else "Tap to plug  •  $%d"%price if usable(sock) else "%d bends  •  $%d"%[bends.size(),price])
   if feedback_time>0:task.text=feedback
  elif not placing.is_empty():
   task.text="Tap floor • "+Facility.TYPES[placing].name+" • $"+str(Facility.TYPES[placing].cost)
@@ -503,5 +587,7 @@ func capture_visuals():
  passed=(await capture_frame("04-catalog")) and passed
  close_menu();show_device(5)
  passed=(await capture_frame("05-ports")) and passed
+ close_menu();begin_wire({"id":5,"k":"power","out":true,"slot":6});bends=[[-.8,1.0],[.5,1.0]]
+ passed=(await capture_frame("06-wiring")) and passed
  if not passed:get_tree().quit(19);return
  print("RACKROOM VISUAL CAPTURE PASS");get_tree().quit()

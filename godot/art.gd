@@ -200,14 +200,17 @@ func device(parent: Node3D,o: Dictionary,model,online: bool,physical: bool=true)
  return n
 func port_world(o: Dictionary,k: String,out: bool,slot: int,model) -> Vector3:
  return model.port_world(o,k,out,slot)
-func tube(parent: Node3D,points: PackedVector3Array,k: String,preview: bool=false) -> MeshInstance3D:
+func tube(parent: Node3D,points: PackedVector3Array,k: String,preview: bool=false,id: int=-1) -> MeshInstance3D:
  var st=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
  var rings: Array=[];var normals: Array=[]
  var radius=Route.radius(k)
+ var prior_u=Vector3.ZERO
  for i in range(points.size()):
   var t=(points[mini(i+1,points.size()-1)]-points[maxi(0,i-1)]).normalized()
   if t.length_squared()<.001:t=Vector3.FORWARD
-  var u=t.cross(Vector3.RIGHT if absf(t.y)>.95 else Vector3.UP).normalized();var v=t.cross(u).normalized()
+  var u=prior_u-t*prior_u.dot(t)
+  if u.length_squared()<.001:u=t.cross(Vector3.RIGHT if absf(t.y)>.95 else Vector3.UP)
+  u=u.normalized();prior_u=u;var v=t.cross(u).normalized()
   var ring=[];var nr=[]
   for j in range(12):
    var a=j*TAU/12.0;var normal=u*cos(a)+v*sin(a);ring.append(points[i]+normal*radius);nr.append(normal)
@@ -219,6 +222,14 @@ func tube(parent: Node3D,points: PackedVector3Array,k: String,preview: bool=fals
     st.set_normal(normals[idx[0]][idx[1]]);st.add_vertex(rings[idx[0]][idx[1]])
  var n=MeshInstance3D.new()
  if points.size()>=2:n.mesh=st.commit()
- var m=mat(Color("#83f6ac") if preview else CABLE_COLORS[k],.06,.42,.3 if preview else 0.0)
+ var m=mat(PORT_COLORS[k].lightened(.25) if preview else CABLE_COLORS[k],.06,.52,.42 if preview else 0.0)
  m.cull_mode=BaseMaterial3D.CULL_DISABLED
- n.material_override=m;parent.add_child(n);return n
+ n.material_override=m;parent.add_child(n)
+ if id>=0 and not preview:
+  var body=StaticBody3D.new();body.collision_layer=16;body.collision_mask=0;body.set_meta("cable_id",id);parent.add_child(body)
+  for i in range(1,points.size()):
+   var aa=points[i-1];var bb=points[i];var delta=bb-aa
+   if delta.length()<.015:continue
+   var shape=CollisionShape3D.new();var cap=CapsuleShape3D.new();cap.radius=radius+.015;cap.height=delta.length()+cap.radius*2;shape.shape=cap
+   body.add_child(shape);shape.position=(aa+bb)*.5;shape.quaternion=Quaternion(Vector3.UP,delta.normalized())
+ return n

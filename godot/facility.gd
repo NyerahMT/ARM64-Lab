@@ -40,6 +40,7 @@ var objects: Array = []
 var links: Array = []
 var next_id: int = 20
 var last_error=""
+var next_link_id=1
 func object(id: int) -> Dictionary:
  for o in objects:
   if int(o.id)==id: return o
@@ -82,10 +83,22 @@ func normal(o: Dictionary,out: bool) -> Vector3:
  return Vector3(0,0,z).rotated(Vector3.UP,-int(o.rot)*PI/2).snapped(Vector3.ONE*.001)
 func port_world(o: Dictionary,k: String,out: bool,slot: int) -> Vector3:
  return Vector3(o.x,0,o.z)+port_local(o,k,out,slot).rotated(Vector3.UP,-int(o.rot)*PI/2)+normal(o,out)*.10
-func route(a: int,b: int,k: String,fs: int,ts: int,points: Array,layer: String="floor") -> PackedVector3Array:
+func route(a: int,b: int,k: String,fs: int,ts: int,points: Array,layer: String="floor",manual: bool=false,skip: int=-1) -> PackedVector3Array:
  var x=object(a);var y=object(b)
  if x.is_empty() or y.is_empty():return PackedVector3Array()
- return Route.make(port_world(x,k,true,fs),normal(x,true),port_world(y,k,false,ts),normal(y,false),k,points,layer,Route.boxes_for(objects,TYPES))
+ return Route.make(port_world(x,k,true,fs),normal(x,true),port_world(y,k,false,ts),normal(y,false),k,points,layer,Route.boxes_for(objects,TYPES),Route.occupied_runs(links,layer,skip),manual)
+func link_by_id(id: int) -> Dictionary:
+ for l in links:
+  if int(l.get("id",-1))==id:return l
+ return {}
+func port_link(s: Dictionary,skip: int=-1) -> Dictionary:
+ if s.is_empty():return {}
+ for l in links:
+  if int(l.get("id",-2))==skip or l.k!=s.k:continue
+  if (s.out and int(l.from)==s.id and int(l.fs)==s.slot) or (not s.out and int(l.to)==s.id and int(l.ts)==s.slot):return l
+ return {}
+func socket_from(l: Dictionary,out: bool) -> Dictionary:
+ return {"id":int(l.from if out else l.to),"k":l.k,"out":out,"slot":int(l.fs if out else l.ts)}
 func cable_clear_for(o: Dictionary) -> bool:
  var box=Route.bounds(o,TYPES)
  for l in links:
@@ -113,22 +126,38 @@ func path(k: String,a: int,b: int) -> Array:
     seen[int(l.to)]=true
     queue.append(p+[int(l.to)])
  return []
-func connect_ports(a: int,b: int,k: String,fs: int,ts: int,points: Array,fee: float=0.0,layer: String="floor") -> bool:
- last_error="Socket occupied or incompatible"
- if a==b or fs<0 or ts<0 or fs>=slots(object(a),k,true) or ts>=slots(object(b),k,false): return false
- if not path(k,b,a).is_empty(): return false
+func prepare_connection(a: int,b: int,k: String,fs: int,ts: int,points: Array,layer: String="floor",manual: bool=false,edit: int=-1) -> Dictionary:
+ var result={"ok":false,"error":"Socket occupied or incompatible","route":PackedVector3Array(),"length":0.0,"cost":0.0}
+ if not KINDS.has(k) or not layer in ["floor","over"] or a==b or fs<0 or ts<0 or fs>=slots(object(a),k,true) or ts>=slots(object(b),k,false):return result
+ if not path(k,b,a).is_empty():result.error="Connection creates a loop";return result
  for l in links:
-  if l.k==k and ((int(l.from)==a and int(l.fs)==fs) or (int(l.to)==b and int(l.ts)==ts)): return false
-  if l.k==k and int(l.from)==a and int(l.to)==b: return false
- var routed=route(a,b,k,fs,ts,points,layer)
- if routed.is_empty():
-  last_error="Blocked cable route — clear the bend or use overhead"
-  return false
- var amount=ceilf(Route.length(routed)*PRICE[k]) if fee<0 else fee
+  if int(l.get("id",-2))==edit:continue
+  if l.k==k and ((int(l.from)==a and int(l.fs)==fs) or (int(l.to)==b and int(l.ts)==ts)):return result
+  if l.k==k and int(l.from)==a and int(l.to)==b:result.error="Devices already connected";return result
+ var old=link_by_id(edit)
+ if edit>=0 and (old.is_empty() or int(old.from)!=a or int(old.to)!=b or old.k!=k or int(old.fs)!=fs or int(old.ts)!=ts):
+  result.error="Cable edit cannot change endpoints";return result
+ var routed=route(a,b,k,fs,ts,points,layer,manual,edit)
+ if routed.is_empty():result.error="Route blocked or cable length exceeded";return result
+ var distance=Route.length(routed)
+ var prior=Route.length(Route.decode(old.route)) if not old.is_empty() else 0.0
+ result.route=routed;result.length=distance;result.cost=ceilf(maxf(0,distance-prior)*PRICE[k]);result.error=""
+ result.ok=true
+ return result
+func connect_ports(a: int,b: int,k: String,fs: int,ts: int,points: Array,fee: float=0.0,layer: String="floor",manual: bool=false,edit: int=-1) -> bool:
+ var candidate=prepare_connection(a,b,k,fs,ts,points,layer,manual,edit)
+ last_error=candidate.error
+ if not candidate.ok:return false
+ var amount=float(candidate.cost) if fee<0 else fee
  if cash<amount:last_error="Insufficient funds";return false
- links.append({"from":a,"to":b,"k":k,"fs":fs,"ts":ts,"points":points,"route":Route.encode(routed),"layer":layer})
- cash-=amount
- last_error=""
+ var record={"id":next_link_id if edit<0 else edit,"from":a,"to":b,"k":k,"fs":fs,"ts":ts,"points":points.duplicate(true),"route":Route.encode(candidate.route),"layer":layer,"manual":manual,"length":candidate.length}
+ if edit>=0:
+  var old=link_by_id(edit);var ix=links.find(old)
+  if ix<0:last_error="Cable no longer exists";return false
+  links[ix]=record
+ else:
+  next_link_id+=1;links.append(record)
+ cash-=amount;last_error=""
  return true
 func seed_link(a: int,b: int,k: String,points: Array=[]):
  var fs=free_slot(a,k,true);var ts=free_slot(b,k,false)
@@ -136,7 +165,7 @@ func seed_link(a: int,b: int,k: String,points: Array=[]):
   if not connect_ports(a,b,k,fs,ts,[]):
    if not connect_ports(a,b,k,fs,ts,[],0,"over"):push_warning("Seed route blocked "+str(a)+" "+str(b)+" "+k)
 func reset():
- cash=8500;objects.clear();links.clear();next_id=20
+ cash=8500;objects.clear();links.clear();next_id=20;next_link_id=1
  add(1,"utility",-4.9,-4.15);add(2,"isp",4.9,-4.15);add(3,"drain",-4.95,4.0,2)
  add(4,"ups",-4.8,-1.65);add(5,"pdu",-1.75,.35);add(6,"switch",1.75,.35)
  add(7,"chiller",-4.65,1.9)
@@ -209,7 +238,7 @@ func tick() -> Dictionary:
  return {"online":online,"total":total,"kw":kw,"gb":gb,"heat":heat,"water":water,"net":maxf(0,gross-kw*.045-water*.02),"status":status,"reason":reason,"load":load}
 func persist():
  var f=FileAccess.open("user://facility.json",FileAccess.WRITE)
- if f: f.store_string(JSON.stringify({"cash":cash,"objects":objects,"links":links,"next_id":next_id}))
+ if f: f.store_string(JSON.stringify({"schema":2,"cash":cash,"objects":objects,"links":links,"next_id":next_id,"next_link_id":next_link_id}))
 func restore() -> bool:
  if not FileAccess.file_exists("user://facility.json"): return false
  var f=FileAccess.open("user://facility.json",FileAccess.READ)
@@ -218,9 +247,21 @@ func restore() -> bool:
  cash=float(d.cash); objects=d.objects; links=d.links; next_id=int(d.next_id)
  for o in objects:
   o.id=int(o.id); o.rot=int(o.rot)
- var prior=links.duplicate();links=[]
+ var prior=links.duplicate();links=[];next_link_id=1
  for l in prior:
   var a=int(l.from);var b=int(l.to);var fs=int(l.fs);var ts=int(l.ts);var layer=str(l.get("layer","floor"))
-  if not connect_ports(a,b,l.k,fs,ts,l.get("points",[]),0,layer):
+  var manual=bool(l.get("manual",false))
+  var x=object(a);var y=object(b)
+  if x.is_empty() or y.is_empty() or fs<0 or ts<0 or fs>=slots(x,l.k,true) or ts>=slots(y,l.k,false):continue
+  var pts=Route.decode(l.get("route",[]))
+  # Preserve the exact installed route rather than auto-rerouting on every launch.
+  if pts.size()>=2 and pts[0].distance_to(port_world(x,l.k,true,fs))<.005 and pts[pts.size()-1].distance_to(port_world(y,l.k,false,ts))<.005 and Route.validate(pts,Route.boxes_for(objects,TYPES),l.k) and Route.length(pts)<=Route.limit(l.k):
+   if port_link({"id":a,"k":l.k,"out":true,"slot":fs}).is_empty() and port_link({"id":b,"k":l.k,"out":false,"slot":ts}).is_empty() and path(l.k,b,a).is_empty():
+    var id=int(l.get("id",next_link_id))
+    if id<1 or not link_by_id(id).is_empty():id=next_link_id
+    l.id=id;l.from=a;l.to=b;l.fs=fs;l.ts=ts;l.length=Route.length(pts);l.manual=manual
+    next_link_id=maxi(next_link_id,id+1);links.append(l);continue
+  if not connect_ports(a,b,l.k,fs,ts,l.get("points",[]),0,layer,manual):
    if not connect_ports(a,b,l.k,fs,ts,[],0,layer):connect_ports(a,b,l.k,fs,ts,[],0,"over")
+ next_link_id=maxi(next_link_id,int(d.get("next_link_id",1)))
  return true
