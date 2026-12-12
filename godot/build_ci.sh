@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+VERSION=4.5.1
+BASE="https://github.com/godotengine/godot-builds/releases/download/$VERSION-stable"
+TOOLS="$HOME/.rackroom-godot-$VERSION"
+TEMPLATES="$HOME/Library/Application Support/Godot/export_templates/$VERSION.stable"
+OUT="$RUNNER_TEMP/rackroom-native-output"
+mkdir -p "$TOOLS" "$TEMPLATES" "$OUT"
+echo "::group::Apple toolchain"
+uname -m
+xcodebuild -version
+xcrun --sdk iphoneos --show-sdk-version
+echo "::endgroup::"
+if [ ! -x "$TOOLS/Godot.app/Contents/MacOS/Godot" ]; then
+ curl --fail --location --retry 3 "$BASE/Godot_v$VERSION-stable_macos.universal.zip" -o "$RUNNER_TEMP/godot-editor.zip"
+ ditto -x -k "$RUNNER_TEMP/godot-editor.zip" "$TOOLS"
+ rm "$RUNNER_TEMP/godot-editor.zip"
+fi
+GODOT="$TOOLS/Godot.app/Contents/MacOS/Godot"
+"$GODOT" --version
+if [ ! -s "$TEMPLATES/ios.zip" ]; then
+ curl --fail --location --retry 3 "$BASE/Godot_v$VERSION-stable_export_templates.tpz" -o "$RUNNER_TEMP/templates.tpz"
+ python3 - "$RUNNER_TEMP/templates.tpz" "$TEMPLATES" <<'PY'
+import pathlib, zipfile, sys, shutil
+dest=pathlib.Path(sys.argv[2])
+with zipfile.ZipFile(sys.argv[1]) as z:
+    entry=next(n for n in z.namelist() if n.endswith("/ios.zip"))
+    with z.open(entry) as f,(dest/"ios.zip").open("wb") as out:shutil.copyfileobj(f,out)
+assert (dest/"ios.zip").stat().st_size>1000000
+PY
+ rm "$RUNNER_TEMP/templates.tpz"
+fi
+echo "::group::Godot import and scene validation"
+"$GODOT" --headless --path "$ROOT" --editor --import --quit 2>&1 | tee "$OUT/import.log"
+"$GODOT" --headless --path "$ROOT" --quit-after 300 -- --smoke 2>&1 | tee "$OUT/smoke.log"
+grep -F "GODOT NATIVE SMOKE PASS" "$OUT/smoke.log"
+if grep -E 'SCRIPT ERROR|Parse Error' "$OUT/import.log" "$OUT/smoke.log"; then exit 1; fi
+echo "::endgroup::"
+echo "::group::Export native Xcode project"
+# Placeholder team ID is only for generating the project. No Apple identity is used.
+"$GODOT" --headless --path "$ROOT" --export-release iOS "$OUT/Rackroom.ipa" 2>&1 | tee "$OUT/export.log"
+test -d "$OUT/Rackroom.xcodeproj"
+xcodebuild -project "$OUT/Rackroom.xcodeproj" -list
+echo "::endgroup::"
+echo "::group::Compile unsigned iPhoneOS application"
+xcodebuild -project "$OUT/Rackroom.xcodeproj" -scheme Rackroom -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$OUT/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" IPHONEOS_DEPLOYMENT_TARGET=16.0 TARGETED_DEVICE_FAMILY="1,2" build 2>&1 | tee "$OUT/xcode.log"
+APP="$OUT/DerivedData/Build/Products/Release-iphoneos/Rackroom.app"
+test -f "$APP/Info.plist"
+EXE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")"
+lipo -verify_arch arm64 "$APP/$EXE"
+xcrun vtool -show-build "$APP/$EXE"
+find "$APP" -name '*.pck' -print | grep .
+mkdir -p "$OUT/package/Payload"
+ditto "$APP" "$OUT/package/Payload/Rackroom.app"
+(cd "$OUT/package" && zip -qry "$OUT/Rackroom-native-unsigned.ipa" Payload)
+unzip -tq "$OUT/Rackroom-native-unsigned.ipa"
+shasum -a 256 "$OUT/Rackroom-native-unsigned.ipa" | tee "$OUT/SHA256.txt"
+echo "NATIVE IPA PASS"
+echo "::endgroup::"

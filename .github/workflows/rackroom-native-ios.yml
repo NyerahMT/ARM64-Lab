@@ -1,0 +1,45 @@
+name: Rackroom native iOS IPA
+on:
+  push:
+    branches: [rackroom-native-ios]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rackroom-native-ios
+  cancel-in-progress: true
+jobs:
+  device-ipa:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cache official Godot editor and iOS template
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/.rackroom-godot-4.5.1
+            ~/Library/Application Support/Godot/export_templates/4.5.1.stable/ios.zip
+          key: rackroom-godot-ios-4.5.1-macos-arm64-v1
+      - name: Godot native export and unsigned Xcode device build
+        run: bash godot/build_ci.sh
+      - name: Upload actual IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rackroom-native-iOS-unsigned
+          path: |
+            ${{ runner.temp }}/rackroom-native-output/Rackroom-native-unsigned.ipa
+            ${{ runner.temp }}/rackroom-native-output/SHA256.txt
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload build diagnostics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rackroom-native-diagnostics
+          path: ${{ runner.temp }}/rackroom-native-output/*.log
+          retention-days: 3

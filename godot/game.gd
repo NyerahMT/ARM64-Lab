@@ -1,0 +1,335 @@
+extends Node3D
+const Facility=preload("res://facility.gd")
+const Art=preload("res://art.gd")
+var model=Facility.new()
+var art=Art.new()
+var gear: Node3D
+var wiring: Node3D
+var preview: Node3D
+var player: CharacterBody3D
+var camera: Camera3D
+var plan=false
+var yaw=0.0
+var pitch=-.16
+var ui: CanvasLayer
+var root: Control
+var hud: Label
+var status: Label
+var action_btn: Button
+var task: Label
+var task_bar: HBoxContainer
+var menu: PanelContainer
+var menu_col: VBoxContainer
+var menu_open=false
+var held={}
+var bends: Array=[]
+var placing=""
+var rotation_index=0
+var target_point=Vector3.ZERO
+var has_point=false
+var joy=Vector2.ZERO
+var joy_touch=-1
+var look_touch=-1
+var touch_start=Vector2.ZERO
+var drag=false
+var clock=0.0
+var last_preview=0.0
+var previous_status={}
+var preview_mesh: MeshInstance3D
+var smoke=false
+var target_hit={}
+func _ready():
+ smoke="--smoke" in OS.get_cmdline_user_args()
+ model.reset()
+ if not smoke:model.restore()
+ make_room()
+ make_player()
+ rebuild()
+ make_ui()
+ if smoke:
+  var s=model.tick()
+  if s.online!=2 or s.total!=4:
+   push_error("STARTER FAILED");get_tree().quit(1);return
+  var a=model.object(9);var m=model.object(12)
+  if not model.connect_ports(12,9,"supply",model.free_slot(12,"supply",true),0,[]):
+   push_error("CONNECT FAILED");get_tree().quit(2);return
+  if model.tick().online!=2:
+   push_error("RETURN GATE FAILED");get_tree().quit(3);return
+  if not model.connect_ports(9,13,"return",0,model.free_slot(13,"return",false),[]):
+   push_error("RETURN CONNECTION FAILED");get_tree().quit(4);return
+  if model.tick().online!=3:
+   push_error("SIM FAILED");get_tree().quit(5);return
+  rebuild()
+  await get_tree().process_frame
+  print("GODOT NATIVE SMOKE PASS: scene, meshes, UI, physical sockets, starter, closed cooling loop")
+  get_tree().quit()
+func make_room():
+ var env=WorldEnvironment.new();var e=Environment.new()
+ e.background_mode=Environment.BG_COLOR;e.background_color=Color("#bbc9d1")
+ e.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR;e.ambient_light_color=Color("#c3d4e4");e.ambient_light_energy=.65
+ e.tonemap_mode=Environment.TONE_MAPPER_FILMIC;env.environment=e;add_child(env)
+ var room=Node3D.new();add_child(room)
+ var slate=art.mat(Color("#3f4b59"),.1,.78);var grout=art.mat(Color("#26323d"),0,.8)
+ var white=art.mat(Color("#d3dce1"),.15,.65);var dark=art.mat(Color("#1b2937"),.3,.48)
+ var steel=art.mat(Color("#73858c"),.6,.43);var lightmat=art.mat(Color("#d4f6ff"),.05,.3,2.0)
+ var cyan=art.mat(Color("#54d8ed"),.1,.4,1.2);var amber=art.mat(Color("#c59c38"),.05,.7)
+ art.box(room,Vector3(0,-.10,0),Vector3(12,.18,10),grout)
+ for x in range(12):
+  for z in range(10):
+   art.box(room,Vector3(x-5.5,-.017,z-4.5),Vector3(.986,.03,.986),slate)
+ art.collision(room,Vector3(0,-.1,0),Vector3(12,.2,10),4)
+ for side in [-1,1]:
+  art.box(room,Vector3(side*6,1.8,0),Vector3(.18,3.6,10),white)
+  art.box(room,Vector3(0,1.8,side*5),Vector3(12,3.6,.18),white)
+  art.collision(room,Vector3(side*6,1.8,0),Vector3(.18,3.6,10),1)
+  art.collision(room,Vector3(0,1.8,side*5),Vector3(12,3.6,.18),1)
+  art.box(room,Vector3(side*5.86,.17,0),Vector3(.09,.25,10),dark)
+  art.box(room,Vector3(0,.17,side*4.86),Vector3(12,.25,.09),dark)
+  for i in range(-4,5,2):
+   art.box(room,Vector3(side*5.88,1.8,i),Vector3(.04,3.6,.025),steel)
+   art.box(room,Vector3(i,1.8,side*4.88),Vector3(.025,3.6,.04),steel)
+  for i in [-3.3,3.3]:art.box(room,Vector3(i,1.8,side*4.84),Vector3(.035,3.3,.04),cyan)
+ art.box(room,Vector3(0,1.9,-4.85),Vector3(4.5,2.7,.08),dark)
+ art.text3(room,Vector3(0,2.88,-4.79),"RACKROOM   /   FACILITY 01",.15,Color("#c3e5ec"))
+ art.box(room,Vector3(0,1.75,-4.76),Vector3(2.3,1.04,.07),art.mat(Color("#0b1825"),.1,.25))
+ art.text3(room,Vector3(0,2.08,-4.71),"FACILITY OPERATIONS",.11,Color("#59d6e9"))
+ art.text3(room,Vector3(0,1.72,-4.71),"POWER   /   COOLING   /   NETWORK",.085,Color("#aec9d0"))
+ for i in range(8):
+  art.box(room,Vector3(-.82+i*.23,1.45,-4.70),Vector3(.15,.15,.018),cyan if i<5 else steel)
+ for x in [-3.5,3.5]:
+  art.box(room,Vector3(x,.007,0),Vector3(.035,.008,7.5),amber)
+ for x in [-4.0,0.0,4.0]:
+  for z in [-3.0,2.0]:
+   art.box(room,Vector3(x,3.50,z),Vector3(1.8,.07,.42),steel)
+   art.box(room,Vector3(x,3.45,z),Vector3(1.65,.035,.34),lightmat)
+   var l=OmniLight3D.new();l.light_color=Color("#d6f2ff");l.light_energy=2.1;l.omni_range=6.0;l.shadow_enabled=(x==0.0)
+   room.add_child(l);l.position=Vector3(x,3.3,z)
+ # Open roof keeps plan construction usable. The fixtures cast real native-engine shadows.
+ var key=DirectionalLight3D.new();key.rotation_degrees=Vector3(-65,-30,0);key.light_energy=.72;key.shadow_enabled=true;add_child(key)
+func make_player():
+ player=CharacterBody3D.new();player.collision_layer=8;player.collision_mask=1;add_child(player);player.position=Vector3(0,0,3.4)
+ var sh=CollisionShape3D.new();var cap=CapsuleShape3D.new();cap.radius=.22;cap.height=1.6;sh.shape=cap;player.add_child(sh);sh.position.y=.82
+ camera=Camera3D.new();player.add_child(camera);camera.position.y=1.64;camera.fov=72;camera.current=true
+ camera.rotation.x=pitch
+func rebuild():
+ for n in [gear,wiring,preview]:
+  if is_instance_valid(n):remove_child(n);n.queue_free()
+ gear=Node3D.new();wiring=Node3D.new();preview=Node3D.new();add_child(gear);add_child(wiring);add_child(preview)
+ var s=model.tick();previous_status=s.status
+ for o in model.objects:art.device(gear,o,model,s.status.get(int(o.id),false))
+ for l in model.links:
+  var a=art.port_world(model.object(int(l.from)),l.k,true,int(l.fs),model)
+  var b=art.port_world(model.object(int(l.to)),l.k,false,int(l.ts),model)
+  art.tube(wiring,art.route_points(a,b,l.k,l.points),l.k)
+func ui_label(text: String,sz: int=19) -> Label:
+ var l=Label.new();l.text=text;l.add_theme_font_size_override("font_size",sz);l.add_theme_color_override("font_color",Color("#edf7fa"));return l
+func btn(text: String,cb: Callable) -> Button:
+ var b=Button.new();b.text=text;b.custom_minimum_size=Vector2(104,48);b.focus_mode=Control.FOCUS_NONE;b.pressed.connect(cb);return b
+func make_ui():
+ ui=CanvasLayer.new();add_child(ui);root=Control.new();ui.add_child(root);root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);root.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ var theme=Theme.new();theme.default_font_size=18
+ for k in ["normal","hover","pressed","disabled"]:
+  var style=StyleBoxFlat.new();style.bg_color=Color("#152632e8") if k=="normal" else Color("#31606be8") if k!="disabled" else Color("#19232b88")
+  style.set_corner_radius_all(8);style.set_border_width_all(1);style.border_color=Color("#587883")
+  style.content_margin_left=14;style.content_margin_right=14;style.content_margin_top=8;style.content_margin_bottom=8
+  theme.set_stylebox(k,"Button",style)
+ root.theme=theme
+ var top=HBoxContainer.new();root.add_child(top);top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE);top.offset_left=36;top.offset_right=-36;top.offset_top=15;top.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ var wallet=VBoxContainer.new();top.add_child(wallet);wallet.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ hud=ui_label("$6,500",30);wallet.add_child(hud);status=ui_label("FACILITY 01",15);wallet.add_child(status)
+ var stretch=Control.new();stretch.size_flags_horizontal=Control.SIZE_EXPAND_FILL;stretch.mouse_filter=Control.MOUSE_FILTER_IGNORE;top.add_child(stretch)
+ top.add_child(btn("▦  Build",show_catalog));top.add_child(btn("⌖  View",toggle_plan));top.add_child(btn("☰",show_menu))
+ var center=ui_label("·",29);root.add_child(center);center.set_anchors_and_offsets_preset(Control.PRESET_CENTER);center.offset_left=-6;center.offset_top=-18;center.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ action_btn=btn("Interact",interact);root.add_child(action_btn);action_btn.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT);action_btn.offset_left=-186;action_btn.offset_top=-100;action_btn.offset_right=-35;action_btn.offset_bottom=-32
+ task=ui_label("",17);root.add_child(task);task.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);task.offset_left=-240;task.offset_right=240;task.offset_top=-103;task.offset_bottom=-72;task.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;task.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ task_bar=HBoxContainer.new();root.add_child(task_bar);task_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);task_bar.offset_left=-210;task_bar.offset_right=210;task_bar.offset_top=-65;task_bar.offset_bottom=-18;task_bar.alignment=BoxContainer.ALIGNMENT_CENTER;task_bar.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ task_bar.add_child(btn("Rotate",func():rotation_index=(rotation_index+1)%4))
+ task_bar.add_child(btn("Undo",func():if not bends.is_empty():bends.pop_back()))
+ task_bar.add_child(btn("Cancel",cancel_task));task_bar.hide()
+ var stick=TextureRect.new();var img=Image.create(128,128,false,Image.FORMAT_RGBA8)
+ for x in range(128):
+  for y in range(128):
+   var d=Vector2(x-64,y-64).length()
+   if d<61:img.set_pixel(x,y,Color(.67,.83,.88,.20 if d<58 else .65))
+ stick.texture=ImageTexture.create_from_image(img);root.add_child(stick);stick.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);stick.offset_left=36;stick.offset_top=-170;stick.offset_right=164;stick.offset_bottom=-42;stick.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ menu=PanelContainer.new();root.add_child(menu);menu.set_anchors_and_offsets_preset(Control.PRESET_CENTER);menu.offset_left=-330;menu.offset_right=330;menu.offset_top=-235;menu.offset_bottom=235
+ var panel_style=StyleBoxFlat.new();panel_style.bg_color=Color("#10202bf5");panel_style.set_corner_radius_all(14);panel_style.set_border_width_all(1);panel_style.border_color=Color("#587d87")
+ panel_style.content_margin_left=18;panel_style.content_margin_right=18;panel_style.content_margin_top=12;panel_style.content_margin_bottom=12;menu.add_theme_stylebox_override("panel",panel_style)
+ var scroll=ScrollContainer.new();menu.add_child(scroll);scroll.custom_minimum_size=Vector2(610,410);scroll.horizontal_scroll_mode=ScrollContainer.SCROLL_MODE_DISABLED
+ menu_col=VBoxContainer.new();scroll.add_child(menu_col);menu_col.size_flags_horizontal=Control.SIZE_EXPAND_FILL;menu.hide()
+func clear_menu(title: String):
+ for n in menu_col.get_children():menu_col.remove_child(n);n.queue_free()
+ menu_col.add_child(ui_label(title,27));menu_col.add_child(btn("Close",close_menu));menu.show();menu_open=true;joy=Vector2.ZERO
+func close_menu():
+ menu.hide();menu_open=false
+func show_catalog():
+ clear_menu("Equipment catalog")
+ for k in Facility.TYPES:
+  var f=Facility.TYPES[k]
+  if f.cost==0:continue
+  var b=btn("%s    •    $%d"%[f.name,f.cost],choose_equipment.bind(k));menu_col.add_child(b);b.disabled=model.cash<f.cost
+func choose_equipment(k: String):
+ cancel_task();placing=k;rotation_index=0;close_menu();task_bar.show()
+ if not plan:toggle_plan()
+func show_menu():
+ clear_menu("Facility operations")
+ var s=model.tick();menu_col.add_child(ui_label("%d / %d racks online   •   %d kW   •   %d Gb/s"%[s.online,s.total,s.kw,s.gb]))
+ menu_col.add_child(btn("Save facility",func():model.persist();close_menu()))
+ menu_col.add_child(btn("Start new commissioned facility",confirm_reset))
+func confirm_reset():
+ clear_menu("Replace current layout?")
+ menu_col.add_child(btn("Reset facility",func():model.reset();model.persist();cancel_task();rebuild();close_menu()))
+func show_device(id: int):
+ var o=model.object(id)
+ if o.is_empty():return
+ clear_menu(Facility.TYPES[o.type].name+"   /   %02d"%id)
+ for out in [false,true]:
+  for k in Facility.TYPES[o.type].get("out" if out else "in",[]):
+   for slot in range(model.slots(o,k,out)):
+    var b=btn("%s  %s  %02d"%[k.capitalize(),"OUT" if out else "IN",slot+1],grab.bind({"id":id,"k":k,"out":out,"slot":slot}));menu_col.add_child(b)
+func grab(s: Dictionary):
+ var id=int(s.id);var k:String=s.k;var out:bool=s.out;var slot=int(s.slot)
+ for l in model.links:
+  if l.k==k and ((out and int(l.from)==id and int(l.fs)==slot) or (not out and int(l.to)==id and int(l.ts)==slot)):
+   clear_menu("Connected "+k+" socket")
+   menu_col.add_child(btn("Disconnect",disconnect_link.bind(l)));return
+ held=s.duplicate();bends=[];placing="";close_menu();task_bar.show()
+func disconnect_link(l: Dictionary):
+ model.links.erase(l);model.persist();rebuild();close_menu()
+func cancel_task():
+ held={};bends=[];placing="";has_point=false
+ if is_instance_valid(task_bar):task_bar.hide()
+ if is_instance_valid(task):task.text=""
+func toggle_plan():
+ plan=not plan
+ if plan:
+  camera.position=Vector3(0,11.8,1.6);camera.rotation=Vector3(-1.40,0,0)
+ else:
+  camera.position=Vector3(0,1.64,0);camera.rotation=Vector3(pitch,0,0)
+  player.rotation.y=yaw
+func ray(pos: Vector2,mask: int) -> Dictionary:
+ var origin=camera.project_ray_origin(pos);var dir=camera.project_ray_normal(pos);var q=PhysicsRayQueryParameters3D.create(origin,origin+dir*35,mask);q.exclude=[player.get_rid()]
+ return get_world_3d().direct_space_state.intersect_ray(q)
+func floor_at(pos: Vector2) -> Dictionary:
+ var hit=ray(pos,4)
+ if hit.is_empty():return {}
+ var p:Vector3=hit.position
+ return {"p":Vector3(snappedf(p.x,.25),0,snappedf(p.z,.25))}
+func socket_data(hit: Dictionary) -> Dictionary:
+ if hit.is_empty():return {}
+ var b=hit.collider
+ if not b.has_meta("slot"):return {}
+ return {"id":int(b.get_meta("id")),"k":str(b.get_meta("k")),"out":bool(b.get_meta("out")),"slot":int(b.get_meta("slot"))}
+func usable(s: Dictionary) -> bool:
+ return not held.is_empty() and not s.is_empty() and s.k==held.k and s.out!=held.out and s.id!=held.id
+func finish(s: Dictionary):
+ if not usable(s):return
+ var a=held if held.out else s;var b=s if held.out else held;var pts=bends.duplicate()
+ if not held.out:pts.reverse()
+ var start=art.port_world(model.object(a.id),a.k,true,a.slot,model);var end=art.port_world(model.object(b.id),b.k,false,b.slot,model)
+ var path=art.route_points(start,end,a.k,pts);var length=0.0
+ for i in range(1,path.size()):length+=path[i-1].distance_to(path[i])
+ if model.connect_ports(a.id,b.id,a.k,a.slot,b.slot,pts,ceilf(length*Facility.PRICE[a.k])):
+  cancel_task();model.persist();rebuild()
+ else:task.text="Socket unavailable or insufficient funds"
+func valid_pos(p: Vector3) -> bool:
+ if placing.is_empty():return false
+ var s=Facility.TYPES[placing].size;var w:float=s[2] if rotation_index%2 else s[0];var d:float=s[0] if rotation_index%2 else s[2]
+ if absf(p.x)+w/2>5.8 or absf(p.z)+d/2>4.8:return false
+ for o in model.objects:
+  var q=Facility.TYPES[o.type].size;var ow:float=q[2] if int(o.rot)%2 else q[0];var od:float=q[0] if int(o.rot)%2 else q[2]
+  if absf(p.x-o.x)<(w+ow)/2+.06 and absf(p.z-o.z)<(d+od)/2+.06:return false
+ return true
+func place():
+ if not has_point or not valid_pos(target_point):return
+ var cost=Facility.TYPES[placing].cost
+ if model.cash<cost:return
+ model.add(model.next_id,placing,target_point.x,target_point.z,rotation_index);model.next_id+=1;model.cash-=cost;cancel_task();model.persist();rebuild()
+func interact_at(pos: Vector2):
+ if menu_open:return
+ if not placing.is_empty():
+  var f=floor_at(pos)
+  if not f.is_empty():target_point=f.p;has_point=true
+  return
+ var hit=ray(pos,2);var body=ray(pos,1)
+ if not hit.is_empty() and not body.is_empty() and camera.global_position.distance_to(body.position)+.18<camera.global_position.distance_to(hit.position):hit={}
+ var s=socket_data(hit)
+ if not s.is_empty():
+  if held.is_empty():grab(s)
+  elif usable(s):finish(s)
+  return
+ if not held.is_empty():
+  var f=floor_at(pos)
+  if not f.is_empty() and bends.size()<48:bends.append([f.p.x,f.p.z])
+  return
+ if not body.is_empty() and body.collider.has_meta("equipment"):show_device(int(body.collider.get_meta("equipment")))
+func interact():
+ if not placing.is_empty():place()
+ else:interact_at(get_viewport().get_visible_rect().size*.5)
+func _unhandled_input(event):
+ if menu_open:return
+ if event is InputEventScreenTouch:
+  if event.pressed:
+   var size=get_viewport().get_visible_rect().size
+   if not plan and event.position.x<size.x*.24 and event.position.y>size.y*.57:
+    joy_touch=event.index;joy=Vector2.ZERO
+   else:
+    look_touch=event.index;touch_start=event.position;drag=false
+  else:
+   if event.index==joy_touch:joy_touch=-1;joy=Vector2.ZERO
+   elif event.index==look_touch:
+    if not drag:interact_at(event.position)
+    look_touch=-1
+ if event is InputEventScreenDrag:
+  if event.index==joy_touch:joy=(event.position-Vector2(100,get_viewport().get_visible_rect().size.y-106)).limit_length(62)/62
+  elif event.index==look_touch:
+   if event.position.distance_to(touch_start)>7:drag=true
+   if drag:look_delta(event.relative)
+ if event is InputEventMouseButton and not OS.has_feature("mobile"):
+  if event.button_index==MOUSE_BUTTON_LEFT and event.pressed:interact_at(event.position)
+ if event is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):look_delta(event.relative)
+ if event is InputEventKey and event.pressed:
+  if event.keycode==KEY_E:interact()
+  if event.keycode==KEY_ESCAPE:cancel_task()
+func look_delta(delta: Vector2):
+ if plan:
+  camera.position.x=clampf(camera.position.x-delta.x*.016,-5,5);camera.position.z=clampf(camera.position.z-delta.y*.016,-5,6)
+ else:
+  yaw-=delta.x*.004;pitch=clampf(pitch-delta.y*.004,-1.35,1.1);player.rotation.y=yaw;camera.rotation.x=pitch
+func _physics_process(dt):
+ if smoke or menu_open or plan:return
+ var movement=joy
+ movement.x+=float(Input.is_physical_key_pressed(KEY_D))-float(Input.is_physical_key_pressed(KEY_A))
+ movement.y+=float(Input.is_physical_key_pressed(KEY_S))-float(Input.is_physical_key_pressed(KEY_W))
+ var v=Vector3(movement.x,0,movement.y).limit_length(1).rotated(Vector3.UP,yaw)*2.6
+ player.velocity=v;player.move_and_slide()
+func _process(dt):
+ if smoke or not is_instance_valid(hud):return
+ clock+=dt;last_preview+=dt
+ var s=model.tick()
+ if not menu_open:model.cash+=dt*s.net
+ if clock>=3:
+  clock=0;model.persist()
+ if s.status!=previous_status:rebuild()
+ hud.text="$%s"%str(int(model.cash))
+ status.text="%d/%d ONLINE   •   $%.1f/s"%[s.online,s.total,s.net]
+ action_btn.text="Place" if not placing.is_empty() else "Plug / Lay" if not held.is_empty() else "Interact"
+ if last_preview<.12:return
+ last_preview=0
+ for n in preview.get_children():preview.remove_child(n);n.queue_free()
+ if not held.is_empty():
+  var start=art.port_world(model.object(held.id),held.k,held.out,held.slot,model)
+  var center=get_viewport().get_visible_rect().size*.5
+  var sock=socket_data(ray(center,2));var hit=floor_at(center);var end=start
+  if usable(sock):end=art.port_world(model.object(sock.id),sock.k,sock.out,sock.slot,model)
+  elif not hit.is_empty():end=hit.p+Vector3(0,.06,0)
+  elif not bends.is_empty():end=Vector3(bends.back()[0],.06,bends.back()[1])
+  var points=art.route_points(start,end,held.k,bends);art.tube(preview,points,held.k,true)
+  var length=0.0
+  for i in range(1,points.size()):length+=points[i].distance_to(points[i-1])
+  task.text="%s cable   %.1f m   •   $%d"%[held.k.capitalize(),length,ceilf(length*Facility.PRICE[held.k])]
+ elif not placing.is_empty():
+  task.text="Tap floor • "+Facility.TYPES[placing].name+" • $"+str(Facility.TYPES[placing].cost)
+  if has_point:
+   var f=Facility.TYPES[placing].size;var mesh=art.box(preview,target_point+Vector3(0,.014,0),Vector3(f[0],.028,f[2]),art.mat(Color("#38db86") if valid_pos(target_point) else Color("#e15c46"),0,.6,.25));mesh.rotation.y=-rotation_index*PI/2
+ else:task.text=""
