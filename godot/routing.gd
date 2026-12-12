@@ -1,0 +1,134 @@
+extends RefCounted
+# All geometry is original. Same route is used for validation, price and rendering.
+const EDGE=.23
+const XMIN=-5.72
+const XMAX=5.72
+const ZMIN=-4.72
+const ZMAX=4.72
+static func bounds(o: Dictionary,types: Dictionary) -> AABB:
+ var s: Array=types[o.type].size
+ var w:float=s[2] if int(o.rot)%2 else s[0]
+ var d:float=s[0] if int(o.rot)%2 else s[2]
+ return AABB(Vector3(o.x-w/2,0,o.z-d/2),Vector3(w,s[1],d))
+static func radius(k: String) -> float:
+ return .017 if k=="data" else .035 if k in ["power","mv","hv"] else .045
+static func intersects(a: Vector3,b: Vector3,box: AABB) -> bool:
+ var lo=0.0;var hi=1.0;var v=b-a
+ for i in range(3):
+  if absf(v[i])<.000001:
+   if a[i]<box.position[i] or a[i]>box.end[i]:return false
+  else:
+   var u=(box.position[i]-a[i])/v[i];var w=(box.end[i]-a[i])/v[i]
+   lo=maxf(lo,minf(u,w));hi=minf(hi,maxf(u,w))
+   if lo>hi:return false
+ return true
+static func clear(a: Vector3,b: Vector3,boxes: Array,margin: float) -> bool:
+ for box in boxes:
+  if intersects(a,b,box.grow(margin)):return false
+ return true
+static func boxes_for(objects: Array,types: Dictionary) -> Array:
+ var result=[]
+ for o in objects:
+  if not types[o.type].get("routing_support",false):result.append(bounds(o,types))
+ return result
+static func usable(p: Vector3,boxes: Array,margin: float) -> bool:
+ return p.x>=XMIN and p.x<=XMAX and p.z>=ZMIN and p.z<=ZMAX and clear(p,p,boxes,margin)
+static func leg(a: Vector3,b: Vector3,boxes: Array) -> Array:
+ if a.distance_to(b)<.0001:return [a]
+ if not usable(a,boxes,EDGE) or not usable(b,boxes,EDGE):return []
+ # Prefer the cleanest orthogonal elbow, then search a grid of obstacle-edge lanes.
+ for m in [Vector3(b.x,a.y,a.z),Vector3(a.x,a.y,b.z)]:
+  if clear(a,m,boxes,EDGE) and clear(m,b,boxes,EDGE):return [a,m,b]
+ var xs=[a.x,b.x,XMIN,XMAX];var zs=[a.z,b.z,ZMIN,ZMAX]
+ for box in boxes:
+  if a.y<box.position.y-EDGE or a.y>box.end.y+EDGE:continue
+  for x in [box.position.x-EDGE-.025,box.end.x+EDGE+.025]:
+   if x>XMIN and x<XMAX:xs.append(x)
+  for z in [box.position.z-EDGE-.025,box.end.z+EDGE+.025]:
+   if z>ZMIN and z<ZMAX:zs.append(z)
+ xs.sort();zs.sort()
+ var start=Vector2i(xs.find(a.x),zs.find(a.z));var goal=Vector2i(xs.find(b.x),zs.find(b.z))
+ var frontier=[start];var cost={start:0.0};var parent={};var closed={}
+ var directions=[Vector2i(1,0),Vector2i(-1,0),Vector2i(0,1),Vector2i(0,-1)]
+ while not frontier.is_empty():
+  var best=0;var best_score=INF
+  for i in range(frontier.size()):
+   var q:Vector2i=frontier[i]
+   var score:float=cost[q]+absf(xs[q.x]-b.x)+absf(zs[q.y]-b.z)
+   if score<best_score:best_score=score;best=i
+  var cur:Vector2i=frontier.pop_at(best)
+  if cur==goal:
+   var result=[]
+   while true:
+    result.push_front(Vector3(xs[cur.x],a.y,zs[cur.y]))
+    if cur==start:break
+    cur=parent[cur]
+   return result
+  if closed.has(cur):continue
+  closed[cur]=true
+  var pos=Vector3(xs[cur.x],a.y,zs[cur.y])
+  for dir in directions:
+   var n:Vector2i=cur+dir
+   if n.x<0 or n.y<0 or n.x>=xs.size() or n.y>=zs.size() or closed.has(n):continue
+   var next=Vector3(xs[n.x],a.y,zs[n.y])
+   if not clear(pos,next,boxes,EDGE):continue
+   var g:float=cost[cur]+pos.distance_to(next)
+   if g<cost.get(n,INF):
+    cost[n]=g;parent[n]=cur
+    if not frontier.has(n):frontier.append(n)
+ return []
+static func simplify(raw: Array) -> Array:
+ var clean=[]
+ for p in raw:
+  if clean.is_empty() or p.distance_to(clean.back())>.0001:clean.append(p)
+ var i=1
+ while i<clean.size()-1:
+  var a:Vector3=clean[i]-clean[i-1];var b:Vector3=clean[i+1]-clean[i]
+  if a.normalized().dot(b.normalized())>.999:clean.remove_at(i)
+  else:i+=1
+ return clean
+static func smooth(raw: Array) -> PackedVector3Array:
+ var clean=simplify(raw);var result=PackedVector3Array()
+ if clean.is_empty():return result
+ result.append(clean[0])
+ for i in range(1,clean.size()-1):
+  var a:Vector3=clean[i-1];var b:Vector3=clean[i];var c:Vector3=clean[i+1]
+  var r=minf(.13,minf(a.distance_to(b),c.distance_to(b))*.35)
+  var u=b+(a-b).normalized()*r;var v=b+(c-b).normalized()*r
+  result.append(u)
+  for j in range(1,7):
+   var t=j/6.0;result.append(u.lerp(b,t).lerp(b.lerp(v,t),t))
+ if clean.size()>1:result.append(clean.back())
+ return result
+static func validate(points: PackedVector3Array,boxes: Array,k: String) -> bool:
+ if points.size()<2:return false
+ for i in range(1,points.size()):
+  if not clear(points[i-1],points[i],boxes,radius(k)+.018):return false
+ return true
+static func make(a: Vector3,an: Vector3,b: Vector3,bn: Vector3,k: String,bends: Array,layer: String,boxes: Array) -> PackedVector3Array:
+ var y=2.98 if layer=="over" else .055
+ var la=a+an*.28;var lb=b+bn*.28 if bn!=Vector3.ZERO else b
+ var sa=Vector3(la.x,y,la.z);var sb=Vector3(lb.x,y,lb.z)
+ var raw=[a,la,sa];var prev=sa
+ var way=bends.duplicate()
+ way.append([sb.x,sb.z])
+ for q in way:
+  var dest=Vector3(float(q[0]),y,float(q[1]))
+  var path=leg(prev,dest,boxes)
+  if path.is_empty():return PackedVector3Array()
+  raw.append_array(path);prev=dest
+ raw.append(lb);raw.append(b)
+ var points=smooth(raw)
+ return points if validate(points,boxes,k) else PackedVector3Array()
+static func encode(p: PackedVector3Array) -> Array:
+ var out=[]
+ for v in p:out.append([v.x,v.y,v.z])
+ return out
+static func decode(p: Array) -> PackedVector3Array:
+ var out=PackedVector3Array()
+ for v in p:out.append(Vector3(v[0],v[1],v[2]))
+ return out
+static func length(p: PackedVector3Array) -> float:
+ var n=0.0
+ for i in range(1,p.size()):n+=p[i].distance_to(p[i-1])
+ return n

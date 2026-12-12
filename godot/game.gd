@@ -1,6 +1,14 @@
 extends Node3D
 const Facility=preload("res://facility.gd")
 const Art=preload("res://art.gd")
+const Route=preload("res://routing.gd")
+var cable_layer="floor"
+var category_filter="Compute"
+var feedback=""
+var feedback_time=0.0
+var layer_btn: Button
+var rotate_btn: Button
+var undo_btn: Button
 var model=Facility.new()
 var art=Art.new()
 var gear: Node3D
@@ -50,15 +58,39 @@ func _ready():
   var s=model.tick()
   if s.online!=2 or s.total!=4:
    push_error("STARTER FAILED");get_tree().quit(1);return
-  var a=model.object(9);var m=model.object(12)
-  if not model.connect_ports(12,9,"supply",model.free_slot(12,"supply",true),0,[]):
-   push_error("CONNECT FAILED");get_tree().quit(2);return
+  for l in model.links:
+   if not Route.validate(Route.decode(l.route),Route.boxes_for(model.objects,Facility.TYPES),l.k):
+    push_error("STARTER CABLE COLLISION");get_tree().quit(6);return
+  var blocked=Route.bounds(model.object(9),Facility.TYPES)
+  if Route.validate(PackedVector3Array([blocked.position-Vector3(.5,-.1,0),blocked.end+Vector3(.5,0,0)]),[blocked],"power"):
+   push_error("INTERSECTION GATE FAILED");get_tree().quit(7);return
+  var fs=model.free_slot(12,"supply",true)
+  if model.connect_ports(12,9,"supply",fs,0,[[model.object(10).x,model.object(10).z]]):
+   push_error("BLOCKED BEND ACCEPTED");get_tree().quit(8);return
+  if not model.connect_ports(12,9,"supply",fs,0,[]):
+   if not model.connect_ports(12,9,"supply",fs,0,[],0,"over"):
+    push_error("CONNECT FAILED "+model.last_error);get_tree().quit(2);return
   if model.tick().online!=2:
    push_error("RETURN GATE FAILED");get_tree().quit(3);return
   if not model.connect_ports(9,13,"return",0,model.free_slot(13,"return",false),[]):
-   push_error("RETURN CONNECTION FAILED");get_tree().quit(4);return
+   if not model.connect_ports(9,13,"return",0,model.free_slot(13,"return",false),[],0,"over"):
+    push_error("RETURN CONNECTION FAILED");get_tree().quit(4);return
   if model.tick().online!=3:
    push_error("SIM FAILED");get_tree().quit(5);return
+  var saved=model.links.duplicate(true)
+  model.links=model.links.filter(func(l):return not (l.k=="soft" and int(l.to)==7))
+  if model.tick().online!=0:
+   push_error("WATER DEPENDENCY FAILED");get_tree().quit(9);return
+  model.links=saved
+  model.links=model.links.filter(func(l):return l.k!="mv")
+  if model.tick().online!=0:
+   push_error("VOLTAGE DEPENDENCY FAILED");get_tree().quit(10);return
+  model.links=saved
+  var l=model.links[0];var pts=Route.decode(l.route);var mid=pts[int(pts.size()/2.0)]
+  var obstacle={"type":"rack","x":mid.x,"z":mid.z,"rot":0}
+  if mid.y<2.0 and model.cable_clear_for(obstacle):
+   push_error("PLACEMENT INTERSECTION FAILED");get_tree().quit(11);return
+  print("CLEARANCE PASS: routed cable volumes, forbidden bends, placement guards, voltage conversion and treated water")
   rebuild()
   await get_tree().process_frame
   print("GODOT NATIVE SMOKE PASS: scene, meshes, UI, physical sockets, starter, closed cooling loop")
@@ -105,6 +137,10 @@ func make_room():
    var l=OmniLight3D.new();l.light_color=Color("#d6f2ff");l.light_energy=2.1;l.omni_range=6.0;l.shadow_enabled=(x==0.0)
    room.add_child(l);l.position=Vector3(x,3.3,z)
  # Open roof keeps plan construction usable. The fixtures cast real native-engine shadows.
+ for x in [-2.1,2.1]:
+  for side in [-1,1]:art.box(room,Vector3(x+side*.24,2.90,0),Vector3(.04,.13,8.2),steel)
+  for z in range(-8,9):art.box(room,Vector3(x,2.82,z*.48),Vector3(.48,.035,.045),steel)
+  for z in [-3.8,0.0,3.8]:art.box(room,Vector3(x,3.18,z),Vector3(.035,.52,.035),steel)
  var key=DirectionalLight3D.new();key.rotation_degrees=Vector3(-65,-30,0);key.light_energy=.72;key.shadow_enabled=true;add_child(key)
 func make_player():
  player=CharacterBody3D.new();player.collision_layer=8;player.collision_mask=1;add_child(player);player.position=Vector3(0,0,3.4)
@@ -118,9 +154,7 @@ func rebuild():
  var s=model.tick();previous_status=s.status
  for o in model.objects:art.device(gear,o,model,s.status.get(int(o.id),false))
  for l in model.links:
-  var a=art.port_world(model.object(int(l.from)),l.k,true,int(l.fs),model)
-  var b=art.port_world(model.object(int(l.to)),l.k,false,int(l.ts),model)
-  art.tube(wiring,art.route_points(a,b,l.k,l.points),l.k)
+  art.tube(wiring,Route.decode(l.route),l.k)
 func ui_label(text: String,sz: int=19) -> Label:
  var l=Label.new();l.text=text;l.add_theme_font_size_override("font_size",sz);l.add_theme_color_override("font_color",Color("#edf7fa"));return l
 func btn(text: String,cb: Callable) -> Button:
@@ -143,8 +177,9 @@ func make_ui():
  action_btn=btn("Interact",interact);root.add_child(action_btn);action_btn.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT);action_btn.offset_left=-186;action_btn.offset_top=-100;action_btn.offset_right=-35;action_btn.offset_bottom=-32
  task=ui_label("",17);root.add_child(task);task.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);task.offset_left=-240;task.offset_right=240;task.offset_top=-103;task.offset_bottom=-72;task.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;task.mouse_filter=Control.MOUSE_FILTER_IGNORE
  task_bar=HBoxContainer.new();root.add_child(task_bar);task_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);task_bar.offset_left=-210;task_bar.offset_right=210;task_bar.offset_top=-65;task_bar.offset_bottom=-18;task_bar.alignment=BoxContainer.ALIGNMENT_CENTER;task_bar.mouse_filter=Control.MOUSE_FILTER_IGNORE
- task_bar.add_child(btn("Rotate",func():rotation_index=(rotation_index+1)%4))
- task_bar.add_child(btn("Undo",func():if not bends.is_empty():bends.pop_back()))
+ rotate_btn=btn("Rotate",func():rotation_index=(rotation_index+1)%4);task_bar.add_child(rotate_btn)
+ undo_btn=btn("Undo bend",func():if not bends.is_empty():bends.pop_back());task_bar.add_child(undo_btn)
+ layer_btn=btn("Floor",func():cable_layer="over" if cable_layer=="floor" else "floor";layer_btn.text="Overhead" if cable_layer=="over" else "Floor");task_bar.add_child(layer_btn)
  task_bar.add_child(btn("Cancel",cancel_task));task_bar.hide()
  var stick=TextureRect.new();var img=Image.create(128,128,false,Image.FORMAT_RGBA8)
  for x in range(128):
@@ -164,10 +199,23 @@ func close_menu():
  menu.hide();menu_open=false
 func show_catalog():
  clear_menu("Equipment catalog")
+ var tabs=HBoxContainer.new();menu_col.add_child(tabs)
+ for cat in ["Compute","Electrical","Network","Water & cooling","Construction"]:
+  var tab=btn(cat,select_category.bind(cat));tab.custom_minimum_size=Vector2(0,38);tabs.add_child(tab);tab.disabled=cat==category_filter
+ var grid=GridContainer.new();grid.columns=2;grid.add_theme_constant_override("h_separation",10);grid.add_theme_constant_override("v_separation",10);menu_col.add_child(grid)
  for k in Facility.TYPES:
   var f=Facility.TYPES[k]
-  if f.cost==0:continue
-  var b=btn("%s    •    $%d"%[f.name,f.cost],choose_equipment.bind(k));menu_col.add_child(b);b.disabled=model.cash<f.cost
+  if f.cost==0 or model.category(k)!=category_filter:continue
+  var b=btn("",choose_equipment.bind(k));b.custom_minimum_size=Vector2(285,104);b.disabled=model.cash<f.cost;grid.add_child(b)
+  var col=VBoxContainer.new();b.add_child(col);col.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);col.offset_left=12;col.offset_right=-12;col.offset_top=8;col.mouse_filter=Control.MOUSE_FILTER_IGNORE
+  var title=ui_label(f.name,17);title.mouse_filter=Control.MOUSE_FILTER_IGNORE;col.add_child(title)
+  var bar=HBoxContainer.new();bar.mouse_filter=Control.MOUSE_FILTER_IGNORE;col.add_child(bar)
+  for res in f.get("in",[])+f.get("out",[]):
+   var sw=ColorRect.new();sw.color=Art.PORT_COLORS[res];sw.custom_minimum_size=Vector2(16,8);sw.mouse_filter=Control.MOUSE_FILTER_IGNORE;bar.add_child(sw)
+  var spec="   ".join(f.get("cap",{}).keys()) if not f.has("kw") else str(f.kw)+" kW"
+  var l=ui_label(spec+"    $"+str(f.cost),15);l.mouse_filter=Control.MOUSE_FILTER_IGNORE;col.add_child(l)
+func select_category(cat: String):
+ category_filter=cat;show_catalog()
 func choose_equipment(k: String):
  cancel_task();placing=k;rotation_index=0;close_menu();task_bar.show()
  if not plan:toggle_plan()
@@ -183,6 +231,7 @@ func show_device(id: int):
  var o=model.object(id)
  if o.is_empty():return
  clear_menu(Facility.TYPES[o.type].name+"   /   %02d"%id)
+ var summary=model.tick();menu_col.add_child(ui_label(summary.reason.get(id,"Infrastructure component"),17))
  for out in [false,true]:
   for k in Facility.TYPES[o.type].get("out" if out else "in",[]):
    for slot in range(model.slots(o,k,out)):
@@ -193,7 +242,7 @@ func grab(s: Dictionary):
   if l.k==k and ((out and int(l.from)==id and int(l.fs)==slot) or (not out and int(l.to)==id and int(l.ts)==slot)):
    clear_menu("Connected "+k+" socket")
    menu_col.add_child(btn("Disconnect",disconnect_link.bind(l)));return
- held=s.duplicate();bends=[];placing="";close_menu();task_bar.show()
+ held=s.duplicate();bends=[];placing="";cable_layer="floor";layer_btn.text="Floor";close_menu();task_bar.show()
 func disconnect_link(l: Dictionary):
  model.links.erase(l);model.persist();rebuild();close_menu()
 func cancel_task():
@@ -226,12 +275,9 @@ func finish(s: Dictionary):
  if not usable(s):return
  var a=held if held.out else s;var b=s if held.out else held;var pts=bends.duplicate()
  if not held.out:pts.reverse()
- var start=art.port_world(model.object(a.id),a.k,true,a.slot,model);var end=art.port_world(model.object(b.id),b.k,false,b.slot,model)
- var path=art.route_points(start,end,a.k,pts);var length=0.0
- for i in range(1,path.size()):length+=path[i-1].distance_to(path[i])
- if model.connect_ports(a.id,b.id,a.k,a.slot,b.slot,pts,ceilf(length*Facility.PRICE[a.k])):
+ if model.connect_ports(a.id,b.id,a.k,a.slot,b.slot,pts,-1,cable_layer):
   cancel_task();model.persist();rebuild()
- else:task.text="Socket unavailable or insufficient funds"
+ else:feedback=model.last_error;feedback_time=2.5
 func valid_pos(p: Vector3) -> bool:
  if placing.is_empty():return false
  var s=Facility.TYPES[placing].size;var w:float=s[2] if rotation_index%2 else s[0];var d:float=s[0] if rotation_index%2 else s[2]
@@ -239,9 +285,9 @@ func valid_pos(p: Vector3) -> bool:
  for o in model.objects:
   var q=Facility.TYPES[o.type].size;var ow:float=q[2] if int(o.rot)%2 else q[0];var od:float=q[0] if int(o.rot)%2 else q[2]
   if absf(p.x-o.x)<(w+ow)/2+.06 and absf(p.z-o.z)<(d+od)/2+.06:return false
- return true
+ return model.cable_clear_for({"type":placing,"x":p.x,"z":p.z,"rot":rotation_index})
 func place():
- if not has_point or not valid_pos(target_point):return
+ if not has_point or not valid_pos(target_point):feedback="Placement blocked by equipment or cable";feedback_time=2.5;return
  var cost=Facility.TYPES[placing].cost
  if model.cash<cost:return
  model.add(model.next_id,placing,target_point.x,target_point.z,rotation_index);model.next_id+=1;model.cash-=cost;cancel_task();model.persist();rebuild()
@@ -260,7 +306,10 @@ func interact_at(pos: Vector2):
   return
  if not held.is_empty():
   var f=floor_at(pos)
-  if not f.is_empty() and bends.size()<48:bends.append([f.p.x,f.p.z])
+  if not f.is_empty() and bends.size()<48:
+   var point:Vector3=f.p;point.y=2.98 if cable_layer=="over" else .055
+   if Route.usable(point,Route.boxes_for(model.objects,Facility.TYPES),Route.EDGE):bends.append([point.x,point.z])
+   else:feedback="Bend blocked by equipment";feedback_time=2.5
   return
  if not body.is_empty() and body.collider.has_meta("equipment"):show_device(int(body.collider.get_meta("equipment")))
 func interact():
@@ -305,7 +354,8 @@ func _physics_process(dt):
  player.velocity=v;player.move_and_slide()
 func _process(dt):
  if smoke or not is_instance_valid(hud):return
- clock+=dt;last_preview+=dt
+ clock+=dt;last_preview+=dt;feedback_time=maxf(0,feedback_time-dt)
+ rotate_btn.visible=not placing.is_empty();undo_btn.visible=not held.is_empty();layer_btn.visible=not held.is_empty()
  var s=model.tick()
  if not menu_open:model.cash+=dt*s.net
  if clock>=3:
@@ -318,18 +368,21 @@ func _process(dt):
  last_preview=0
  for n in preview.get_children():preview.remove_child(n);n.queue_free()
  if not held.is_empty():
-  var start=art.port_world(model.object(held.id),held.k,held.out,held.slot,model)
+  var o=model.object(held.id)
+  var start=model.port_world(o,held.k,held.out,held.slot)
   var center=get_viewport().get_visible_rect().size*.5
-  var sock=socket_data(ray(center,2));var hit=floor_at(center);var end=start
-  if usable(sock):end=art.port_world(model.object(sock.id),sock.k,sock.out,sock.slot,model)
-  elif not hit.is_empty():end=hit.p+Vector3(0,.06,0)
-  elif not bends.is_empty():end=Vector3(bends.back()[0],.06,bends.back()[1])
-  var points=art.route_points(start,end,held.k,bends);art.tube(preview,points,held.k,true)
-  var length=0.0
-  for i in range(1,points.size()):length+=points[i].distance_to(points[i-1])
-  task.text="%s cable   %.1f m   •   $%d"%[held.k.capitalize(),length,ceilf(length*Facility.PRICE[held.k])]
+  var sock=socket_data(ray(center,2));var hit=floor_at(center)
+  var end=start;var normal=Vector3.ZERO
+  if usable(sock):
+   var dst=model.object(sock.id);end=model.port_world(dst,sock.k,sock.out,sock.slot);normal=model.normal(dst,sock.out)
+  elif not hit.is_empty():end=hit.p+Vector3(0,2.98 if cable_layer=="over" else .055,0)
+  elif not bends.is_empty():end=Vector3(bends.back()[0],2.98 if cable_layer=="over" else .055,bends.back()[1])
+  var points=Route.make(start,model.normal(o,held.out),end,normal,held.k,bends,cable_layer,Route.boxes_for(model.objects,Facility.TYPES))
+  if not points.is_empty():art.tube(preview,points,held.k,true)
+  task.text="Route blocked" if points.is_empty() else "%s  %.1f m  •  $%d"%[held.k.capitalize(),Route.length(points),ceilf(Route.length(points)*Facility.PRICE[held.k])]
+  if feedback_time>0:task.text=feedback
  elif not placing.is_empty():
   task.text="Tap floor • "+Facility.TYPES[placing].name+" • $"+str(Facility.TYPES[placing].cost)
   if has_point:
    var f=Facility.TYPES[placing].size;var mesh=art.box(preview,target_point+Vector3(0,.014,0),Vector3(f[0],.028,f[2]),art.mat(Color("#38db86") if valid_pos(target_point) else Color("#e15c46"),0,.6,.25));mesh.rotation.y=-rotation_index*PI/2
- else:task.text=""
+ else:task.text=feedback if feedback_time>0 else ""
