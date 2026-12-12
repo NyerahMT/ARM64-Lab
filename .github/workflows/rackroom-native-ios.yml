@@ -53,3 +53,29 @@ jobs:
           name: Rackroom-native-diagnostics
           path: ${{ runner.temp }}/rackroom-native-output/*.log
           retention-days: 3
+
+  visual-capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Capture actual rendered Godot frames
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri
+          curl -fsSL --retry 3 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          G=/tmp/godot/Godot_v4.5.1-stable_linux.x86_64
+          mkdir -p "$RUNNER_TEMP/visual"
+          "$G" --headless --path godot --editor --import --quit
+          set -o pipefail
+          xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path godot --rendering-method mobile --resolution 1280x590 --audio-driver Dummy -- --visual --visual-dir="$RUNNER_TEMP/visual" 2>&1 | tee "$RUNNER_TEMP/visual/render.log"
+          grep -F "RACKROOM VISUAL CAPTURE PASS" "$RUNNER_TEMP/visual/render.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Rackroom-visual-evidence
+          path: ${{ runner.temp }}/visual/
+          retention-days: 3

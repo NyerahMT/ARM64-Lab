@@ -12,16 +12,72 @@ func mat(c: Color,metal: float=0.0,rough: float=.55,em: float=0.0) -> StandardMa
  if em>0: m.emission_enabled=true; m.emission=c; m.emission_energy_multiplier=em
  mats[key]=m
  return m
+var meshes={}
+func bevel_mesh(s: Vector3,r: float) -> ArrayMesh:
+ # Six inset faces, twelve chamfer strips and eight corner triangles.
+ var st=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
+ var h=s*.5;var v=Vector3(maxf(.001,h.x-r),maxf(.001,h.y-r),maxf(.001,h.z-r))
+ for ax in range(3):
+  var u=(ax+1)%3;var w=(ax+2)%3
+  for side in [-1,1]:
+   var n=Vector3.ZERO;n[ax]=side
+   var corners=[]
+   for signs in [[-1,-1],[1,-1],[1,1],[-1,1]]:
+    var q=Vector3.ZERO;q[ax]=side*h[ax];q[u]=signs[0]*v[u];q[w]=signs[1]*v[w];corners.append(q)
+   face(st,corners,n)
+ for ax in range(3):
+  var u=(ax+1)%3;var w=(ax+2)%3
+  for su in [-1,1]:
+   for sw in [-1,1]:
+    var n=Vector3.ZERO;n[u]=su;n[w]=sw;n=n.normalized()
+    var c=[]
+    for pair in [[-1,0],[1,0],[1,1],[-1,1]]:
+     var q=Vector3.ZERO;q[ax]=pair[0]*v[ax];q[u]=su*(h[u] if pair[1]==0 else v[u]);q[w]=sw*(v[w] if pair[1]==0 else h[w]);c.append(q)
+    face(st,c,n)
+ for sx in [-1,1]:
+  for sy in [-1,1]:
+   for sz in [-1,1]:
+    face(st,[Vector3(sx*h.x,sy*v.y,sz*v.z),Vector3(sx*v.x,sy*h.y,sz*v.z),Vector3(sx*v.x,sy*v.y,sz*h.z)],Vector3(sx,sy,sz).normalized())
+ return st.commit()
+func face(st: SurfaceTool,c: Array,n: Vector3):
+ # Godot uses clockwise triangle winding.
+ var flip=(c[1]-c[0]).cross(c[2]-c[0]).dot(n)>0
+ var inds=[0,2,1] if flip else [0,1,2]
+ if c.size()==4:inds.append_array([0,3,2] if flip else [0,2,3])
+ for ix in inds:st.set_normal(n);st.add_vertex(c[ix])
 func box(parent: Node3D,p: Vector3,s: Vector3,m: Material) -> MeshInstance3D:
- var node=MeshInstance3D.new(); var mesh=BoxMesh.new()
- mesh.size=s; node.mesh=mesh; node.material_override=m; parent.add_child(node); node.position=p
+ var node=MeshInstance3D.new();var key="box:"+str(s)
+ if not meshes.has(key):
+  var mesh=BoxMesh.new();mesh.size=s;meshes[key]=mesh
+ node.mesh=meshes[key];node.material_override=m;parent.add_child(node);node.position=p
+ return node
+func shell(parent: Node3D,p: Vector3,s: Vector3,m: Material,r: float=.025) -> MeshInstance3D:
+ var node=MeshInstance3D.new();var radius=minf(r,minf(s.x,minf(s.y,s.z))*.2)
+ var key="chamfer:"+str(s)+":"+str(radius)
+ if not meshes.has(key):meshes[key]=bevel_mesh(s,radius)
+ node.mesh=meshes[key];node.material_override=m;parent.add_child(node);node.position=p
  return node
 func cylinder(parent: Node3D,p: Vector3,r: float,length: float,m: Material,axis: Vector3=Vector3.UP) -> MeshInstance3D:
- var n=MeshInstance3D.new(); var mesh=CylinderMesh.new()
- mesh.top_radius=r;mesh.bottom_radius=r;mesh.height=length;mesh.radial_segments=16;n.mesh=mesh;n.material_override=m
- parent.add_child(n);n.position=p
+ var n=MeshInstance3D.new();var key="cylinder:"+str(r)+":"+str(length)
+ if not meshes.has(key):
+  var mesh=CylinderMesh.new();mesh.top_radius=r;mesh.bottom_radius=r;mesh.height=length;mesh.radial_segments=20;mesh.rings=1;meshes[key]=mesh
+ n.mesh=meshes[key];n.material_override=m;parent.add_child(n);n.position=p
  n.quaternion=Quaternion(Vector3.UP,axis.normalized())
  return n
+func batch_static(parent: Node3D):
+ var groups={}
+ for node in parent.get_children():
+  if not node is MeshInstance3D or node.mesh==null:continue
+  var key=str(node.mesh.get_instance_id())+":"+str(node.material_override.get_instance_id())
+  if not groups.has(key):groups[key]=[]
+  groups[key].append(node)
+ for key in groups:
+  var group: Array=groups[key]
+  if group.size()<3:continue
+  var mm=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.mesh=group[0].mesh;mm.instance_count=group.size()
+  var instance=MultiMeshInstance3D.new();instance.multimesh=mm;instance.material_override=group[0].material_override;parent.add_child(instance)
+  for k in range(group.size()):
+   mm.set_instance_transform(k,group[k].transform);parent.remove_child(group[k]);group[k].queue_free()
 func text3(parent: Node3D,p: Vector3,s: String,size: float,c: Color=Color.WHITE,top: bool=false):
  var l=Label3D.new(); l.text=s; l.font_size=40; l.pixel_size=size/40.0;l.modulate=c;l.outline_size=0
  parent.add_child(l);l.position=p
@@ -36,71 +92,111 @@ func port_local(o: Dictionary,k: String,out: bool,slot: int,model) -> Vector3:
 func socket(parent: Node3D,p: Vector3,k: String,out: bool,slot: int,id: int,connected: bool,back: bool):
  var sign_z=-1.0 if back else 1.0
  var col=mat(PORT_COLORS[k],.24,.4);var steel=mat(Color("#88979e"),.66,.35);var black=mat(Color("#0b1218"),.1,.65)
- box(parent,p-Vector3(0,0,.04*sign_z),Vector3(.145,.139,.055),col)
+ shell(parent,p-Vector3(0,0,.04*sign_z),Vector3(.12,.105,.055),col,.008)
  cylinder(parent,p-Vector3(0,0,.009*sign_z),.055,.044,steel,Vector3.BACK)
- cylinder(parent,p+Vector3(0,0,.016*sign_z),.035,.045,black,Vector3.BACK)
+ cylinder(parent,p+Vector3(0,0,.016*sign_z),.032,.045,black,Vector3.BACK)
  if connected:
   cylinder(parent,p+Vector3(0,0,.038*sign_z),.044,.11,steel,Vector3.BACK)
   for i in range(3):cylinder(parent,p+Vector3(0,0,(.080+i*.016)*sign_z),.040,.01,col,Vector3.BACK)
- collision(parent,p,Vector3(.17,.17,.17),2,{"id":id,"k":k,"out":out,"slot":slot})
-func device(parent: Node3D,o: Dictionary,model,online: bool) -> Node3D:
+ collision(parent,p,Vector3(.115,.10,.15),2,{"id":id,"k":k,"out":out,"slot":slot})
+func device(parent: Node3D,o: Dictionary,model,online: bool,physical: bool=true) -> Node3D:
  var n=Node3D.new();parent.add_child(n);n.position=Vector3(o.x,0,o.z);n.rotation.y=-int(o.rot)*PI/2
  var f=Model.TYPES[o.type];var a=f.size;var w:float=a[0];var h:float=a[1];var d:float=a[2];var front=d/2
- var black=mat(Color("#151d26"),.2,.57);var steel=mat(Color("#89949a"),.65,.40);var ivory=mat(Color("#c5ccd0"),.25,.48);var dark=mat(Color("#27333f"),.35,.53);var rubber=mat(Color("#080e13"),.05,.75)
- var led=mat(Color("#2ee593") if online else Color("#eb9d35"),0,.35,2.4)
- var screen=mat(Color("#071a26"),.08,.19)
- var light=mat(Color("#68dcea"),.1,.35,1.6)
+ var black=mat(Color("#111a21"),.12,.65);var steel=mat(Color("#86959b"),.55,.38);var ivory=mat(Color("#d0d7d9"),.12,.48);var dark=mat(Color("#26343e"),.25,.48)
+ var rubber=mat(Color("#0c1115"),0,.8);var led=mat(Color("#35df94") if online else Color("#e9ac4d"),0,.3,1.7)
+ var screen=mat(Color("#102634"),.08,.22);var cyan=mat(Color("#69c6d5"),.1,.35,.7)
+ var power=mat(Color("#c9a24c"),.25,.45);var blue=mat(Color("#518baf"),.2,.44)
  if o.type=="wall":
   box(n,Vector3(0,h/2,0),Vector3(w,h,d),ivory)
   box(n,Vector3(0,.12,0),Vector3(w,.24,d+.02),dark)
   for s in [-1,1]:box(n,Vector3(s*w*.47,h/2,0),Vector3(.04,h,d+.025),steel)
-  collision(n,Vector3(0,h/2,0),Vector3(w,h,d),1,{"equipment":int(o.id)})
-  return n
- box(n,Vector3(0,.045,0),Vector3(w*.94,.09,d*.94),rubber)
- box(n,Vector3(0,h*.52,0),Vector3(w,h*.89,d),ivory if h<.4 or o.type in ["utility","chiller"] else dark)
- if h<.4:
-  for s in [-1,1]:
-   box(n,Vector3(s*w*.47,h*.5,0),Vector3(.045,h*.74,d*.91),steel)
-   for q in [-1,1]:cylinder(n,Vector3(s*w*.43,h*.91,q*d*.37),.014,.012,steel)
-  box(n,Vector3(0,h,0),Vector3(w*.94,.03,d*.91),black)
-  box(n,Vector3(0,h+.017,-d*.09),Vector3(w*.83,.012,d*.46),screen)
-  text3(n,Vector3(0,h+.028,-d*.10),f.name.to_upper(),.064,Color("#a5edf1"),true)
-  for i in range(6):box(n,Vector3((i-2.5)*w*.12,h+.027,d*.18),Vector3(.049,.012,.043),led if i<3 else dark)
  else:
-  box(n,Vector3(0,h-.018,0),Vector3(w*1.02,.036,d*1.02),steel)
-  box(n,Vector3(0,h*.53,front+.012),Vector3(w*.88,h*.83,.026),black)
-  for s in [-1,1]:box(n,Vector3(s*w*.46,h*.52,front+.025),Vector3(.035,h*.86,.055),steel)
-  if f.has("revenue"):
-   box(n,Vector3(0,.37,front+.031),Vector3(w*.83,.52,.04),ivory)
-   box(n,Vector3(0,h*.86,front+.035),Vector3(w*.83,.23,.05),ivory)
-   box(n,Vector3(0,h*.86,front+.063),Vector3(w*.70,.14,.012),screen)
-   text3(n,Vector3(0,h*.86,front+.073),"RACK %02d  %s"%[int(o.id),"ON" if online else "STBY"],.055,Color("#76e7ec"))
-   for j in range(11):
-    var y=.65+j*.091
-    box(n,Vector3(0,y,front+.036),Vector3(w*.76,.077,.052),dark if j%3 else steel)
-    for i in range(5):box(n,Vector3(-w*.20+i*.064,y,front+.067),Vector3(.042,.038,.015),rubber)
-    box(n,Vector3(-w*.31,y,front+.069),Vector3(.025,.023,.012),led)
-    box(n,Vector3(w*.32,y,front+.067),Vector3(.028,.052,.045),steel)
-   for j in range(10):box(n,Vector3(0,.70+j*.093,-front-.012),Vector3(w*.76,.034,.026),steel)
+  for x in [-1,1]:
+   for z in [-1,1]:box(n,Vector3(x*w*.38,.035,z*d*.36),Vector3(w*.13,.07,d*.14),rubber)
+  if h<.4:
+   shell(n,Vector3(0,h*.51,0),Vector3(w,h*.8,d),ivory,.025)
+   shell(n,Vector3(0,h-.012,0),Vector3(w*.91,.038,d*.86),dark,.008)
+   var accent=power if model.category(o.type)=="Electrical" else cyan if model.category(o.type)=="Network" else blue
+   box(n,Vector3(0,h+.008,-d*.35),Vector3(w*.80,.008,.035),accent)
+   text3(n,Vector3(0,h+.014,-d*.13),f.name.to_upper(),.045,Color("#d0e6ea"),true)
+   for x in range(8):
+    box(n,Vector3((x-3.5)*w*.095,h+.014,d*.23),Vector3(.026,.008,.035),led if x<3 else black)
+   for x in [-1,1]:box(n,Vector3(x*w*.47,h*.54,0),Vector3(.025,h*.58,d*.78),steel)
+  elif f.has("revenue"):
+   # Independent rack chassis, recessed rack rails, individually fitted server trays.
+   shell(n,Vector3(0,h*.5,0),Vector3(w,h*.95,d),dark,.028)
+   shell(n,Vector3(0,h*.50,front+.008),Vector3(w*.89,h*.88,.035),black,.007)
+   for x in [-1,1]:
+    shell(n,Vector3(x*w*.46,h*.51,front+.035),Vector3(.045,h*.91,.065),ivory,.008)
+    for y in range(20):box(n,Vector3(x*w*.385,.49+y*.065,front+.043),Vector3(.018,.018,.016),steel)
+   shell(n,Vector3(0,h-.095,front+.023),Vector3(w*.91,.15,.065),ivory,.012)
+   shell(n,Vector3(0,h-.095,front+.061),Vector3(w*.73,.085,.019),screen,.004)
+   text3(n,Vector3(0,h-.095,front+.074),"%02d  /  %s"%[int(o.id),"ONLINE" if online else "STANDBY"],.043,Color("#8ce2e5"))
+   for k in range(11):
+    var y=.51+k*.119
+    shell(n,Vector3(0,y,front+.035),Vector3(w*.73,.102,.067),steel if k%4==0 else dark,.006)
+    for vent in range(7):box(n,Vector3(-w*.22+vent*w*.055,y,front+.072),Vector3(w*.034,.046,.013),black)
+    box(n,Vector3(-w*.30,y+.02,front+.075),Vector3(.014,.014,.009),led)
+    shell(n,Vector3(w*.29,y,front+.082),Vector3(.031,.058,.035),steel,.005)
+   shell(n,Vector3(0,.235,front+.022),Vector3(w*.86,.32,.045),ivory,.009)
+   for k in range(9):box(n,Vector3(0,.53+k*.125,-front-.012),Vector3(w*.67,.036,.018),black)
+   for x in [-1,1]:
+    box(n,Vector3(x*w*.502,h*.56,0),Vector3(.012,h*.65,d*.78),dark)
+  elif o.type in ["buffer","treatment","filter"]:
+   var count=2 if o.type=="treatment" else 1
+   var rad=minf(d*.40,w*.42/count)
+   shell(n,Vector3(0,.08,0),Vector3(w,.09,d),dark,.015)
+   for k in range(count):
+    var x=(k-(count-1)*.5)*w*.44
+    cylinder(n,Vector3(x,h*.47,0),rad,h*.77,blue if o.type=="treatment" else steel)
+    cylinder(n,Vector3(x,h*.87,0),rad*.83,.09,dark)
+    for y in [.22,h*.67]:cylinder(n,Vector3(x,y,0),rad+.012,.045,steel)
+   shell(n,Vector3(0,h*.72,front-.018),Vector3(w*.66,.22,.14),ivory,.018)
+   box(n,Vector3(0,h*.72,front+.054),Vector3(w*.49,.11,.013),screen)
+   text3(n,Vector3(0,h*.72,front+.065),"TREATMENT" if count==2 else "WATER",.042,Color("#83d9e9"))
+   shell(n,Vector3(0,h*.31,front-.02),Vector3(w*.90,.41,.15),dark,.01)
+  elif f.get("plant",false) or o.type=="cdu":
+   shell(n,Vector3(0,h*.5,0),Vector3(w,h*.93,d),ivory,.035)
+   shell(n,Vector3(0,h*.66,front+.014),Vector3(w*.86,h*.34,.045),dark,.012)
+   for j in range(12):box(n,Vector3(0,h*.53+j*h*.021,front+.04),Vector3(w*.73,.018,.02),black)
+   for x in [-1,1]:
+    cylinder(n,Vector3(x*w*.23,h-.026,0),minf(d,w)*.19,.04,black)
+    cylinder(n,Vector3(x*w*.23,h-.002,0),minf(d,w)*.16,.015,steel)
+    for j in range(7):
+     var blade=box(n,Vector3(x*w*.23,h+.008,0),Vector3(.025,.012,minf(d,w)*.30),dark);blade.rotation.y=j*PI/7
+   box(n,Vector3(0,h*.9,front+.03),Vector3(w*.62,.105,.04),screen)
+   text3(n,Vector3(0,h*.9,front+.056),"LIQUID PLANT" if f.get("plant",false) else "COOLANT CDU",.043,Color("#92e2ec"))
+   box(n,Vector3(w*.39,h*.47,front+.035),Vector3(.024,h*.67,.02),blue)
+  elif o.type in ["substation","transformer","utility"]:
+   shell(n,Vector3(0,h*.5,0),Vector3(w,h*.93,d),mat(Color("#687b83"),.30,.49),.028)
+   for x in [-1,1]:
+    shell(n,Vector3(x*w*.46,h*.56,0),Vector3(.055,h*.66,d*.82),dark,.006)
+    for j in range(10):box(n,Vector3(x*w*.505,h*.56,-d*.35+j*d*.077),Vector3(.035,h*.61,.018),steel)
+   shell(n,Vector3(0,h*.77,front+.02),Vector3(w*.83,.27,.048),dark,.012)
+   box(n,Vector3(0,h*.82,front+.05),Vector3(w*.50,.06,.014),power)
+   text3(n,Vector3(0,h*.73,front+.051),"VOLTAGE CONTROL",.045,Color("#d8e5e8"))
   else:
-   if o.type in ["buffer","treatment","filter","water_main","cooling_pump"]:
-    var shell=mat(Color("#98bfc8"),.42,.37)
-    var collar=mat(Color("#485967"),.55,.38)
-    cylinder(n,Vector3(0,h*.52,0),minf(w,d)*.43,h*.86,shell)
-    for y in [.19,h*.78]:cylinder(n,Vector3(0,y,0),minf(w,d)*.46,.07,collar)
-   box(n,Vector3(0,h*.72,front+.025),Vector3(w*.74,h*.30,.045),ivory if o.type=="chiller" else dark)
-   for j in range(8):box(n,Vector3(0,h*.60+j*.045,front+.053),Vector3(w*.60,.018,.015),rubber)
-   box(n,Vector3(0,h*.88,front+.035),Vector3(w*.62,.10,.032),screen)
-   text3(n,Vector3(0,h*.88,front+.056),f.name.to_upper(),.047,Color("#80e5ed"))
-   box(n,Vector3(w*.34,h*.90,front+.054),Vector3(.034,.034,.021),light)
- collision(n,Vector3(0,h/2,0),Vector3(w,h,d),1,{"equipment":int(o.id)})
+   shell(n,Vector3(0,h*.5,0),Vector3(w,h*.94,d),ivory,.026)
+   shell(n,Vector3(0,h*.52,front+.012),Vector3(w*.84,h*.79,.045),dark,.012)
+   for j in range(7):
+    var y=h*.31+j*h*.071
+    shell(n,Vector3(0,y,front+.036),Vector3(w*.71,h*.055,.027),black,.004)
+    box(n,Vector3(-w*.28,y,front+.052),Vector3(.022,.022,.009),led)
+   box(n,Vector3(0,h*.88,front+.044),Vector3(w*.69,.10,.022),screen)
+   text3(n,Vector3(0,h*.88,front+.062),f.name.to_upper(),.036,Color("#a6e0e9"))
+ if physical:collision(n,Vector3(0,h/2,0),Vector3(w,h,d),1,{"equipment":int(o.id)})
  for out in [false,true]:
   for k in f.get("out" if out else "in",[]):
    for i in range(model.slots(o,k,out)):
     var connected=false
-    for l in model.links:
-     if l.k==k and ((out and int(l.from)==int(o.id) and int(l.fs)==i) or (not out and int(l.to)==int(o.id) and int(l.ts)==i)):connected=true;break
+    if physical:
+     for l in model.links:
+      if l.k==k and ((out and int(l.from)==int(o.id) and int(l.fs)==i) or (not out and int(l.to)==int(o.id) and int(l.ts)==i)):connected=true;break
     socket(n,port_local(o,k,out,i,model),k,out,i,int(o.id),connected,h<.4 and not out and o.type!="drain")
+ if not physical:
+  for child in n.get_children():
+   if child is StaticBody3D:n.remove_child(child);child.queue_free()
+ batch_static(n)
  return n
 func port_world(o: Dictionary,k: String,out: bool,slot: int,model) -> Vector3:
  return model.port_world(o,k,out,slot)
