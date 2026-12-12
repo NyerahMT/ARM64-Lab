@@ -465,27 +465,43 @@ func _process(dt):
    art.device(preview,{"id":0,"type":placing,"x":target_point.x,"z":target_point.z,"rot":rotation_index},model,false,false)
  else:task.text=feedback if feedback_time>0 else ""
 
-func capture_frame(name: String):
- for i in range(16):await get_tree().process_frame
+func capture_frame(name: String) -> bool:
+ for i in range(24):await get_tree().process_frame
  await RenderingServer.frame_post_draw
  var image=get_viewport().get_texture().get_image()
- if image==null or image.is_empty():push_error("VISUAL FRAME EMPTY");get_tree().quit(18);return
- var colors={}
- for x in range(0,image.get_width(),48):
-  for y in range(0,image.get_height(),48):colors[image.get_pixel(x,y).to_html(false)]=true
- if colors.size()<20:push_error("VISUAL FRAME UNIFORM");get_tree().quit(19);return
- if image.save_png(screen_dir.path_join(name+".png"))!=OK:push_error("VISUAL SAVE FAILED");get_tree().quit(20);return
+ if image==null or image.is_empty():
+  push_error("VISUAL FRAME EMPTY "+name);return false
+ # Always preserve the actual failing screenshot for diagnosis.
+ if image.save_png(screen_dir.path_join(name+".png"))!=OK:
+  push_error("VISUAL SAVE FAILED "+name);return false
+ var colors={};var dark=0;var bright=0;var samples=0
+ for x in range(0,image.get_width(),6):
+  for y in range(0,image.get_height(),6):
+   var c=image.get_pixel(x,y);colors[c.to_html(false)]=true;samples+=1
+   var luma=c.r*.2126+c.g*.7152+c.b*.0722
+   if luma<.25:dark+=1
+   if luma>.50:bright+=1
+ print("VISUAL FRAME METRICS ",name," ",image.get_size()," colors=",colors.size()," dark=",dark," bright=",bright," samples=",samples)
+ # A sparse 48px sample grid misses fine text and icons on intentionally flat menus.
+ # Check dense sampling, real foreground contrast, and the actual menu tree.
+ if colors.size()<20 or dark<samples*.005 or bright<samples*.005:
+  push_error("VISUAL FRAME INSUFFICIENT CONTENT "+name);return false
+ if name in ["04-catalog","05-ports"]:
+  if not menu.visible or not menu_back.visible or menu_col.get_child_count()<3:
+   push_error("VISUAL MENU CONTENT MISSING "+name);return false
  print("VISUAL FRAME PASS ",name," ",image.get_size()," ",colors.size()," sample colors")
+ return true
 func capture_visuals():
  if screen_dir.is_empty():get_tree().quit(21);return
  DirAccess.make_dir_recursive_absolute(screen_dir)
- await capture_frame("01-facility")
+ var passed=await capture_frame("01-facility")
  player.position=Vector3(-.45,0,.15);yaw=.4;pitch=-.23;player.rotation.y=yaw;camera.rotation.x=pitch
- await capture_frame("02-equipment")
+ passed=(await capture_frame("02-equipment")) and passed
  toggle_plan()
- await capture_frame("03-plan")
+ passed=(await capture_frame("03-plan")) and passed
  show_catalog()
- await capture_frame("04-catalog")
+ passed=(await capture_frame("04-catalog")) and passed
  close_menu();show_device(5)
- await capture_frame("05-ports")
+ passed=(await capture_frame("05-ports")) and passed
+ if not passed:get_tree().quit(19);return
  print("RACKROOM VISUAL CAPTURE PASS");get_tree().quit()
