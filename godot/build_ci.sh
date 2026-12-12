@@ -48,13 +48,27 @@ xcodebuild -project "$OUT/Rackroom.xcodeproj" -scheme Rackroom -configuration Re
 APP="$OUT/DerivedData/Build/Products/Release-iphoneos/Rackroom.app"
 test -f "$APP/Info.plist"
 EXE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")"
-lipo -verify_arch arm64 "$APP/$EXE"
-xcrun vtool -show-build "$APP/$EXE"
+test -x "$APP/$EXE"
+lipo "$APP/$EXE" -verify_arch arm64
+lipo -archs "$APP/$EXE"
+echo "ARM64 DEVICE EXECUTABLE PASS"
+xcrun vtool -show-build "$APP/$EXE" | tee "$OUT/platform.log"
+grep -Eq "platform[[:space:]]+IOS([[:space:]]|$)" "$OUT/platform.log"
 find "$APP" -name '*.pck' -print | grep .
 mkdir -p "$OUT/package/Payload"
 ditto "$APP" "$OUT/package/Payload/Rackroom.app"
 (cd "$OUT/package" && zip -qry "$OUT/Rackroom-native-unsigned.ipa" Payload)
 unzip -tq "$OUT/Rackroom-native-unsigned.ipa"
+python3 - "$OUT/Rackroom-native-unsigned.ipa" <<'PY'
+import sys, zipfile, plistlib, struct
+with zipfile.ZipFile(sys.argv[1]) as z:
+    root="Payload/Rackroom.app/"
+    info=plistlib.loads(z.read(root+"Info.plist"))
+    exe=z.getinfo(root+info["CFBundleExecutable"])
+    assert exe.file_size>1000000 and (exe.external_attr >> 16) & 0o111
+    assert any(n.startswith(root) and n.endswith(".pck") for n in z.namelist())
+    print("IPA PAYLOAD PASS", info["CFBundleIdentifier"], exe.file_size, "bytes")
+PY
 shasum -a 256 "$OUT/Rackroom-native-unsigned.ipa" | tee "$OUT/SHA256.txt"
 echo "NATIVE IPA PASS"
 echo "::endgroup::"

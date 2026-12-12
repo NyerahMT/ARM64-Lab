@@ -17,6 +17,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Cache official Godot editor and iOS template
+        id: godot-cache
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
@@ -27,7 +28,7 @@ jobs:
       - name: Godot native export and unsigned Xcode device build
         run: bash godot/build_ci.sh
       - name: Save official Godot tools for retries
-        if: always()
+        if: always() && steps.godot-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
