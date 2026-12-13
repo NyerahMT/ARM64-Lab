@@ -19,9 +19,12 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: game/assets/generated
-          key: self-made-assets-v1
+          key: self-made-assets-v2
       - name: Download licensed assets
-        run: python3 tools/fetch_assets.py
+        run: |
+          mkdir -p "$RUNNER_TEMP/visual"
+          set -o pipefail
+          python3 -u tools/fetch_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/assets.log"
       - name: Prepare renderer
         run: |
           sudo apt-get update -qq
@@ -75,9 +78,9 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.rackroom-godot-4.5.1
+            ~/.selfmade-godot-4.5.1
             ~/Library/Application Support/Godot/export_templates/4.5.1.stable/ios.zip
-          key: rackroom-godot-ios-4.5.1-macos-arm64-v1
+          key: selfmade-godot-ios-4.5.1-macos-arm64-v1
       - run: bash game/build_ci.sh
       - uses: actions/upload-artifact@v4
         with:
