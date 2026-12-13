@@ -19,3 +19,6 @@ WASD / right mouse drag; N toggles night; mobile left drag moves and right drag 
  
 ## Credits
 Poly Haven (https://polyhaven.com), CC0 asset downloads, attribution to their authors retained in generated asset manifest. Internal asset fetcher uses a distinct User-Agent. No live API in shipped game.
+
+## V0.2 visual refinement
+Imported painted wooden table repurposed as a starter workbench and bench vice; imperial prop scale, neutral-graded concrete/plaster (original maps unchanged), wood and grass-path materials, glazing, sash, sill, slab joints, outlets, task lighting and fence. Six mobile-rendered views with HUD. No trees, lathe, house or new gameplay yet. Software rendering is not proof of iOS GPU performance.

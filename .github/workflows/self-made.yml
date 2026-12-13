@@ -19,7 +19,9 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: game/assets/generated
-          key: self-made-assets-v3
+          key: self-made-assets-v4
+          restore-keys: |
+            self-made-assets-v3
       - name: Download licensed assets
         run: |
           mkdir -p "$RUNNER_TEMP/visual"
@@ -29,11 +31,12 @@ jobs:
       - name: Prepare renderer
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri
+          sudo apt-get install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri python3-pil
+          /usr/bin/python3 tools/grade_surfaces.py
           curl -fsSL --retry 3 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o /tmp/godot.zip
           unzip -q /tmp/godot.zip -d /tmp/godot
           mkdir -p "$RUNNER_TEMP/visual"
-      - name: Import, smoke and render four views
+      - name: Import, smoke and render six views
         run: |
           set -euo pipefail
           G=/tmp/godot/Godot_v4.5.1-stable_linux.x86_64
@@ -43,14 +46,17 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path game --rendering-method mobile --resolution 1280x590 --audio-driver Dummy -- --visual --visual-dir="$RUNNER_TEMP/visual" 2>&1 | tee "$RUNNER_TEMP/visual/render.log"
           grep -F "SELF MADE VISUAL CAPTURE PASS" "$RUNNER_TEMP/visual/render.log"
           if grep -E 'SCRIPT ERROR|Parse Error|Missing model|Missing material' "$RUNNER_TEMP/visual/"*.log; then exit 1; fi
-          python3 - <<'PY'
+          /usr/bin/python3 - <<'PY'
           import pathlib,os,struct
           p=pathlib.Path(os.environ["RUNNER_TEMP"])/"visual"
           imgs=list(p.glob("*.png"))
-          assert len(imgs)==4
+          assert len(imgs)==6
           for f in imgs:
               b=f.read_bytes()
               assert b[:8]==b"\x89PNG\r\n\x1a\n" and len(b)>10000
+              from PIL import Image
+              im=Image.open(f).convert("RGB"); small=im.resize((64,32))
+              assert len(set(small.getdata()))>100, f"Uniform frame: {f.name}"
               print(f.name,struct.unpack(">II",b[16:24]),len(b))
           PY
       - uses: actions/upload-artifact@v4
@@ -58,7 +64,7 @@ jobs:
         with:
           name: SelfMade-visual-evidence
           path: ${{ runner.temp }}/visual/
-          retention-days: 7
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
           name: SelfMade-verified-assets
@@ -98,4 +104,4 @@ jobs:
         with:
           name: SelfMade-build-logs
           path: ${{ runner.temp }}/self-made-output/*.log
-          retention-days: 7
+          retention-days: 3
