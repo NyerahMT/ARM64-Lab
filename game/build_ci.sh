@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 VERSION=4.5.1
 BASE="https://github.com/godotengine/godot-builds/releases/download/$VERSION-stable"
-TOOLS="$HOME/.rackroom-godot-$VERSION"
+TOOLS="$HOME/.selfmade-godot-$VERSION"
 TEMPLATES="$HOME/Library/Application Support/Godot/export_templates/$VERSION.stable"
 OUT="$RUNNER_TEMP/self-made-output"
 mkdir -p "$TOOLS" "$TEMPLATES" "$OUT"

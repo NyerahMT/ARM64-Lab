@@ -19,11 +19,12 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: game/assets/generated
-          key: self-made-assets-v2
+          key: self-made-assets-v3
       - name: Download licensed assets
         run: |
           mkdir -p "$RUNNER_TEMP/visual"
           set -o pipefail
+          python3 -u tools/fetch_assets.py --self-test
           python3 -u tools/fetch_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/assets.log"
       - name: Prepare renderer
         run: |
@@ -61,7 +62,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: SelfMade-verified-assets
-          path: game/assets/generated/
+          path: |
+            game/assets/generated/
+            !game/assets/generated/**/*.import
+            !game/assets/generated/**/*.uid
           retention-days: 3
   device-ipa:
     needs: visual-benchmark

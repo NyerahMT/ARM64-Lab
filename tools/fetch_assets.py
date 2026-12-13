@@ -28,38 +28,78 @@ def fetch(rec,target):
     manifest.append({"path":str(target.relative_to(ROOT)),"url":rec["url"],"sha256":hashlib.sha256(b).hexdigest(),"license":"CC0","bytes":len(b)})
     return b
 def select(data,aliases,formats,slug):
-    for key in aliases:
-        if key not in data:continue
+    keys={k.casefold():k for k in data}
+    for alias in aliases:
+        key=keys.get(alias.casefold())
+        if key is None or not isinstance(data[key],dict):continue
+        resolutions={k.casefold():v for k,v in data[key].items()}
         for resolution in ("1k","2k","4k"):
-            item=data[key].get(resolution,{})
+            item=resolutions.get(resolution,{})
+            if not isinstance(item,dict):continue
+            item={k.casefold():v for k,v in item.items()}
             for ext in formats:
                 if isinstance(item.get(ext),dict) and "url" in item[ext]:
                     print("SELECT",slug,key,resolution,ext,flush=True)
                     return item[ext],ext
     raise RuntimeError(f"{slug}: no supported map {aliases}; available keys {list(data)}")
-for slug in ("concrete_floor","painted_plaster_wall","asphalt_floor"):
-    data=api(slug)
-    for aliases,short in ((("diffuse","diff","albedo","color"),"color"),(("nor_gl","normal_gl"),"normal"),(("rough","roughness"),"rough")):
-        rec,ext=select(data,aliases,("jpg","png"),slug)
-        fetch(rec,ROOT/slug/(short+"."+ext))
-for slug in ("metal_tool_chest","tool_cart","steel_frame_shelves_02","ratchet_wrench"):
-    data=api(slug)
-    rec,_=select(data,("gltf",),("gltf",),slug)
-    d=ROOT/slug
-    b=fetch(rec,d/"model.gltf")
-    dependencies=rec.get("include",{})
-    if not isinstance(dependencies,dict):raise RuntimeError("Unexpected glTF include format "+slug)
-    # Preserve glTF-relative paths; validate every external buffer/image.
-    for name,dep in dependencies.items():
-        rel=pathlib.PurePosixPath(urllib.parse.unquote(name))
-        if rel.is_absolute() or ".." in rel.parts:raise RuntimeError("Unsafe dependency path")
-        fetch(dep,d/rel)
-    gltf=json.loads(b)
-    for item in gltf.get("buffers",[])+gltf.get("images",[]):
-        uri=item.get("uri","")
-        if uri and not uri.startswith("data:") and not (d/urllib.parse.unquote(uri)).is_file():
-            raise RuntimeError("Missing glTF dependency "+slug+" "+uri)
-    print("MODEL READY",slug,flush=True)
-(ROOT/"credits.txt").write_text("CC0 assets from Poly Haven: https://polyhaven.com/\\n"+"\\n".join("https://polyhaven.com/a/"+s for s in ("concrete_floor","painted_plaster_wall","asphalt_floor","metal_tool_chest","tool_cart","steel_frame_shelves_02","ratchet_wrench"))+"\\n")
-(ROOT/"manifest.json").write_text(json.dumps(manifest,indent=2))
-print("ASSET INTEGRITY PASS",len(manifest), "files")
+
+TEXTURES=("concrete_floor","painted_plaster_wall","asphalt_floor")
+MODELS=("metal_tool_chest","tool_cart","steel_frame_shelves_02","ratchet_wrench")
+MAPS=((("diffuse","diff","albedo","color"),"color"),(("nor_gl","normal_gl"),"normal"),(("rough","roughness"),"rough"))
+
+def self_test():
+    # Reproduce exact capitalization in the failed live runner response.
+    rec={"url":"https://example.invalid/test.jpg"}
+    fixture={"Diffuse":{"1k":{"jpg":rec}},"Rough":{"2K":{"PNG":rec}},"nor_gl":{"1k":{"jpg":rec}}}
+    assert select(fixture,MAPS[0][0],("jpg","png"),"fixture")== (rec,"jpg")
+    assert select(fixture,MAPS[2][0],("jpg","png"),"fixture")== (rec,"png")
+    assert select(fixture,MAPS[1][0],("jpg","png"),"fixture")== (rec,"jpg")
+    assert select({"glTF":{"1k":{"GLTF":rec}}},("gltf",),("gltf",),"fixture")== (rec,"gltf")
+    try:select(fixture,("missing",),("jpg",),"fixture")
+    except RuntimeError:pass
+    else:raise AssertionError("Missing map accepted")
+    print("ASSET PARSER REGRESSION PASS")
+
+def main():
+    self_test()
+    # Resolve every manifest before transferring the large files; report all errors at once.
+    plan=[];errors=[]
+    for slug in TEXTURES+MODELS:
+        try:
+            data=api(slug)
+            if slug in TEXTURES:
+                for aliases,short in MAPS:
+                    rec,ext=select(data,aliases,("jpg","png"),slug)
+                    plan.append((slug,rec,ROOT/slug/(short+"."+ext),False))
+            else:
+                rec,_=select(data,("gltf",),("gltf",),slug)
+                if not isinstance(rec.get("include",{}),dict):raise RuntimeError("Unexpected glTF include format")
+                plan.append((slug,rec,ROOT/slug/"model.gltf",True))
+        except Exception as exc:
+            errors.append(f"{slug}: {exc}")
+    if errors:raise RuntimeError("Manifest preflight failures:\n"+"\n".join(errors))
+    print("ALL SEVEN MANIFESTS PASS",len(plan),"primary files",flush=True)
+    for slug,rec,target,is_model in plan:
+        data=fetch(rec,target)
+        if not is_model:continue
+        dependencies=rec.get("include",{})
+        d=target.parent
+        for name,dep in dependencies.items():
+            rel=pathlib.PurePosixPath(urllib.parse.unquote(name))
+            if rel.is_absolute() or ".." in rel.parts:raise RuntimeError("Unsafe dependency path")
+            fetch(dep,d/rel)
+        gltf=json.loads(data)
+        assert gltf["asset"]["version"].startswith("2")
+        for item in gltf.get("buffers",[])+gltf.get("images",[]):
+            uri=item.get("uri","")
+            if uri and not uri.startswith("data:") and not (d/urllib.parse.unquote(uri)).is_file():
+                raise RuntimeError("Missing glTF dependency "+slug+" "+uri)
+        print("MODEL READY",slug,flush=True)
+    (ROOT/"credits.txt").write_text("CC0 assets from Poly Haven: https://polyhaven.com/\n"+"\n".join("https://polyhaven.com/a/"+s for s in TEXTURES+MODELS)+"\n")
+    (ROOT/"manifest.json").write_text(json.dumps(manifest,indent=2))
+    print("ASSET INTEGRITY PASS",len(manifest),"files")
+
+if __name__=="__main__":
+    import sys
+    if "--self-test" in sys.argv:self_test()
+    else:main()
