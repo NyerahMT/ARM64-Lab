@@ -5,7 +5,7 @@ VERSION=4.5.1
 BASE="https://github.com/godotengine/godot-builds/releases/download/$VERSION-stable"
 TOOLS="$HOME/.rackroom-godot-$VERSION"
 TEMPLATES="$HOME/Library/Application Support/Godot/export_templates/$VERSION.stable"
-OUT="$RUNNER_TEMP/rackroom-native-output"
+OUT="$RUNNER_TEMP/self-made-output"
 mkdir -p "$TOOLS" "$TEMPLATES" "$OUT"
 echo "::group::Apple toolchain"
 uname -m
@@ -34,18 +34,18 @@ fi
 echo "::group::Godot import and scene validation"
 "$GODOT" --headless --path "$ROOT" --editor --import --quit 2>&1 | tee "$OUT/import.log"
 "$GODOT" --headless --path "$ROOT" --quit-after 300 -- --smoke 2>&1 | tee "$OUT/smoke.log"
-grep -F "GODOT NATIVE SMOKE PASS" "$OUT/smoke.log"
+grep -F "SELF MADE SMOKE PASS" "$OUT/smoke.log"
 if grep -E 'SCRIPT ERROR|Parse Error' "$OUT/import.log" "$OUT/smoke.log"; then exit 1; fi
 echo "::endgroup::"
 echo "::group::Export native Xcode project"
 # Placeholder team ID is only for generating the project. No Apple identity is used.
-"$GODOT" --headless --path "$ROOT" --export-release iOS "$OUT/Rackroom.ipa" 2>&1 | tee "$OUT/export.log"
-test -d "$OUT/Rackroom.xcodeproj"
-xcodebuild -project "$OUT/Rackroom.xcodeproj" -list
+"$GODOT" --headless --path "$ROOT" --export-release iOS "$OUT/SelfMade.ipa" 2>&1 | tee "$OUT/export.log"
+test -d "$OUT/SelfMade.xcodeproj"
+xcodebuild -project "$OUT/SelfMade.xcodeproj" -list
 echo "::endgroup::"
 echo "::group::Compile unsigned iPhoneOS application"
-xcodebuild -project "$OUT/Rackroom.xcodeproj" -scheme Rackroom -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$OUT/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" IPHONEOS_DEPLOYMENT_TARGET=16.0 TARGETED_DEVICE_FAMILY="1,2" build 2>&1 | tee "$OUT/xcode.log"
-APP="$OUT/DerivedData/Build/Products/Release-iphoneos/Rackroom.app"
+xcodebuild -project "$OUT/SelfMade.xcodeproj" -scheme SelfMade -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$OUT/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" IPHONEOS_DEPLOYMENT_TARGET=16.0 TARGETED_DEVICE_FAMILY="1,2" build 2>&1 | tee "$OUT/xcode.log"
+APP="$OUT/DerivedData/Build/Products/Release-iphoneos/SelfMade.app"
 test -f "$APP/Info.plist"
 EXE="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")"
 test -x "$APP/$EXE"
@@ -56,19 +56,19 @@ xcrun vtool -show-build "$APP/$EXE" | tee "$OUT/platform.log"
 grep -Eq "platform[[:space:]]+IOS([[:space:]]|$)" "$OUT/platform.log"
 find "$APP" -name '*.pck' -print | grep .
 mkdir -p "$OUT/package/Payload"
-ditto "$APP" "$OUT/package/Payload/Rackroom.app"
-(cd "$OUT/package" && zip -qry "$OUT/Rackroom-native-unsigned.ipa" Payload)
-unzip -tq "$OUT/Rackroom-native-unsigned.ipa"
-python3 - "$OUT/Rackroom-native-unsigned.ipa" <<'PY'
+ditto "$APP" "$OUT/package/Payload/SelfMade.app"
+(cd "$OUT/package" && zip -qry "$OUT/SelfMade-native-unsigned.ipa" Payload)
+unzip -tq "$OUT/SelfMade-native-unsigned.ipa"
+python3 - "$OUT/SelfMade-native-unsigned.ipa" <<'PY'
 import sys, zipfile, plistlib, struct
 with zipfile.ZipFile(sys.argv[1]) as z:
-    root="Payload/Rackroom.app/"
+    root="Payload/SelfMade.app/"
     info=plistlib.loads(z.read(root+"Info.plist"))
     exe=z.getinfo(root+info["CFBundleExecutable"])
     assert exe.file_size>1000000 and (exe.external_attr >> 16) & 0o111
     assert any(n.startswith(root) and n.endswith(".pck") for n in z.namelist())
     print("IPA PAYLOAD PASS", info["CFBundleIdentifier"], exe.file_size, "bytes")
 PY
-shasum -a 256 "$OUT/Rackroom-native-unsigned.ipa" | tee "$OUT/SHA256.txt"
+shasum -a 256 "$OUT/SelfMade-native-unsigned.ipa" | tee "$OUT/SHA256.txt"
 echo "NATIVE IPA PASS"
 echo "::endgroup::"

@@ -1,0 +1,94 @@
+name: Self Made — rendering foundation
+on:
+  push:
+    branches: [self-made-ios]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: self-made-ios
+  cancel-in-progress: true
+jobs:
+  visual-benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: game/assets/generated
+          key: self-made-assets-v1
+      - name: Download licensed assets
+        run: python3 tools/fetch_assets.py
+      - name: Prepare renderer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri
+          curl -fsSL --retry 3 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          mkdir -p "$RUNNER_TEMP/visual"
+      - name: Import, smoke and render four views
+        run: |
+          set -euo pipefail
+          G=/tmp/godot/Godot_v4.5.1-stable_linux.x86_64
+          "$G" --headless --path game --editor --import --quit 2>&1 | tee "$RUNNER_TEMP/visual/import.log"
+          "$G" --headless --path game --quit-after 300 -- --smoke 2>&1 | tee "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "SELF MADE SMOKE PASS" "$RUNNER_TEMP/visual/smoke.log"
+          xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path game --rendering-method mobile --resolution 1280x590 --audio-driver Dummy -- --visual --visual-dir="$RUNNER_TEMP/visual" 2>&1 | tee "$RUNNER_TEMP/visual/render.log"
+          grep -F "SELF MADE VISUAL CAPTURE PASS" "$RUNNER_TEMP/visual/render.log"
+          if grep -E 'SCRIPT ERROR|Parse Error|Missing model|Missing material' "$RUNNER_TEMP/visual/"*.log; then exit 1; fi
+          python3 - <<'PY'
+          import pathlib,os,struct
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"visual"
+          imgs=list(p.glob("*.png"))
+          assert len(imgs)==4
+          for f in imgs:
+              b=f.read_bytes()
+              assert b[:8]==b"\x89PNG\r\n\x1a\n" and len(b)>10000
+              print(f.name,struct.unpack(">II",b[16:24]),len(b))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SelfMade-visual-evidence
+          path: ${{ runner.temp }}/visual/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SelfMade-verified-assets
+          path: game/assets/generated/
+          retention-days: 3
+  device-ipa:
+    needs: visual-benchmark
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: SelfMade-verified-assets
+          path: game/assets/generated
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rackroom-godot-4.5.1
+            ~/Library/Application Support/Godot/export_templates/4.5.1.stable/ios.zip
+          key: rackroom-godot-ios-4.5.1-macos-arm64-v1
+      - run: bash game/build_ci.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SelfMade-native-iOS-unsigned
+          path: |
+            ${{ runner.temp }}/self-made-output/SelfMade-native-unsigned.ipa
+            ${{ runner.temp }}/self-made-output/SHA256.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SelfMade-build-logs
+          path: ${{ runner.temp }}/self-made-output/*.log
+          retention-days: 7

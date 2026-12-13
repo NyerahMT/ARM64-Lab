@@ -1,0 +1,21 @@
+# Self Made — native iOS visual foundation
+An original first-person American home workshop / engineering life simulator. This isolated branch contains no Rackroom or MX Bikes content.
+
+## Milestone 01: rendering benchmark
+24 × 22 ft garage, 9 ft ceiling, open overhead door, window, built-in bench, imported CC0 workshop props, authored surface textures, daylight/night lighting and first-person movement. Godot 4.5.1 Mobile; public runners only. Internal SI units, all player-facing measurements imperial. No economy or manufacturing yet.
+ 
+## Quality gates
+- Fetch named licensed assets and verify file hashes where provided; no silent placeholder props.
+- Import and run headless smoke checks.
+- Render actual Mobile-renderer daylight and nighttime frames using software Vulkan.
+- Publish PNGs and logs, not just screenshots of a mockup.
+- Native unsigned iOS build only after the automated render gate passes. Human visual acceptance and physical-device performance remain separate gates.
+- Do not expand scene scope until visual review.
+ 
+## Local run
+python3 tools/fetch_assets.py
+godot --path game --editor
+WASD / right mouse drag; N toggles night; mobile left drag moves and right drag looks. Day/night toggle in HUD.
+ 
+## Credits
+Poly Haven (https://polyhaven.com), CC0 asset downloads, attribution to their authors retained in generated asset manifest. Internal asset fetcher uses a distinct User-Agent. No live API in shipped game.
