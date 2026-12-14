@@ -26,6 +26,9 @@ var liquid:PackedFloat32Array
 var height:PackedFloat32Array
 var peak:PackedFloat32Array
 var potential:PackedFloat32Array
+var flow_x:PackedFloat32Array
+var flow_z:PackedFloat32Array
+const FLOW_MEMORY:float=.76
 var elapsed:float=0
 var torch_x:float=START
 var current:float=160.0
@@ -68,7 +71,7 @@ func column_cold(x:int)->bool:
 func _init():
  reset()
 func reset():
- for a in ["enthalpy","temp","liquid","height","peak","potential"]:
+ for a in ["enthalpy","temp","liquid","height","peak","potential","flow_x","flow_z"]:
   var arr=PackedFloat32Array();arr.resize(N)
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
@@ -164,33 +167,47 @@ func advance():
    deposited+=retained;rejected+=volume-retained
   else:rejected+=volume
  # Height potential approximates hydrostatic leveling, capillary curvature,
- # arc pressure and outward thermocapillary forcing. This is overdamped
- # shallow-surface transport, not resolved inertial Navier-Stokes.
+ # arc pressure and outward thermocapillary forcing. Persistent edge flux
+ # adds damped inertia; forcing is an artistic reduced-order approximation.
  for z in range(1,NZ-1):
   var pz=(float(z)-(NZ-1)*.5)*DX
   for x in range(lo,hi+1):
    var i=index(x,z)
    if liquid[i]<.02:continue
    var px=float(x)*DX-torch_x
-   var arc=.30*exp(-(px*px+pz*pz)/5.0) if heat_on else 0.0
+   var pressure=0.0
+   if heat_on:
+    # Bounded oscillatory pressure, and a localized continuous-wire disturbance.
+    # These drive conservative real height transport, not a painted ripple.
+    pressure=(.38+.11*sin(TAU*5.1*elapsed)+.045*sin(TAU*8.3*elapsed))*exp(-(px*px+pz*pz)/4.8)
+    if filler and elapsed>PREHEAT:
+     var wx=px+1.4
+     pressure+=(.10+.085*sin(TAU*6.7*elapsed))*exp(-(wx*wx+pz*pz)/1.5)
    var curvature=(height[i-1]+height[i+1]+height[i-NX]+height[i+NX]-4.0*height[i])/(DX*DX)
-   potential[i]=height[i]-.24*curvature+arc+.0010*(temp[i]-TS)
+   potential[i]=height[i]-.30*curvature+pressure+.0010*(temp[i]-TS)
  # Pairwise flux conserves volume, and a frozen cell cannot be moved.
  for z in range(1,NZ-1):
   for x in range(lo,hi+1):
    var i=index(x,z)
-   if liquid[i]<.02:continue
-   if x<hi:transfer(i,i+1)
-   if z<NZ-2:transfer(i,i+NX)
-func transfer(i:int,j:int):
+   if liquid[i]<.02:
+    flow_x[i]=0.0;flow_z[i]=0.0;continue
+   if x<hi:flow_x[i]=transfer(i,i+1,flow_x[i])
+   else:flow_x[i]=0.0
+   if z<NZ-2:flow_z[i]=transfer(i,i+NX,flow_z[i])
+   else:flow_z[i]=0.0
+func transfer(i:int,j:int,previous:float)->float:
  var mobility=minf(liquid[i],liquid[j])
- if mobility<.02:return
- var delta=clampf((potential[i]-potential[j])*2.8*mobility*DT,-.065,.065)
+ if mobility<.02:return 0.0
+ var drive=(potential[i]-potential[j])*4.2*mobility*DT
+ # Decay at the freeze front. Carry only flux actually transported last step.
+ var memory=FLOW_MEMORY*sqrt(mobility)
+ var delta=clampf(previous*memory+drive*(1.0-memory),-.065,.065)
  if delta>0:
   delta=minf(delta,minf(height[i]+.92,3.8-height[j]))
  else:
   delta=-minf(-delta,minf(height[j]+.92,3.8-height[i]))
  height[i]-=delta;height[j]+=delta
+ return delta
 func volume()->float:
  var v=0.0
  for q in height:v+=q
@@ -201,13 +218,17 @@ func surface_range()->Vector2:
   low=minf(low,q);high=maxf(high,q)
  return Vector2(low,high)
 func image()->Image:
- var bytes=PackedByteArray();bytes.resize(N*4)
+ # Half-float state eliminates visible 8-bit height quantization (~20 microns).
+ # Normalize channels exactly as before; conversion is native engine code.
+ var pixels=PackedFloat32Array();pixels.resize(N*4)
  for i in range(N):
-  bytes[i*4]=clampi(roundi((height[i]+1.0)*51.0),0,255)
-  bytes[i*4+1]=clampi(roundi((temp[i]-AMBIENT)/2500.0*255.0),0,255)
-  bytes[i*4+2]=clampi(roundi(liquid[i]*255.0),0,255)
-  bytes[i*4+3]=clampi(roundi((peak[i]-AMBIENT)/2500.0*255.0),0,255)
- return Image.create_from_data(NX,NZ,false,Image.FORMAT_RGBA8,bytes)
+  pixels[i*4]=clampf((height[i]+1.0)/5.0,0.0,1.0)
+  pixels[i*4+1]=clampf((temp[i]-AMBIENT)/2500.0,0.0,1.0)
+  pixels[i*4+2]=liquid[i]
+  pixels[i*4+3]=clampf((peak[i]-AMBIENT)/2500.0,0.0,1.0)
+ var result=Image.create_from_data(NX,NZ,false,Image.FORMAT_RGBAF,pixels.to_byte_array())
+ result.convert(Image.FORMAT_RGBAH)
+ return result
 func validate()->bool:
  var t=get_script().new()
  # Check enthalpy landmarks and stable explicit conduction coefficient.
@@ -265,4 +286,22 @@ func validate()->bool:
  if absf(revisit.torch_x-25.0)>.001 or revisit.peak[revisit.index(65,17)]<old_peak:return false
  if absf(revisit.volume()-revisit.deposited)>maxf(.02,revisit.deposited*.002):return false
  print("WELD TRAVEL PASS speed conversion, hold heating, forward/reverse 0.025 in jog, arc-off jog, revisit and volume")
+ var motion=get_script().new()
+ var m0:int=motion.index(20,17)
+ var m1:int=motion.index(21,17)
+ motion.liquid[m0]=1.0;motion.liquid[m1]=1.0
+ motion.height[m0]=.6;motion.potential[m0]=.6
+ var v0:float=motion.volume()
+ var flux:float=motion.transfer(m0,m1,0.0)
+ motion.potential[m0]=0.0;motion.potential[m1]=0.0
+ var follow:float=motion.transfer(m0,m1,flux)
+ if flux<=0.0 or follow<=0.0 or follow>=flux:return false
+ motion.liquid[m1]=0.0
+ var solid_height:float=motion.height[m1]
+ if motion.transfer(m0,m1,follow)!=0.0 or motion.height[m1]!=solid_height:return false
+ if absf(motion.volume()-v0)>.0001:return false
+ var state:Image=motion.image()
+ if state.get_format()!=Image.FORMAT_RGBAH:return false
+ if absf(state.get_pixel(20,17).r*5.0-1.0-motion.height[m0])>.003:return false
+ print("WELD INERTIA PASS damped carry, freeze gate, conservative transfer and half-float state")
  return true

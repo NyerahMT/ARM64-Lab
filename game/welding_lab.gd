@@ -3,6 +3,10 @@ const U=preload("res://units.gd")
 const Door=preload("res://sectional_door.gd")
 const Solver=preload("res://weld_solver.gd")
 const Surface=preload("res://weld_surface.gdshader")
+const Ceramic=preload("res://weld_ceramic.gdshader")
+const Plasma=preload("res://weld_plasma.gdshader")
+const ELECTRODE_TIP:float=.004
+const WIRE_ENTRY_MM:float=-1.4
 const W=24.0*U.FOOT
 const D=22.0*U.FOOT
 const H=9.0*U.FOOT
@@ -36,9 +40,11 @@ var arc:Node3D
 var arc_light:OmniLight3D
 var wire:MeshInstance3D
 var wire_tip=Vector3(-.0014,0,0)
-var wire_base=Vector3(-.034,.026,.009)
+var wire_base=Vector3(-.028,.022,.006)
 var arc_shell:MeshInstance3D
-var arc_core:MeshInstance3D
+var plasma_mat:ShaderMaterial
+var wire_end:MeshInstance3D
+var torch_parts:int=0
 var telemetry:Label
 var run_button:Button
 var filler_button:Button
@@ -123,8 +129,12 @@ func build_bench():
  add_weld_asset("welding-screen",Vector3(1.8,0,-2.65),1.92,0)
  add_weld_asset("steel-stock-rack",Vector3(.05,0,-2.89),1.90,0)
  add_weld_asset("auto-darkening-welding-helmet",Vector3(-.62,.96,-1.68),.30,20)
- # Simple authored fixed travel fixture. Not a robotic manipulator yet.
- box_part("Travel rail",ORIGIN+Vector3(0,.17,-.24),Vector3(.65,.055,.06),frame)
+ # Machined guideway and rail, joined to the moving carriage.
+ box_part("Travel beam",ORIGIN+Vector3(0,.17,-.24),Vector3(.65,.055,.06),frame)
+ for y in [.153,.187]:
+  box_part("Precision guide rail",ORIGIN+Vector3(0,y,-.202),Vector3(.62,.010,.016),steel)
+ for x in [-.29,-.145,0.0,.145,.29]:
+  box_part("Rail fastener pad",ORIGIN+Vector3(x,.187,-.194),Vector3(.012,.012,.004),frame)
  for x in [-.31,.31]:box_part("Rail support",ORIGIN+Vector3(x,.071,-.24),Vector3(.05,.19,.05),frame)
 func add_weld_asset(slug:String,p:Vector3,height:float,angle:float):
  var resource="res://assets/generated/weld/"+slug+".glb"
@@ -150,7 +160,7 @@ func build_plate():
  var xs=PackedFloat32Array();var zs=PackedFloat32Array()
  xs.append(-width*.5);zs.append(-depth*.5)
  for x in range((Solver.NX-1)*2+1):xs.append((float(x)/float((Solver.NX-1)*2)-.5)*length)
- for z in range((Solver.NZ-1)*2+1):zs.append((float(z)/float((Solver.NZ-1)*2)-.5)*strip)
+ for z in range((Solver.NZ-1)*3+1):zs.append((float(z)/float((Solver.NZ-1)*3)-.5)*strip)
  xs.append(width*.5);zs.append(depth*.5)
  for zz in zs:
   for xx in xs:
@@ -166,7 +176,7 @@ func build_plate():
  mesh.custom_aabb=AABB(Vector3(-width*.5,-.002,-depth*.5),Vector3(width,.007,depth))
  var n=MeshInstance3D.new();n.name="Continuous plate and weld surface";n.mesh=mesh;add_child(n);n.position=ORIGIN
  field=ImageTexture.create_from_image(solver.image())
- surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);n.material_override=surface_mat
+ surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);surface_mat.set_shader_parameter("grid_size",Vector2(Solver.NX,Solver.NZ));surface_mat.set_shader_parameter("physical_size",Vector2(length,strip));n.material_override=surface_mat
  for item in ["color","roughness","normal"]:
   var tex_=load("res://assets/generated/weld/steel_"+item+".jpg") as Texture2D
   if tex_==null:error_count+=1;push_error("WELD LAB FAIL steel "+item)
@@ -178,50 +188,119 @@ func cylinder(parent:Node3D,p:Vector3,top:float,bottom:float,length:float,m:Mate
  var n=MeshInstance3D.new();n.mesh=mesh;n.material_override=m;parent.add_child(n);n.position=p;return n
 func emissive(c:Color,e:float)->StandardMaterial3D:
  var m=paint(c,.25);m.emission_enabled=true;m.emission=c;m.emission_energy_multiplier=e;return m
-func cup_mesh()->ArrayMesh:
- var profile=[Vector2(.0048,.010),Vector2(.0061,.010),Vector2(.0064,.011),Vector2(.0058,.029),Vector2(.0047,.034),Vector2(.0037,.034),Vector2(.0038,.012),Vector2(.0048,.010)]
+# Profile points are (radius, height), in meters. Smooth around the ring,
+# preserve shoulder edges along the axis. Closed hollow profiles are explicit.
+func turned_mesh(profile:Array,segments:int=48)->ArrayMesh:
  var st=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
  for k in range(profile.size()-1):
-  for j in range(48):
-   var a=TAU*float(j)/48.0;var b=TAU*float(j+1)/48.0
-   var p:Vector2=profile[k];var q:Vector2=profile[k+1]
-   var v0=Vector3(cos(a)*p.x,p.y,sin(a)*p.x);var v1=Vector3(cos(b)*p.x,p.y,sin(b)*p.x)
-   var v2=Vector3(cos(a)*q.x,q.y,sin(a)*q.x);var v3=Vector3(cos(b)*q.x,q.y,sin(b)*q.x)
-   for v in [v0,v2,v1,v1,v2,v3]:st.add_vertex(v)
- st.generate_normals()
+  var p:Vector2=profile[k];var q:Vector2=profile[k+1]
+  var edge=q-p
+  var normal_2=Vector2(edge.y,-edge.x).normalized()
+  for j in range(segments):
+   var alpha=TAU*float(j)/float(segments);var beta=TAU*float(j+1)/float(segments)
+   var ra=Vector3(cos(alpha),0,sin(alpha));var rb=Vector3(cos(beta),0,sin(beta))
+   var va=ra*p.x+Vector3.UP*p.y;var vb=rb*p.x+Vector3.UP*p.y
+   var vc=ra*q.x+Vector3.UP*q.y;var vd=rb*q.x+Vector3.UP*q.y
+   var na=ra*normal_2.x+Vector3.UP*normal_2.y;var nb=rb*normal_2.x+Vector3.UP*normal_2.y
+   var vertices=[va,vb,vc,vb,vd,vc];var normals=[na,nb,na,nb,nb,na]
+   for i in range(6):
+    st.set_normal(normals[i]);st.add_vertex(vertices[i])
  return st.commit()
+func turned_part(title:String,profile:Array,m:Material,p:Vector3=Vector3.ZERO)->MeshInstance3D:
+ var n=MeshInstance3D.new();n.name=title;n.mesh=turned_mesh(profile);n.material_override=m;torch.add_child(n);n.position=p
+ return n
+func torch_box(title:String,p:Vector3,dimensions:Vector3,m:Material)->MeshInstance3D:
+ var mesh=BoxMesh.new();mesh.size=dimensions
+ var n=MeshInstance3D.new();n.name=title;n.mesh=mesh;n.material_override=m;torch.add_child(n);n.position=p
+ return n
 func aim_segment(n:MeshInstance3D,a:Vector3,b:Vector3):
  var d=b-a
- var mesh=n.mesh as CylinderMesh;mesh.height=d.length()
+ var mesh=n.mesh as CylinderMesh;mesh.height=maxf(d.length(),.00001)
  n.position=(a+b)*.5
  var up=d.normalized()
+ if up.length_squared()<.00001:up=Vector3.UP
  var x=up.cross(Vector3.FORWARD).normalized()
  if x.length_squared()<.001:x=up.cross(Vector3.RIGHT).normalized()
  n.basis=Basis(x,up,x.cross(up).normalized())
+func tube_path(points:Array,radius:float,m:Material):
+ # Rounded segments share end positions; the small joints are hidden under hose sleeves.
+ for j in range(points.size()-1):
+  var n=cylinder(torch,Vector3.ZERO,radius,radius,.01,m)
+  aim_segment(n,points[j],points[j+1])
+  if j>0:
+   var ball=SphereMesh.new();ball.radius=radius;ball.height=radius*2.0;ball.radial_segments=12;ball.rings=6
+   var join=MeshInstance3D.new();join.mesh=ball;join.material_override=m;torch.add_child(join);join.position=points[j]
 func sample_height(x:float,z:float)->float:
- var xx=clampi(roundi(x/Solver.DX),0,Solver.NX-1)
- var zz=clampi(roundi(z/Solver.DX+(Solver.NZ-1)*.5),0,Solver.NZ-1)
- return solver.height[zz*Solver.NX+xx]*.001
+ var u=clampf(x/Solver.DX,0.0,float(Solver.NX-1))
+ var v=clampf(z/Solver.DX+float(Solver.NZ-1)*.5,0.0,float(Solver.NZ-1))
+ var ix=floori(u);var iz=floori(v)
+ var jx=mini(ix+1,Solver.NX-1);var jz=mini(iz+1,Solver.NZ-1)
+ var h0=lerpf(solver.height[iz*Solver.NX+ix],solver.height[iz*Solver.NX+jx],u-float(ix))
+ var h1=lerpf(solver.height[jz*Solver.NX+ix],solver.height[jz*Solver.NX+jx],u-float(ix))
+ return lerpf(h0,h1,v-float(iz))*.001
 func build_torch():
- torch=Node3D.new();add_child(torch)
- var ceramic=paint(Color("#a57568"),.43)
- ceramic.cull_mode=BaseMaterial3D.CULL_DISABLED
- var body=paint(Color("#292c30"),.42,.15)
- var metal=paint(Color("#b8b8af"),.36,.78)
- var cup=MeshInstance3D.new();cup.mesh=cup_mesh();cup.material_override=ceramic;torch.add_child(cup)
- cylinder(torch,Vector3(0,.045,0),.011,.010,.025,body)
- cylinder(torch,Vector3(0,.013,0),.0012,.0012,.017,metal)
- cylinder(torch,Vector3(0,.0043,0),.0012,.00013,.0026,metal)
- cylinder(torch,Vector3(0,.075,0),.008,.008,.040,body)
- var bracket=BoxMesh.new();bracket.size=Vector3(.035,.032,.24)
- var n=MeshInstance3D.new();n.mesh=bracket;n.material_override=body;torch.add_child(n);n.position=Vector3(0,.11,-.12)
- arc=Node3D.new();torch.add_child(arc)
- arc_shell=cylinder(arc,Vector3.ZERO,.00045,.00145,.003,emissive(Color("#9cb7e9"),.65))
- arc_core=cylinder(arc,Vector3.ZERO,.00016,.00065,.003,emissive(Color("#fff0c9"),1.55))
- arc_light=OmniLight3D.new();arc.add_child(arc_light);arc_light.position=Vector3(0,.007,0);arc_light.omni_range=.045;arc_light.light_energy=.012;arc_light.light_color=Color("#d3dded")
- wire=cylinder(torch,Vector3.ZERO,.0006,.0006,.026,metal)
- var guide=cylinder(torch,Vector3.ZERO,.0021,.0021,.024,body)
- aim_segment(guide,wire_base,wire_base+(wire_base-wire_tip).normalized()*.022)
+ torch=Node3D.new();torch.name="Machine GTAW carriage";add_child(torch)
+ var ceramic=ShaderMaterial.new();ceramic.shader=Ceramic
+ var body=paint(Color("#24282b"),.40,.18)
+ var rubber=paint(Color("#202427"),.69,.02)
+ var metal=paint(Color("#9b9fa1"),.27,.85)
+ var brass=paint(Color("#aa8352"),.32,.78)
+ var copper=paint(Color("#9d6746"),.39,.82)
+ var dark_steel=paint(Color("#414b50"),.34,.80)
+ # Hollow contoured ceramic cup: rolled rim, flare, neck, and inner bore.
+ turned_part("Alumina cup",[Vector2(.0048,.010),Vector2(.00635,.010),Vector2(.00675,.0107),Vector2(.00685,.0125),Vector2(.00645,.019),Vector2(.00575,.027),Vector2(.00545,.031),Vector2(.00545,.035),Vector2(.0039,.035),Vector2(.0039,.028),Vector2(.0046,.016),Vector2(.0048,.010)],ceramic)
+ # Visible gas-lens assembly inside the cup; central bore remains open.
+ turned_part("Gas lens",[Vector2(.00135,.016),Vector2(.00355,.016),Vector2(.00375,.0175),Vector2(.00375,.025),Vector2(.00135,.025),Vector2(.00135,.016)],brass)
+ for k in range(10):
+  var ang=TAU*float(k)/10.0
+  cylinder(torch,Vector3(cos(ang)*.00265,.0158,sin(ang)*.00265),.00026,.00026,.0003,dark_steel)
+ # Electrode shank, long ground point and hot-end collar.
+ cylinder(torch,Vector3(0,.0174,0),.0012,.0012,.0172,metal)
+ turned_part("Ground tungsten",[Vector2(.00009,ELECTRODE_TIP),Vector2(.00024,.0048),Vector2(.00072,.007),Vector2(.0012,.009),Vector2(.0012,.0100)],metal)
+ turned_part("Collet nut",[Vector2(.0054,.034),Vector2(.0070,.034),Vector2(.0074,.0355),Vector2(.0074,.039),Vector2(.0066,.0405)],brass)
+ cylinder(torch,Vector3(0,.042,0),.0072,.0072,.004,copper)
+ turned_part("Water cooled barrel",[Vector2(.0070,.044),Vector2(.0090,.044),Vector2(.0098,.047),Vector2(.0098,.071),Vector2(.0088,.074),Vector2(.0088,.089),Vector2(.0071,.091)],body)
+ for y in [.049,.052,.068,.071,.084]:
+  cylinder(torch,Vector3(0,y,0),.0101,.0101,.0011,rubber)
+ cylinder(torch,Vector3(0,.094,0),.0084,.0084,.008,dark_steel)
+ cylinder(torch,Vector3(0,.1005,0),.0068,.0068,.005,rubber)
+ cylinder(torch,Vector3(0,.107,0),.0064,.0070,.008,body)
+ # Rigid mount with clamp, actual rail block and bridge.
+ turned_part("Split barrel clamp",[Vector2(.0099,.060),Vector2(.0130,.060),Vector2(.0130,.075),Vector2(.0099,.075),Vector2(.0099,.060)],dark_steel)
+ for side in [-1.0,1.0]:
+  torch_box("Clamp lug",Vector3(side*.0125,.0675,-.005),Vector3(.007,.012,.015),dark_steel)
+  cylinder(torch,Vector3(side*.014,.074,-.005),.0021,.0021,.004,metal)
+ torch_box("Torch holder",Vector3(0,.073,-.042),Vector3(.027,.025,.071),dark_steel)
+ torch_box("Height slide",Vector3(0,.117,-.083),Vector3(.040,.116,.032),body)
+ for x in [-.012,.012]:torch_box("Slide guide",Vector3(x,.117,-.063),Vector3(.007,.103,.008),metal)
+ torch_box("Bridge arm",Vector3(0,.170,-.144),Vector3(.044,.033,.122),dark_steel)
+ torch_box("Linear carriage",Vector3(0,.170,-.202),Vector3(.081,.050,.033),metal)
+ for x in [-.029,.029]:
+  for y in [.155,.185]:
+   var fastener=cylinder(torch,Vector3(x,y,-.181),.003,.003,.004,dark_steel);fastener.rotation.x=PI*.5
+ # Mechanically attached adjustable feeder guide; wire originates at its tip.
+ var guide_end=wire_base+(wire_base-Vector3(WIRE_ENTRY_MM*.001,0,0)).normalized()*.026
+ var guide=cylinder(torch,Vector3.ZERO,.0032,.0020,.025,brass);aim_segment(guide,wire_base,guide_end)
+ var sleeve=cylinder(torch,Vector3.ZERO,.0043,.0043,.014,body);aim_segment(sleeve,guide_end,guide_end+(guide_end-wire_base).normalized()*.014)
+ var support=cylinder(torch,Vector3.ZERO,.004,.004,.03,dark_steel)
+ aim_segment(support,guide_end+Vector3(0,.003,0),Vector3(-.018,.080,-.052))
+ torch_box("Wire guide mount",Vector3(-.020,.082,-.060),Vector3(.020,.020,.026),dark_steel)
+ # Hoses sweep from rear connectors to the moving carriage cable support.
+ for k in range(3):
+  var x=float(k-1)*.005
+  var hose_mat=rubber if k!=1 else paint(Color("#344955"),.63)
+  tube_path([Vector3(x,.108,0),Vector3(x,.124,-.006),Vector3(x,.139,-.028),Vector3(x,.148,-.055),Vector3(x,.156,-.095),Vector3(x,.191,-.150),Vector3(x,.205,-.204)],.0026,hose_mat)
+ torch_box("Hose retention saddle",Vector3(0,.202,-.203),Vector3(.026,.008,.026),body)
+ wire=cylinder(torch,Vector3.ZERO,.0006,.0006,.026,metal);wire.name="Continuous filler"
+ wire_end=cylinder(torch,Vector3.ZERO,.0006,.00018,.0012,metal);wire_end.name="Filler melt contact"
+ arc=Node3D.new();arc.name="Transparent plasma";torch.add_child(arc)
+ arc_shell=MeshInstance3D.new();arc_shell.name="Emission volume proxy"
+ var proxy=BoxMesh.new();proxy.size=Vector3.ONE;arc_shell.mesh=proxy
+ plasma_mat=ShaderMaterial.new();plasma_mat.shader=Plasma;arc_shell.material_override=plasma_mat
+ arc_shell.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;arc.add_child(arc_shell)
+ arc_light=OmniLight3D.new();arc.add_child(arc_light);arc_light.position=Vector3(0,.006,0);arc_light.omni_range=.052;arc_light.light_energy=.026;arc_light.light_color=Color("#d9e4ff")
+ torch_parts=torch.find_children("*","MeshInstance3D",true,false).size()
+ print("WELD TORCH PASS ",torch_parts," meshes; hollow ceramic, gas lens, tapered tungsten, feeder, carriage and hoses")
 func make_reflection():
  # Mobile-compatible mirrored camera of the real torch meshes. Restrict to
  # layer 2; no recursive plate draw. Shader flips X, perturbs using normals.
@@ -262,26 +341,35 @@ func update_audio(dt:float):
 func update_visuals():
  field.update(solver.image())
  var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0)
- torch.position=p;arc.visible=solver.heat_on;arc_light.visible=solver.heat_on
- wire_tip=Vector3(-.0014,sample_height(solver.torch_x-1.4,0.0)+.00012,0)
- aim_segment(wire,wire_tip,wire_base);wire.visible=solver.filler
- var foot=Vector3(0,sample_height(solver.torch_x,0.0)+.00008,0)
- var tip=Vector3(0,maxf(.003,foot.y+.0006),0)
- aim_segment(arc_shell,foot,tip);aim_segment(arc_core,foot,tip)
+ torch.position=p
+ wire_tip=Vector3(WIRE_ENTRY_MM*.001,sample_height(solver.torch_x+WIRE_ENTRY_MM,0.0)+.00008,0)
+ var wire_neck=wire_tip+(wire_base-wire_tip).normalized()*.0011
+ aim_segment(wire,wire_neck,wire_base);aim_segment(wire_end,wire_tip,wire_neck)
+ wire.visible=solver.filler;wire_end.visible=solver.filler
+ var foot=Vector3(0,sample_height(solver.torch_x,0.0)+.00006,0)
+ var tip=Vector3(0,ELECTRODE_TIP,0)
+ var gap=maxf(tip.y-foot.y,.0003)
+ arc.visible=solver.heat_on and tip.y-foot.y>.0003
+ arc_light.visible=arc.visible
+ arc_shell.position=(foot+tip)*.5
+ arc_shell.scale=Vector3(.0066,gap,.0066)
+ plasma_mat.set_shader_parameter("phase_time",solver.elapsed)
+ plasma_mat.set_shader_parameter("strength",.95 if shade_level==0 else 1.22)
  surface_mat.set_shader_parameter("wire_a",torch.to_global(wire_tip))
  surface_mat.set_shader_parameter("wire_b",torch.to_global(wire_base))
- surface_mat.set_shader_parameter("electrode_a",torch.to_global(Vector3(0,.003,0)))
+ surface_mat.set_shader_parameter("electrode_a",torch.to_global(Vector3(0,ELECTRODE_TIP,0)))
  surface_mat.set_shader_parameter("electrode_b",torch.to_global(Vector3(0,.022,0)))
  surface_mat.set_shader_parameter("arc_a",torch.to_global(foot))
  surface_mat.set_shader_parameter("arc_b",torch.to_global(tip))
  surface_mat.set_shader_parameter("wire_visible",solver.filler)
- surface_mat.set_shader_parameter("arc_active",solver.heat_on)
+ surface_mat.set_shader_parameter("arc_active",arc.visible)
  update_camera(p)
  apply_shade()
  if is_instance_valid(speed_readout):
   speed_readout.text="%.1f IPM  |  %s"%[solver.speed_ipm(),"HOLD" if solver.travel_hold else ("AUTO" if solver.heat_on else "IDLE")]
  if is_instance_valid(hold_button):hold_button.text="Travel: HOLD" if solver.travel_hold else "Travel: AUTO"
  if is_instance_valid(reflection_cam):
+  reflection_view.render_target_update_mode=SubViewport.UPDATE_DISABLED if overview or thermal else SubViewport.UPDATE_ALWAYS
   var pos=camera.global_position;pos.y=2.0*PLATE_Y-pos.y
   var forward=-camera.global_basis.z;forward.y=-forward.y
   var up=camera.global_basis.y;up.y=-up.y
@@ -297,7 +385,7 @@ func update_camera(p:Vector3):
  elif overhead:
   target=p+Vector3(-.013,0,0);offset=Vector3(0,.11,.001)
  else:
-  target=p+Vector3(-.014,.001,0);offset=Vector3(0,.037,.074)
+  target=p+Vector3(-.010,.001,0);offset=Vector3(0,.031,.060)
  var radius=offset.length()*camera_zoom
  var yaw=atan2(offset.x,offset.z)+orbit_yaw
  var pitch=clampf(asin(offset.y/offset.length())+orbit_pitch,deg_to_rad(8.0),deg_to_rad(86.0))
@@ -454,6 +542,7 @@ func shader_check():
  # draw the reflected viewport before starting the longer capture suite.
  for i in range(3):await get_tree().process_frame
  await RenderingServer.frame_post_draw
+ if torch_parts<55 or not is_instance_valid(plasma_mat):push_error("WELD LAB FAIL torch geometry");get_tree().quit(1);return
  if not validate_camera_controls():push_error("WELD LAB FAIL camera controls");get_tree().quit(1);return
  print("WELD SHADER PREFLIGHT FRAME")
  get_tree().quit()
@@ -461,9 +550,9 @@ func validate_camera_controls()->bool:
  var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0)
  reset_camera();update_camera(p)
  var original:Vector3=camera.position
- var d0:float=original.distance_to(p+Vector3(-.014,.001,0))
+ var d0:float=original.distance_to(p+Vector3(-.010,.001,0))
  zoom_camera(2.0);update_camera(p)
- var d1:float=camera.position.distance_to(p+Vector3(-.014,.001,0))
+ var d1:float=camera.position.distance_to(p+Vector3(-.010,.001,0))
  if absf(d1/d0-.5)>.001:return false
  rotate_camera(Vector2(50,10));var before:Vector3=camera.position;update_camera(p)
  if before.distance_to(camera.position)<.001:return false
@@ -477,7 +566,7 @@ func validate_camera_controls()->bool:
 func capture(folder:String):
  if folder.is_empty():get_tree().quit(1);return
  DirAccess.make_dir_recursive_absolute(folder)
- for shot in range(8):
+ for shot in range(11):
   match shot:
    0:overview=true
    1:
@@ -488,13 +577,21 @@ func capture(folder:String):
    3:overhead=true
    4:thermal=true;surface_mat.set_shader_parameter("thermal_view",true)
    5:
-    thermal=false;surface_mat.set_shader_parameter("thermal_view",false);solver.stopped=true;solver.heat_on=false
-    for i in range(420):solver.advance()
+    thermal=false;surface_mat.set_shader_parameter("thermal_view",false);overhead=false;reset_camera()
+    zoom_camera(1.8);rotate_camera(Vector2(35,-10));shade_level=2;shade_slider.value=2
    6:
-    overhead=false;reset_camera();zoom_camera(2.0);rotate_camera(Vector2(45,-12));shade_level=2;shade_slider.value=2
+    for i in range(120):solver.advance()
+    rotate_camera(Vector2(-90,35))
    7:
-    reset_camera();shade_level=0;shade_slider.value=0;solver.jog(-1)
+    reset_camera();shade_level=0;shade_slider.value=0;zoom_camera(.50);rotate_camera(Vector2(35,40))
+   8:
+    reset_camera();solver.stopped=true;solver.heat_on=false
+    for i in range(420):solver.advance()
+   9:
+    zoom_camera(2.0);rotate_camera(Vector2(65,-12));solver.jog(-1)
     for i in range(8):solver.advance()
+   10:
+    overhead=true;reset_camera();zoom_camera(1.6)
   update_visuals()
   for i in range(10):await get_tree().process_frame
   await RenderingServer.frame_post_draw

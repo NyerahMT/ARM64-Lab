@@ -26,9 +26,10 @@ void vertex(){
  field_uv=UV;
  plate_pos=VERTEX.xz;
  vec2 d=1.0/grid_size;
+ vec2 spacing=physical_size/(grid_size-vec2(1.0));
  VERTEX.y+=height_m(UV);
- float dx=(height_m(UV+vec2(d.x,0.0))-height_m(UV-vec2(d.x,0.0)))/(2.0*physical_size.x*d.x);
- float dz=(height_m(UV+vec2(0.0,d.y))-height_m(UV-vec2(0.0,d.y)))/(2.0*physical_size.y*d.y);
+ float dx=(height_m(UV+vec2(d.x,0.0))-height_m(UV-vec2(d.x,0.0)))/(2.0*spacing.x);
+ float dz=(height_m(UV+vec2(0.0,d.y))-height_m(UV-vec2(0.0,d.y)))/(2.0*spacing.y);
  NORMAL=normalize(vec3(-dx,1.0,-dz));
 }
 // Analytic local cylindrical reflection approximation. Test the reflected
@@ -54,28 +55,38 @@ void fragment(){
  float peak=state.a*2500.0+293.0;
  float liquid=state.b;
  float h=state.r*5.0-1.0;
- float bead=smoothstep(.025,.16,abs(h));
- float tint=smoothstep(520.0,1050.0,peak)*(1.0-liquid);
+ float melted=smoothstep(1620.0,1730.0,peak);
+ float bead=max(smoothstep(.025,.18,abs(h)),melted*.7);
+ float melt=smoothstep(.07,.86,liquid);
+ float front=4.0*liquid*(1.0-liquid)*melted;
+ float tint=smoothstep(530.0,1030.0,peak)*(1.0-melt)*(1.0-melted*.82);
  float grain=sin(plate_pos.y*81000.0+sin(plate_pos.x*1300.0)*.65)*.008;
  float brushed=sin(plate_pos.y*12000.0+sin(plate_pos.x*470.0)*.4)*.012;
  vec2 material_uv=plate_pos/.13;
  vec3 source=texture(steel_color,material_uv).rgb;
  vec3 steel=mix(vec3(.25,.27,.29),source,.68)+vec3(grain+brushed)*(1.0-liquid)*(1.0-bead*.8);
- vec3 oxide=mix(vec3(.29,.20,.09),vec3(.10,.15,.24),smoothstep(650.0,940.0,peak));
- ALBEDO=mix(mix(steel,oxide,tint*.60),vec3(.40,.42,.43),bead*.74);
- ALBEDO=mix(ALBEDO,vec3(.45,.47,.49),liquid);
- METALLIC=mix(.78,.96,liquid);
- ROUGHNESS=mix(clamp(texture(steel_roughness,material_uv).r,.23,.64),.085,max(liquid,bead*.42));
+ vec3 straw=vec3(.38,.26,.105);
+ vec3 violet=vec3(.19,.12,.24);
+ vec3 blue=vec3(.11,.18,.29);
+ vec3 oxide=mix(mix(straw,violet,smoothstep(650.0,835.0,peak)),blue,smoothstep(850.0,1080.0,peak));
+ vec3 frozen=vec3(.37,.39,.405);
+ vec3 wet=vec3(.55,.57,.59);
+ ALBEDO=mix(mix(steel,oxide,tint*.58),frozen,bead*.86);
+ ALBEDO=mix(ALBEDO,wet,melt);
+ ALBEDO*=1.0-.09*front;
+ METALLIC=mix(.85,1.0,melt);
+ float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.28,bead);
+ ROUGHNESS=mix(solid_rough,.055,melt)+front*.085;
  // Apply authored normal only to the solid plate; never bake ripple shapes.
  vec3 detail=texture(steel_normal,material_uv).rgb*2.0-1.0;
  vec3 tangent=normalize((VIEW_MATRIX*vec4(1.0,0.0,0.0,0.0)).xyz);
  vec3 bitangent=normalize((VIEW_MATRIX*vec4(0.0,0.0,1.0,0.0)).xyz);
- if(!thermal_view){NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.22*(1.0-liquid)*(1.0-bead));}
+ if(!thermal_view){NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.18*(1.0-melt)*(1.0-bead));}
  // Keep incandescence restrained, let reflection define the liquid.
  float hot=smoothstep(950.0,2300.0,t);
  vec3 inc=mix(vec3(.46,.025,.002),vec3(.83,.38,.10),smoothstep(1400.0,2200.0,t));
- EMISSION=inc*hot*hot*.22;
- if(liquid>.05 && !thermal_view){
+ EMISSION=inc*hot*hot*.20+vec3(.27,.08,.014)*front*smoothstep(1400.0,1720.0,t)*.18;
+ if(melt>.01 && !thermal_view){
   vec3 o=(INV_VIEW_MATRIX*vec4(VERTEX,1.0)).xyz;
   vec3 ray=normalize((INV_VIEW_MATRIX*vec4(reflect(-normalize(VIEW),normalize(NORMAL)),0.0)).xyz);
   float w=0.0;
@@ -84,13 +95,13 @@ void fragment(){
   float a=0.0;
   if(arc_active){a=segment_glint(o,ray,arc_a,arc_b,.0011);}
   float fresnel=.30+.70*pow(1.0-clamp(dot(normalize(NORMAL),normalize(VIEW)),0.0,1.0),3.0);
-  EMISSION+=liquid*fresnel*(w*vec3(.76,.79,.80)*.55+e*vec3(.36,.40,.44)*.35+a*vec3(.74,.82,1.0)*.45);
+  EMISSION+=melt*fresnel*(w*vec3(.76,.79,.80)*.80+e*vec3(.36,.40,.44)*.47+a*vec3(.74,.82,1.0)*.66);
   if(local_reflection_enabled){
    vec3 plane_normal_view=normalize((VIEW_MATRIX*vec4(0.0,1.0,0.0,0.0)).xyz);
    vec2 shift=clamp((NORMAL-plane_normal_view).xy*.13,vec2(-.10),vec2(.10));
    vec2 uv=clamp(vec2(1.0-SCREEN_UV.x,SCREEN_UV.y)+shift,vec2(.002),vec2(.998));
    vec4 reflected=texture(local_reflection,uv);
-   EMISSION+=reflected.rgb*reflected.a*liquid*fresnel*.72;
+   EMISSION+=reflected.rgb*reflected.a*melt*fresnel*.90;
   }
  }
  if(thermal_view){
