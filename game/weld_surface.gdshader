@@ -22,31 +22,87 @@ uniform bool arc_active=true;
 varying vec2 field_uv;
 varying vec2 plate_pos;
 varying float surface_y;
-// Nine bilinear reads reconstruct an interpolating Catmull-Rom patch.
-// This smooths the existing measured/simulated height samples; it creates
-// no new physical detail and introduces no periodic cosmetic pattern.
-float height_m(vec2 uv){
+// A single C1 reconstruction drives both mesh height and optical normals.
+ // Ten percent B-spline regularization reduces lattice ringing without
+ // painting ripples, changing physical height, or filtering solver state.
+const float RECON_SMOOTH=0.10;
+vec4 bspline_weights(float t){
+ float t2=t*t;float t3=t2*t;
+ return vec4(1.0-3.0*t+3.0*t2-t3,4.0-6.0*t2+3.0*t3,1.0+3.0*t+3.0*t2-3.0*t3,t3)/6.0;
+}
+vec4 cubic_weights(float t){
+ float t2=t*t;float t3=t2*t;
+ vec4 cardinal=vec4(-.5*t+t2-.5*t3,1.0-2.5*t2+1.5*t3,.5*t+2.0*t2-1.5*t3,-.5*t2+.5*t3);
+ return mix(cardinal,bspline_weights(t),RECON_SMOOTH);
+}
+vec4 cubic_derivative(float t){
+ float t2=t*t;
+ vec4 cardinal=vec4(-.5+2.0*t-1.5*t2,-5.0*t+4.5*t2,.5+4.0*t-4.5*t2,-t+1.5*t2);
+ vec4 spline=vec4(-3.0+6.0*t-3.0*t2,-12.0*t+9.0*t2,3.0+6.0*t-9.0*t2,3.0*t2)/6.0;
+ return mix(cardinal,spline,RECON_SMOOTH);
+}
+vec2 height_coordinate(vec2 uv){
  vec2 domain=(uv*grid_size-vec2(.5))/(grid_size-vec2(1.0));
- vec2 p=clamp(domain,vec2(0.0),vec2(1.0))*(fine_grid_size-vec2(1.0));
- vec2 b=floor(p);vec2 f=p-b;vec2 f2=f*f;vec2 f3=f2*f;
- vec2 w0=-.5*f+f2-.5*f3;
- vec2 w1=1.0-2.5*f2+1.5*f3;
- vec2 w2=.5*f+2.0*f2-1.5*f3;
- vec2 w3=-.5*f2+.5*f3;
- vec2 w12=w1+w2;
+ return clamp(domain,vec2(0.0),vec2(1.0))*(fine_grid_size-vec2(1.0));
+}
+// Nine bilinear reads evaluate the same four-by-four cubic patch at vertices.
+float height_m(vec2 uv){
+ vec2 p=height_coordinate(uv);
+ vec2 b=floor(p);vec2 f=p-b;
+ vec4 wx=cubic_weights(f.x);vec4 wz=cubic_weights(f.y);
+ vec2 w0=vec2(wx.x,wz.x);vec2 w3=vec2(wx.w,wz.w);
+ vec2 w12=vec2(wx.y+wx.z,wz.y+wz.z);
  vec2 a=(b-vec2(.5))/fine_grid_size;
- vec2 m=(b+vec2(.5)+w2/max(w12,vec2(.00001)))/fine_grid_size;
+ vec2 m=(b+vec2(.5)+vec2(wx.z,wz.z)/max(w12,vec2(.00001)))/fine_grid_size;
  vec2 c=(b+vec2(2.5))/fine_grid_size;
- float h=texture(surface_height,vec2(a.x,a.y)).r*w0.x*w0.y
- +texture(surface_height,vec2(m.x,a.y)).r*w12.x*w0.y
- +texture(surface_height,vec2(c.x,a.y)).r*w3.x*w0.y
- +texture(surface_height,vec2(a.x,m.y)).r*w0.x*w12.y
- +texture(surface_height,vec2(m.x,m.y)).r*w12.x*w12.y
- +texture(surface_height,vec2(c.x,m.y)).r*w3.x*w12.y
- +texture(surface_height,vec2(a.x,c.y)).r*w0.x*w3.y
- +texture(surface_height,vec2(m.x,c.y)).r*w12.x*w3.y
- +texture(surface_height,vec2(c.x,c.y)).r*w3.x*w3.y;
+ float h=textureLod(surface_height,vec2(a.x,a.y),0.0).r*w0.x*w0.y
+ +textureLod(surface_height,vec2(m.x,a.y),0.0).r*w12.x*w0.y
+ +textureLod(surface_height,vec2(c.x,a.y),0.0).r*w3.x*w0.y
+ +textureLod(surface_height,vec2(a.x,m.y),0.0).r*w0.x*w12.y
+ +textureLod(surface_height,vec2(m.x,m.y),0.0).r*w12.x*w12.y
+ +textureLod(surface_height,vec2(c.x,m.y),0.0).r*w3.x*w12.y
+ +textureLod(surface_height,vec2(a.x,c.y),0.0).r*w0.x*w3.y
+ +textureLod(surface_height,vec2(m.x,c.y),0.0).r*w12.x*w3.y
+ +textureLod(surface_height,vec2(c.x,c.y),0.0).r*w3.x*w3.y;
  return h*.001;
+}
+// Evaluate height and exact partial derivatives from the same cubic basis.
+// Sixteen point reads are shared by height and both slopes, rather than
+// sampling four whole patches or using flat per-triangle derivatives.
+vec3 reconstructed_surface(vec2 uv){
+ vec2 p=height_coordinate(uv);
+ ivec2 b=ivec2(floor(p));
+ vec2 f=fract(p);
+ vec4 wx=cubic_weights(f.x);vec4 wz=cubic_weights(f.y);
+ vec4 dx=cubic_derivative(f.x);vec4 dz=cubic_derivative(f.y);
+ ivec2 lo=ivec2(0);ivec2 hi=ivec2(fine_grid_size)-ivec2(1);
+ vec3 result=vec3(0.0);
+ for(int k=0;k<4;k++){
+  vec4 row=vec4(
+   texelFetch(surface_height,clamp(b+ivec2(-1,k-1),lo,hi),0).r,
+   texelFetch(surface_height,clamp(b+ivec2(0,k-1),lo,hi),0).r,
+   texelFetch(surface_height,clamp(b+ivec2(1,k-1),lo,hi),0).r,
+   texelFetch(surface_height,clamp(b+ivec2(2,k-1),lo,hi),0).r);
+  float h=dot(row,wx);
+  result+=vec3(h*wz[k],dot(row,dx)*wz[k],h*dz[k]);
+ }
+ vec2 spacing_mm=physical_size*1000.0/(fine_grid_size-vec2(1.0));
+ return vec3(result.x,result.y/spacing_mm.x,result.z/spacing_mm.y);
+}
+// Positive cubic interpolation for optical thermal/phase data. This is
+// deliberately separate from physics and cannot introduce overshoot.
+vec4 smooth_state(vec2 uv){
+ vec2 p=clamp(uv*grid_size-vec2(.5),vec2(0.0),grid_size-vec2(1.0));
+ vec2 b=floor(p);vec2 f=fract(p);
+ vec4 wx=bspline_weights(f.x);vec4 wz=bspline_weights(f.y);
+ vec2 g0=vec2(wx.x+wx.y,wz.x+wz.y);
+ vec2 g1=vec2(wx.z+wx.w,wz.z+wz.w);
+ vec2 a=(b-vec2(.5)+vec2(wx.y,wz.y)/g0)/grid_size;
+ vec2 c=(b+vec2(1.5)+vec2(wx.w,wz.w)/g1)/grid_size;
+ return textureLod(field,vec2(a.x,a.y),0.0)*g0.x*g0.y
+ +textureLod(field,vec2(c.x,a.y),0.0)*g1.x*g0.y
+ +textureLod(field,vec2(a.x,c.y),0.0)*g0.x*g1.y
+ +textureLod(field,vec2(c.x,c.y),0.0)*g1.x*g1.y;
 }
 void vertex(){
  plate_pos=VERTEX.xz+vec2(MODEL_MATRIX[3].x,0.0);
@@ -77,15 +133,21 @@ float reflected_profile(vec3 o,vec3 d,vec3 a,vec3 b,float radius){
 }
 void fragment(){
  vec4 state=texture(field,clamp(field_uv,vec2(0.0),vec2(1.0)));
+ // Avoid additional reads on the untouched plate. The branch is below
+ // any visible oxidation threshold, so it cannot create a color seam.
+ if(thermal_view || state.a>.015){state=smooth_state(field_uv);}
  float t=state.g*2500.0+293.0;
  float peak=state.a*2500.0+293.0;
  float liquid=state.b;
- float h=surface_y*1000.0;
- float melted=smoothstep(1620.0,1730.0,peak);
- float bead=max(smoothstep(.025,.18,abs(h)),melted*.7);
+ vec3 reconstructed=vec3(surface_y*1000.0,0.0,0.0);
+ if(!thermal_view && (peak>800.0 || abs(surface_y)>.000001)){
+  reconstructed=reconstructed_surface(field_uv);
+ }
+ float h=reconstructed.x;
+ float melted=smoothstep(1450.0,1760.0,peak);
+ float bead=max(smoothstep(.008,.12,abs(h)),melted*.55);
  float melt=smoothstep(.07,.86,liquid);
- float front=4.0*liquid*(1.0-liquid)*melted;
- float tint=smoothstep(530.0,1030.0,peak)*(1.0-melted)*(1.0-melt);
+ float tint=smoothstep(530.0,1150.0,peak)*(1.0-melted)*(1.0-melt);
  // Use mipmapped physical surface texture, not subpixel sine patterns.
  vec2 material_uv=plate_pos/.13;
  vec3 source=texture(steel_color,material_uv).rgb;
@@ -98,26 +160,21 @@ void fragment(){
  vec3 frozen=vec3(.36,.37,.38);
  // Nominal neutral conductor reflectance, pending measured n,k of liquid 304L.
  vec3 wet=vec3(.46,.47,.48);
- ALBEDO=mix(mix(steel,oxide,tint*.32),frozen,bead);
+ ALBEDO=mix(mix(steel,oxide,tint*.20),frozen,bead);
  ALBEDO=mix(ALBEDO,wet,melt);
- ALBEDO*=1.0-.025*front;
  METALLIC=mix(.95,1.0,melt);
- // Cooling history controls a reduced-order solid microfacet finish.
- float frozen_finish=mix(.19,.31,state.r);
- float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),frozen_finish,bead);
- ROUGHNESS=mix(solid_rough,.11,melt)+front*.025;
+ // A single clean weld finish. No per-cell cooling-rate roughness patches.
+ float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.24,bead);
+ ROUGHNESS=mix(solid_rough,.11,melt);
  SPECULAR=.5;
- // Reconstruct the actual geometric normal in the fragment stage using
- // the interpolated world surface. The bead receives no patterned normal,
- // color, or roughness overlays. Preserve the crown and toe gradients.
+ // Analytic height-field normals are continuous across mesh triangles
+ // and stitched LOD boundaries. Plate texture stays off the deposited metal.
  vec3 detail=texture(steel_normal,material_uv).rgb*2.0-1.0;
  vec3 tangent=normalize((VIEW_MATRIX*vec4(1.0,0.0,0.0,0.0)).xyz);
  vec3 bitangent=normalize((VIEW_MATRIX*vec4(0.0,0.0,1.0,0.0)).xyz);
  if(!thermal_view){
-  vec3 geometric=normalize(cross(dFdx(VERTEX),dFdy(VERTEX)));
-  if(dot(geometric,NORMAL)<0.0){geometric=-geometric;}
-  // High-detail triangles reconstruct the actual optical surface.
-  NORMAL=geometric;
+  vec3 world_normal=normalize(vec3(-reconstructed.y,1.0,-reconstructed.z));
+  NORMAL=normalize((VIEW_MATRIX*vec4(world_normal,0.0)).xyz);
   NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.15*(1.0-melt)*(1.0-bead));
  }
  // Restrained thermal radiance; no opaque brown/orange liquid paint.

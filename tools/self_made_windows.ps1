@@ -89,6 +89,8 @@ foreach ($script in @('weld_free_surface.gd','weld_solver.gd','weld_hmi.gd','wel
     Require-Log "parse-$script.log" @()
 }
 Require-Log 'import.log' @()
+Invoke-Logged $Python @('-u',(Join-Path $PSScriptRoot 'test_weld_reconstruction.py')) 'reconstruction.log'
+Require-Log 'reconstruction.log' @('WELD RECONSTRUCTION PASS')
 Invoke-Logged $Godot @('--headless','--path',$Game,'--quit-after','300','--','--smoke') 'smoke.log'
 Require-Log 'smoke.log' @('WELD LAB SMOKE PASS','WELD MASS PASS','WELD SOLIDIFICATION PASS','WELD THERMAL PASS','WELD TRAVEL PASS','WELD INERTIA PASS','WELD FINE SURFACE PASS','WELD HMI PASS','WELD LONG FEED PASS','WELD STOCK PASS','WELD FREEZE HISTORY PASS','WELD LOD PASS')
 if ($HeadlessOnly) {
