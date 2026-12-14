@@ -24,3 +24,6 @@ New explicit asset acquisition: five vinish.dev CC BY 4.0 models (TIG welder, fi
 
 ### V0.12.2 asset manifest repair
 Run #21 acquired all six GLBs, then failed before rendering because the HDRI API did not contain a top-level `hdr` key. Resolve the exact 1K Radiance file recursively, validate HDR magic, panorama dimensions and advertised checksums/size, retain official CDN fallback and add parser fixtures. No solver or optical changes in this repair. Live asset validation remains a CI gate.
+
+### Godot 4.5.1 environment enum repair
+Run #22 passed asset acquisition (including HDRI and PBR maps) and renderer preparation, then failed script parsing because REFLECTED_SOURCE_SKY is not a Godot enum. Use documented Environment.REFLECTION_SOURCE_SKY. No rendering features removed; shader/runtime/iOS validation still required.

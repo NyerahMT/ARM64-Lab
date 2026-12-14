@@ -81,7 +81,7 @@ func light_lab():
  if hdr==null:push_error("WELD LAB FAIL HDRI");error_count+=1;return
  var pano=PanoramaSkyMaterial.new();pano.panorama=hdr
  var reflection_sky=Sky.new();reflection_sky.sky_material=pano;reflection_sky.radiance_size=Sky.RADIANCE_SIZE_128
- env.sky=reflection_sky;env.background_mode=Environment.BG_COLOR;env.background_color=Color("#373a3d");env.reflected_light_source=Environment.REFLECTED_SOURCE_SKY
+ env.sky=reflection_sky;env.background_mode=Environment.BG_COLOR;env.background_color=Color("#373a3d");env.reflected_light_source=Environment.REFLECTION_SOURCE_SKY
  env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
  print("WELD HDRI PASS workshop panorama")
  sun.light_energy=.48
