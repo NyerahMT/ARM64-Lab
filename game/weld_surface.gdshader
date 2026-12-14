@@ -25,9 +25,9 @@ varying vec2 field_uv;
 varying vec2 plate_pos;
 varying float surface_y;
 // A single C1 reconstruction drives both mesh height and optical normals.
- // Ten percent B-spline regularization reduces lattice ringing without
+ // A majority positive B-spline basis suppresses lattice ringing without
  // painting ripples, changing physical height, or filtering solver state.
-const float RECON_SMOOTH=0.10;
+const float RECON_SMOOTH=0.55;
 vec4 bspline_weights(float t){
  float t2=t*t;float t3=t2*t;
  return vec4(1.0-3.0*t+3.0*t2-t3,4.0-6.0*t2+3.0*t3,1.0+3.0*t+3.0*t2-3.0*t3,t3)/6.0;
@@ -144,6 +144,22 @@ float reflected_profile(vec3 o,vec3 d,vec3 a,vec3 b,float radius){
  float width=radius+along*.08;
  return exp(-dot(miss,miss)/max(width*width,1e-12));
 }
+// Short-range horizon estimate from the actual reconstructed relief.
+ // No baked stripe or outline: raised metal occludes its surroundings.
+float contact_occlusion(vec2 uv,vec3 shape){
+ vec2 p=(height_coordinate(uv)+vec2(.5))/fine_grid_size;
+ vec2 stride=vec2(2.0)/fine_grid_size;
+ float radius=2.0*physical_size.x*1000.0/(fine_grid_size.x-1.0);
+ float hx0=height_read(p-vec2(stride.x,0.0));
+ float hx1=height_read(p+vec2(stride.x,0.0));
+ float hz0=height_read(p-vec2(0.0,stride.y));
+ float hz1=height_read(p+vec2(0.0,stride.y));
+ float a=max(0.0,(hx0-shape.x)/radius+shape.y);
+ float b=max(0.0,(hx1-shape.x)/radius-shape.y);
+ float c=max(0.0,(hz0-shape.x)/radius+shape.z);
+ float d=max(0.0,(hz1-shape.x)/radius-shape.z);
+ return clamp(1.0-.85*(a+b+c+d),.48,1.0);
+}
 void fragment(){
  vec4 state=state_read(clamp(field_uv,vec2(0.0),vec2(1.0)));
  // Avoid additional reads on the untouched plate. The branch is below
@@ -158,7 +174,7 @@ void fragment(){
  }
  float h=reconstructed.x;
  float melted=smoothstep(1450.0,1760.0,peak);
- float bead=max(smoothstep(.008,.12,abs(h)),melted*.55);
+ float bead=max(smoothstep(.008,.08,abs(h)),melted*.30);
  float melt=smoothstep(.07,.86,liquid);
  float tint=smoothstep(530.0,1150.0,peak)*(1.0-melted)*(1.0-melt);
  // Use mipmapped physical surface texture, not subpixel sine patterns.
@@ -170,14 +186,14 @@ void fragment(){
  vec3 blue=vec3(.11,.18,.29);
  vec3 oxide=mix(mix(straw,violet,smoothstep(650.0,835.0,peak)),blue,smoothstep(850.0,1080.0,peak));
  // Nominal dark neutral stainless conductor; surface finish is not measured.
- vec3 frozen=vec3(.36,.37,.38);
+ vec3 frozen=vec3(.29,.30,.31);
  // Nominal neutral conductor reflectance, pending measured n,k of liquid 304L.
- vec3 wet=vec3(.46,.47,.48);
+ vec3 wet=vec3(.40,.41,.42);
  ALBEDO=mix(mix(steel,oxide,tint*.20),frozen,bead);
  ALBEDO=mix(ALBEDO,wet,melt);
  METALLIC=mix(.95,1.0,melt);
  // A single clean weld finish. No per-cell cooling-rate roughness patches.
- float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.24,bead);
+ float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.32,bead);
  ROUGHNESS=mix(solid_rough,.11,melt);
  SPECULAR=.5;
  // Analytic height-field normals are continuous across mesh triangles
@@ -189,6 +205,10 @@ void fragment(){
   vec3 world_normal=normalize(vec3(-reconstructed.y,1.0,-reconstructed.z));
   NORMAL=normalize((VIEW_MATRIX*vec4(world_normal,0.0)).xyz);
   NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.15*(1.0-melt)*(1.0-bead));
+  if(peak>800.0 || abs(h)>.001){
+   AO=contact_occlusion(field_uv,reconstructed);
+   AO_LIGHT_AFFECT=.25;
+  }
  }
  // Restrained thermal radiance; no opaque brown/orange liquid paint.
  // Grey-body approximation: emissivity and scene exposure are not yet calibrated.

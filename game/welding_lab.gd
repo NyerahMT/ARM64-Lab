@@ -56,6 +56,7 @@ var plate_mesh_high:ArrayMesh
 const TILE_COUNT:int=16
 const TILE_WIDTH:float=.170/TILE_COUNT
 var workshop_shadows:bool=true
+var inspection_light:SpotLight3D
 var last_balance_revision:int=-1
 var balance_timer:float=0.0
 var measured_balance:float=0.0
@@ -110,7 +111,7 @@ var orbit_yaw:float=0.0
 var orbit_pitch:float=0.0
 var camera_zoom:float=1.0
 var camera_pan=Vector3.ZERO
-var baseline_exposure:float=.82
+var baseline_exposure:float=.70
 var state_dirty:bool=true
 func _ready():
  var args=OS.get_cmdline_user_args()
@@ -136,8 +137,9 @@ func pose_door(amount:float):
 func light_lab():
  sky_mat.sky_top_color=Color("#526479");sky_mat.sky_horizon_color=Color("#adb2bb")
  sky_mat.ground_bottom_color=Color("#343638");sky_mat.ground_horizon_color=Color("#818587")
- env.ambient_light_color=Color("#cbd2df");env.ambient_light_energy=.30;env.fog_enabled=false
- env.tonemap_exposure=.82
+ env.ambient_light_color=Color("#d4d7dc");env.ambient_light_energy=.16;env.fog_enabled=false
+ env.tonemap_exposure=baseline_exposure
+ env.adjustment_saturation=.92;env.adjustment_contrast=1.10
  var hdr=load("res://assets/generated/weld/workshop.hdr") as Texture2D
  if hdr==null:push_error("WELD LAB FAIL HDRI");error_count+=1;return
  var pano=PanoramaSkyMaterial.new();pano.panorama=hdr
@@ -151,8 +153,15 @@ func light_lab():
  # Narrow bright bars create recognizable specular reflections in the liquid.
  # A low grazing inspection light reveals the actual bead flank and
  # crown by specular response. No texture is painted onto the weld.
- var key=OmniLight3D.new();add_child(key);key.position=ORIGIN+Vector3(-.12,.065,.18);key.light_energy=.32;key.omni_range=.65;key.light_size=.035
- var fill=OmniLight3D.new();add_child(fill);fill.position=ORIGIN+Vector3(.10,.22,-.18);fill.light_color=Color("#d4e4ff");fill.light_energy=.14;fill.omni_range=.70
+ inspection_light=SpotLight3D.new();add_child(inspection_light)
+ inspection_light.name="Grazing weld inspection light"
+ inspection_light.position=ORIGIN+Vector3(-.09,.075,.16)
+ inspection_light.look_at(ORIGIN,Vector3.UP)
+ inspection_light.light_color=Color("#f3f5f8");inspection_light.light_energy=1.35
+ inspection_light.spot_range=.48;inspection_light.spot_angle=44.0
+ inspection_light.light_size=.012;inspection_light.shadow_enabled=true
+ inspection_light.shadow_bias=.015;inspection_light.shadow_normal_bias=.12
+ var fill=OmniLight3D.new();add_child(fill);fill.position=ORIGIN+Vector3(.10,.22,-.18);fill.light_color=Color("#d4e4ff");fill.light_energy=.08;fill.omni_range=.70
 func build_bench():
  var frame=paint(Color("#384141"),.65,.35)
  var steel=paint(Color("#686e71"),.47,.68)
@@ -347,6 +356,7 @@ func update_plate_lod():
   sun.shadow_enabled=overview
   for lamp in bulbs:lamp.shadow_enabled=overview
   work_light.shadow_enabled=overview
+  if is_instance_valid(inspection_light):inspection_light.shadow_enabled=not overview
 func cylinder(parent:Node3D,p:Vector3,top:float,bottom:float,length:float,m:Material)->MeshInstance3D:
  var mesh=CylinderMesh.new();mesh.top_radius=top;mesh.bottom_radius=bottom;mesh.height=length;mesh.radial_segments=24
  var n=MeshInstance3D.new();n.mesh=mesh;n.material_override=m;parent.add_child(n);n.position=p;return n
@@ -940,7 +950,7 @@ func lighting():
  env.adjustment_enabled=true;env.adjustment_saturation=1.16;env.adjustment_contrast=1.04
  var we=WorldEnvironment.new();we.environment=env;add_child(we)
  sun=DirectionalLight3D.new();sun.rotation_degrees=Vector3(-36,32,0);sun.shadow_enabled=true;sun.shadow_blur=2.0;sun.directional_shadow_max_distance=65.0;add_child(sun)
- var probe=ReflectionProbe.new();probe.size=Vector3(W+.5,H+.5,D+.5);probe.position=Vector3(0,H/2,0);probe.interior=true;probe.box_projection=true;add_child(probe)
+ var probe=ReflectionProbe.new();probe.intensity=.72;probe.size=Vector3(W+.5,H+.5,D+.5);probe.position=Vector3(0,H/2,0);probe.interior=true;probe.box_projection=true;add_child(probe)
 func architecture():
  var slab=surface("concrete_floor",Color("#ece8e0"),.65)
  var wall=surface("painted_plaster_wall",Color("#fff2df"),.65)

@@ -3,7 +3,7 @@ Tests math, not GPU execution. Physics height data is never modified."""
 from math import floor, isclose
 from pathlib import Path
 
-SMOOTH = .10
+SMOOTH = .55
 
 def weights(t):
     q, r = t*t, t*t*t
@@ -70,7 +70,7 @@ for k in range(3,12):
         assert abs(a-b)<1e-6
 
 shader=(Path(__file__).resolve().parents[1]/"game"/"weld_surface.gdshader").read_text()
-assert "RECON_SMOOTH=0.10" in shader
+assert "RECON_SMOOTH=0.55" in shader
 assert "reconstructed_surface(field_uv)" in shader and "smooth_state(field_uv)" in shader
 assert "dFdx(VERTEX)" not in shader and "dFdy(VERTEX)" not in shader
 print("WELD RECONSTRUCTION PASS planar reproduction, C1 cell continuity, analytic slopes and nine-tap equivalence (CPU reference)")
