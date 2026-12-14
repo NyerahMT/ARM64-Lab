@@ -1,0 +1,30 @@
+name: Self Made - Windows local validation
+on:
+  push:
+    branches: [self-made-ios]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: self-made-windows
+  cancel-in-progress: true
+jobs:
+  windows-visual:
+    # No pull_request or pull_request_target trigger on a personal runner.
+    if: github.repository == 'NyerahMT/ARM64-Lab' && github.actor == 'NyerahMT' && github.ref == 'refs/heads/self-made-ios'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare local tools and run native mobile renderer
+        shell: powershell
+        run: |
+          & .\tools\self_made_windows.ps1 -EvidenceDir (Join-Path $env:RUNNER_TEMP "selfmade-windows")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SelfMade-Windows-visual-evidence
+          path: ${{ runner.temp }}/selfmade-windows/
+          retention-days: 3
