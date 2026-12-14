@@ -90,7 +90,7 @@ foreach ($script in @('weld_free_surface.gd','weld_solver.gd','weld_hmi.gd','wel
 }
 Require-Log 'import.log' @()
 Invoke-Logged $Godot @('--headless','--path',$Game,'--quit-after','300','--','--smoke') 'smoke.log'
-Require-Log 'smoke.log' @('WELD LAB SMOKE PASS','WELD MASS PASS','WELD SOLIDIFICATION PASS','WELD THERMAL PASS','WELD TRAVEL PASS','WELD INERTIA PASS','WELD FINE SURFACE PASS','WELD HMI PASS','WELD LONG FEED PASS','WELD STOCK PASS','WELD FREEZE HISTORY PASS')
+Require-Log 'smoke.log' @('WELD LAB SMOKE PASS','WELD MASS PASS','WELD SOLIDIFICATION PASS','WELD THERMAL PASS','WELD TRAVEL PASS','WELD INERTIA PASS','WELD FINE SURFACE PASS','WELD HMI PASS','WELD LONG FEED PASS','WELD STOCK PASS','WELD FREEZE HISTORY PASS','WELD LOD PASS')
 if ($HeadlessOnly) {
     Write-Host 'WINDOWS HEADLESS VALIDATION PASS'
     return

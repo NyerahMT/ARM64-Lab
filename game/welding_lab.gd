@@ -38,6 +38,7 @@ var height_uploaded:int=-1
 var plate_tiles:Array[MeshInstance3D]=[]
 var plate_lod:Array[int]=[]
 var plate_mesh_low:ArrayMesh
+var plate_mesh_medium:ArrayMesh
 var plate_mesh_high:ArrayMesh
 const TILE_COUNT:int=16
 const TILE_WIDTH:float=.170/TILE_COUNT
@@ -102,7 +103,7 @@ func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
  if smoke:
-  if solver.validate() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
+  if solver.validate() and validate_plate_lod() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
   else:push_error("WELD LAB FAIL numerical regression");get_tree().quit(1)
   return
  lighting();architecture();light_lab();build_bench();build_plate();build_torch()
@@ -202,9 +203,10 @@ func build_plate():
  box_part("304L plate",ORIGIN+Vector3(0,-thickness*.5-.001,0),Vector3(width,thickness-.002,depth),steel)
  # Shared tiled meshes: fine X/Z sampling around the camera, sparse
  # elsewhere. Identical Z samples at every seam; no cracks or overlays.
- var zs=plate_z_samples(depth)
+ var zs=plate_z_samples(depth,1)
  plate_mesh_low=plate_tile_mesh(TILE_WIDTH,25,zs)
- plate_mesh_high=plate_tile_mesh(TILE_WIDTH,200,zs)
+ plate_mesh_medium=stitched_plate_mesh(TILE_WIDTH,100,plate_z_samples(depth,4),zs)
+ plate_mesh_high=stitched_plate_mesh(TILE_WIDTH,200,plate_z_samples(depth,8),zs)
  for k in range(TILE_COUNT):
   var n=MeshInstance3D.new();n.name="Weld tile %02d"%k;n.mesh=plate_mesh_low
   add_child(n);n.position=ORIGIN+Vector3(-length*.5+(float(k)+.5)*TILE_WIDTH,0,0)
@@ -230,15 +232,14 @@ func build_plate():
   if tex_==null:error_count+=1;push_error("WELD LAB FAIL steel "+item)
   else:surface_mat.set_shader_parameter("steel_"+item,tex_)
  print("WELD PBR PASS color, roughness, normal")
- print("WELD OPTICAL SURFACE tiled LOD; close spacing .053125 mm in central strip, physical spacing ",Solver.Fine.DX," mm")
-func plate_z_samples(depth:float)->PackedFloat32Array:
+ print("WELD OPTICAL SURFACE stitched LOD; normal .10625 mm, macro .053125 mm, physical ",Solver.Fine.DX," mm")
+func plate_z_samples(depth:float,refine:int)->PackedFloat32Array:
  var zs=PackedFloat32Array()
  zs.append(-depth*.5)
- # Fine sampling over the central +/-6.8 mm; coarse outside.
  for i in range(-34,35):
   if i>=-16 and i<=16:
    if i==-16:
-    for k in range(-128,129):zs.append(float(k)*.000053125)
+    for k in range(-16*refine,16*refine+1):zs.append(float(k)*.000425/float(refine))
   else:zs.append(float(i)*.000425)
  zs.append(depth*.5)
  return zs
@@ -256,18 +257,75 @@ func plate_tile_mesh(width:float,segments:int,zs:PackedFloat32Array)->ArrayMesh:
  var mesh=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
  mesh.custom_aabb=AABB(Vector3(-width*.5,-.002,zs[0]),Vector3(width,.007,zs[zs.size()-1]-zs[0]))
  return mesh
+# The fine interior is joined to the exact same coarse boundary as
+# every other tile. A zipper triangulation consumes both ordered edge
+# chains, so LOD changes cannot open gaps or require overlapping skirts.
+func stitched_plate_mesh(width:float,segments:int,zs:PackedFloat32Array,edge_z:PackedFloat32Array)->ArrayMesh:
+ var verts=PackedVector3Array();var normals=PackedVector3Array();var indices=PackedInt32Array()
+ var cols=segments-1
+ for z in zs:
+  for x in range(1,segments):
+   verts.append(Vector3((float(x)/segments-.5)*width,0,z));normals.append(Vector3.UP)
+ for z in range(zs.size()-1):
+  for x in range(cols-1):
+   var i=z*cols+x
+   indices.append_array(PackedInt32Array([i,i+1,i+cols,i+1,i+cols+1,i+cols]))
+ for side in [-1,1]:
+  var edge_start=verts.size()
+  for z in edge_z:
+   verts.append(Vector3(side*width*.5,0,z));normals.append(Vector3.UP)
+  var row_fine:int=0;var row_edge:int=0
+  var col:int=0 if side<0 else cols-1
+  while row_fine<zs.size()-1 or row_edge<edge_z.size()-1:
+   var fi=row_fine*cols+col
+   var ei=edge_start+row_edge
+   var advance_fine:bool=row_edge>=edge_z.size()-1 or (row_fine<zs.size()-1 and zs[row_fine+1]<=edge_z[row_edge+1])
+   if advance_fine:
+    var fn=fi+cols
+    indices.append_array(PackedInt32Array([ei,fi,fn] if side<0 else [fi,ei,fn]))
+    row_fine+=1
+   else:
+    var en=ei+1
+    indices.append_array(PackedInt32Array([ei,fi,en] if side<0 else [fi,ei,en]))
+    row_edge+=1
+ var arrays=[];arrays.resize(Mesh.ARRAY_MAX);arrays[Mesh.ARRAY_VERTEX]=verts;arrays[Mesh.ARRAY_NORMAL]=normals;arrays[Mesh.ARRAY_INDEX]=indices
+ var mesh=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+ mesh.custom_aabb=AABB(Vector3(-width*.5,-.002,zs[0]),Vector3(width,.007,zs[zs.size()-1]-zs[0]))
+ return mesh
+func validate_plate_lod()->bool:
+ var edge=plate_z_samples(.2032,1)
+ var low=plate_tile_mesh(TILE_WIDTH,25,edge)
+ var medium=stitched_plate_mesh(TILE_WIDTH,100,plate_z_samples(.2032,4),edge)
+ var high=stitched_plate_mesh(TILE_WIDTH,200,plate_z_samples(.2032,8),edge)
+ for mesh in [low,medium,high]:
+  var arrays=mesh.surface_get_arrays(0)
+  var vertices:PackedVector3Array=arrays[Mesh.ARRAY_VERTEX]
+  var ids:PackedInt32Array=arrays[Mesh.ARRAY_INDEX]
+  var left=PackedFloat32Array();var right=PackedFloat32Array()
+  for v in vertices:
+   if absf(v.x+TILE_WIDTH*.5)<.0000001:left.append(v.z)
+   if absf(v.x-TILE_WIDTH*.5)<.0000001:right.append(v.z)
+  if left!=edge or right!=edge:return false
+  for k in range(0,ids.size(),3):
+   var va=vertices[ids[k]];var vb=vertices[ids[k+1]];var vc=vertices[ids[k+2]]
+   if (vb-va).cross(vc-va).y>=0.0:return false
+  print("WELD LOD MESH vertices=",vertices.size()," triangles=",ids.size()/3.0," shared edge=",edge.size())
+ print("WELD LOD PASS stitched boundary, consistent winding and three independent mesh densities")
+ return true
 func update_plate_lod():
- # Camera target rather than arc position also handles inspection/pan.
- var focus=clampf(solver.torch_x-Solver.LENGTH*.5+camera_pan.x*1000.0,-85.0,85.0)*.001
- var reach=.025*clampf(camera_zoom,.6,2.0)
+ # Coarse 0.425 mm outside the inspection region, 0.10625 mm
+ # in normal close view, 0.053125 mm only for the magnified pool.
+ var center_offset=-.013 if overhead else -.010
+ var focus=clampf(solver.torch_x-Solver.LENGTH*.5+(camera_pan.x+center_offset)*1000.0,-85.0,85.0)*.001
+ var reach=.021*clampf(camera_zoom,.6,2.0)
  for k in range(TILE_COUNT):
   var distance=absf(plate_tiles[k].position.x-focus)
-  var fine=not overview and distance<reach+(.004 if plate_lod[k]==1 else 0.0)
-  var next=1 if fine else 0
+  var next:int=0
+  if not overview and distance<reach+(.003 if plate_lod[k]>0 else 0.0):next=1
+  if next==1 and camera_zoom<=.65 and distance<.008+(.002 if plate_lod[k]==2 else 0.0):next=2
   if next!=plate_lod[k]:
-   plate_tiles[k].mesh=plate_mesh_high if fine else plate_mesh_low
+   plate_tiles[k].mesh=plate_mesh_high if next==2 else (plate_mesh_medium if next==1 else plate_mesh_low)
    plate_lod[k]=next
- # Garage shadow maps are useful in overview, wasted in macro view.
  if workshop_shadows!=overview:
   workshop_shadows=overview
   sun.shadow_enabled=overview
