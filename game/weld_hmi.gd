@@ -182,21 +182,21 @@ func background(p:Control):
 
 func header(p:Control,title:String)->HBoxContainer:
  var h=row(region(p,0,0,1,.105))
- txt(h,"SELF MADE   /   "+title,23)
+ txt(h,"SELF MADE   /   "+title,17)
  var spacer=Control.new();h.add_child(spacer);spacer.size_flags_horizontal=Control.SIZE_EXPAND_FILL
  return h
 
 func build_home():
  home=page();background(home);header(home,"WELDING SIMULATOR")
- var v=stack(region(home,.12,.18,.76,.69))
- txt(v,"MECHANIZED GTAW",28,Color("#c8cbca"))
+ var v=stack(region(home,.22,.20,.56,.59))
+ txt(v,"MECHANIZED GTAW",21,Color("#c8cbca"))
  txt(v,"Select an operating mode. The arc remains off until START.",17)
  var r=row(v)
- key(r,"NEW WELD",func():open_setup(),Color("#44484a"),72)
- key(r,"PROGRAMS",func():open_setup(),Color("#44484a"),72)
+ key(r,"NEW WELD",func():open_setup(),Color("#44484a"),42)
+ key(r,"PROGRAMS",func():open_setup(),Color("#44484a"),42)
  r=row(v)
- key(r,"MANUAL CONTROL",func():enter_manual(),Color("#44484a"),72)
- key(r,"LAST RESULT",func():show_review(),Color("#44484a"),72)
+ key(r,"MANUAL CONTROL",func():enter_manual(),Color("#44484a"),42)
+ key(r,"LAST RESULT",func():show_review(),Color("#44484a"),42)
  txt(v,"304L stainless  •  Bead on plate  •  0.035 in filler",17)
  txt(v,"Program setup, live control and review use the same physical simulation.",14,Color("#a5b6c6"))
 
@@ -232,9 +232,9 @@ func refresh_profile():
   lo=-maxf(.5,width*.6);hi=-lo
   for i in range(241):
    var t=duration*float(i)/240.0
-   points.append(Vector2(t,Solver.oscillation_position(t,width,speed,left,right) if editor_value("osc")>0.0 else 0.0))
+   points.append(Vector2(t,Solver.oscillation_position(t,width,speed,left,right)))
   profile.update_profile(points,"Time (s)","Cross position (mm)",lo,hi,duration)
-  detail_info.text="Full cycle %.2f s   |   Traverse %.2f s   |   L %.2f s / R %.2f s"%[duration*.5,width/maxf(.01,speed),left,right]
+  detail_info.text="Cycle %.2f s   |   Traverse %.2f s   |   L %.2f s / R %.2f s   |   %s"%[duration*.5,width/maxf(.01,speed),left,right,"Enabled" if editor_value("osc")>0.0 else "Preview / disabled"]
   return
  if k=="length":
   hi=maxf(1.0,value*1.1)
@@ -311,8 +311,8 @@ func build_live():
  live=page()
  var top=stack(region(live,0,0,1,.15))
  var h=row(top)
- txt(h,"SELF MADE  /  OPERATOR",19,Color("#c8cbca"))
- machine_state=txt(h,"READY",19,Color("#d9e5ef"));machine_state.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ txt(h,"SELF MADE  /  OPERATOR",14,Color("#c8cbca"))
+ machine_state=txt(h,"READY",14,Color("#d9e5ef"));machine_state.size_flags_horizontal=Control.SIZE_EXPAND_FILL
  key(h,"HOME",func():go_home(),Color("#44484a"),28)
  key(h,"PROGRAM",func():open_setup(),Color("#44484a"),24)
  key(h,"METERS",func():monitor_panel.visible=not monitor_panel.visible,Color("#44484a"),24)
