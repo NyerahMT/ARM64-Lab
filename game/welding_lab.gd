@@ -75,6 +75,7 @@ var orbit_pitch:float=0.0
 var camera_zoom:float=1.0
 var camera_pan=Vector3.ZERO
 var baseline_exposure:float=.82
+var state_dirty:bool=true
 func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
@@ -151,6 +152,25 @@ func add_weld_asset(slug:String,p:Vector3,height:float,angle:float):
  model.position-=Vector3(bounds.get_center().x,bounds.position.y,bounds.get_center().z)*factor
  pivot.position=p;pivot.rotation_degrees.y=angle
  print("WELD MODEL PASS ",slug," ",bounds.size*factor)
+# Precompute the same nine-sample Planck/CIE integration once. A single
+# linear texture lookup replaces nine exponentials per rendered fragment.
+func make_thermal_lut()->ImageTexture:
+ var wavelengths=[400.0,440.0,480.0,520.0,560.0,600.0,640.0,680.0,720.0]
+ var cie=[Vector3(.01431,.000396,.06785),Vector3(.34828,.023,1.74706),Vector3(.09564,.13902,.81295),Vector3(.06327,.710,.07825),Vector3(.5945,.995,.0039),Vector3(1.0622,.631,.0008),Vector3(.4479,.175,.00002),Vector3(.04677,.017,0),Vector3(.002899,.001047,0)]
+ var im=Image.create_empty(256,1,false,Image.FORMAT_RGBAF)
+ var reference=exp(14387769.0/(560.0*2600.0))-1.0
+ for i in range(256):
+  var t=293.0+2500.0*float(i)/255.0
+  var xyz=Vector3.ZERO
+  for k in range(wavelengths.size()):
+   var nm:float=wavelengths[k]
+   var value=pow(560.0/nm,5.0)*reference/maxf(exp(minf(14387769.0/(nm*t),80.0))-1.0,.000001)
+   xyz+=cie[k]*value
+  xyz/=2.6915
+  var rgb=Vector3(3.2406*xyz.x-1.5372*xyz.y-.4986*xyz.z,-.9689*xyz.x+1.8758*xyz.y+.0415*xyz.z,.0557*xyz.x-.2040*xyz.y+1.0570*xyz.z)
+  im.set_pixel(i,0,Color(maxf(rgb.x,0.0),maxf(rgb.y,0.0),maxf(rgb.z,0.0),1.0))
+ im.convert(Image.FORMAT_RGBAH)
+ return ImageTexture.create_from_image(im)
 func build_plate():
  var steel=paint(Color("#666c70"),.38,.72)
  var width=.3048;var depth=.2032;var thickness=.0254
@@ -180,6 +200,7 @@ func build_plate():
  height_field=ImageTexture.create_from_image(solver.surface.image())
  surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);surface_mat.set_shader_parameter("grid_size",Vector2(Solver.NX,Solver.NZ));surface_mat.set_shader_parameter("physical_size",Vector2(length,strip));n.material_override=surface_mat
  surface_mat.set_shader_parameter("surface_height",height_field)
+ surface_mat.set_shader_parameter("thermal_lut",make_thermal_lut())
  surface_mat.set_shader_parameter("fine_grid_size",Vector2(Solver.Fine.NX,Solver.Fine.NZ))
  for item in ["color","roughness","normal"]:
   var tex_=load("res://assets/generated/weld/steel_"+item+".jpg") as Texture2D
@@ -360,16 +381,21 @@ func update_audio(dt:float):
  arc_audio.volume_db=move_toward(arc_audio.volume_db,-12.0 if arc_on else -80.0,dt*110.0)
  gas_audio.volume_db=move_toward(gas_audio.volume_db,-20.0 if gas_on else -80.0,dt*70.0)
 func update_visuals():
- field.update(solver.image())
- height_field.update(solver.surface.image())
+ # Camera and UI can update independently while paused. Benchmark mode
+ # manually advances the solver, so always upload its snapshots.
+ if state_dirty or visual:
+  field.update(solver.image())
+  height_field.update(solver.surface.image())
+  state_dirty=false
  var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0)
  torch.position=p
  var contact:Vector2=solver.wire_contact_mm()
  wire_tip=Vector3(contact.x*.001,contact.y*.001,0)
- var wire_neck=wire_tip+(wire_base-wire_tip).normalized()*.00055
- aim_segment(wire,wire_neck,wire_base);aim_segment(wire_end,wire_tip,wire_neck)
+ # Single continuous cylinder terminates at the solved intersection.
+ # Hide the overlapping tapered cap, which previously looked detached.
+ aim_segment(wire,wire_tip,wire_base)
  wire.visible=solver.filler
- wire_end.visible=solver.filler and solver.heat_on and solver.surface.last_retained>0.0
+ wire_end.visible=false
  var foot=Vector3(0,sample_height(solver.torch_x,0.0)+.00006,0)
  var tip=Vector3(0,ELECTRODE_TIP,0)
  var gap=maxf(tip.y-foot.y,.0003)
@@ -521,7 +547,7 @@ func make_hud():
  var bottom=panel(root);bottom.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);bottom.offset_left=-340;bottom.offset_right=340;bottom.offset_top=-72;bottom.offset_bottom=-18
  var row=HBoxContainer.new();bottom.add_child(row)
  run_button=button(row,"Pause",17);run_button.pressed.connect(func():paused=not paused;jog_direction=0;run_button.text="Resume" if paused else "Pause")
- var restart=button(row,"New plate",17);restart.pressed.connect(func():solver.reset();accum=0.0;paused=false;jog_direction=0;run_button.text="Pause";update_visuals())
+ var restart=button(row,"New plate",17);restart.pressed.connect(func():solver.reset();state_dirty=true;accum=0.0;paused=false;jog_direction=0;run_button.text="Pause";update_visuals())
  var stop=button(row,"Arc off",17);stop.pressed.connect(func():solver.stopped=true;solver.heat_on=false)
  view_button=button(row,"Top view",17);view_button.pressed.connect(func():
   if not overhead and not overview:overhead=true;view_button.text="Garage view"
@@ -548,7 +574,7 @@ func _process(dt:float):
   accum=minf(accum+dt,.12)
   var steps=0
   while accum>=Solver.DT and steps<5:
-   solver.advance();accum-=Solver.DT;steps+=1;frame_steps+=1
+   solver.advance();state_dirty=true;accum-=Solver.DT;steps+=1;frame_steps+=1
  if report_time>=1.0:
   sim_rate=float(frame_steps)/report_time;frame_steps=0;report_time=0.0
  balance_timer+=dt

@@ -1,10 +1,11 @@
 extends RefCounted
-# Persistent free-surface height and edge flux on a 4x-refined grid.
+# Persistent free-surface height and edge flux on a 2x-refined physical grid.
+# Render interpolation is independent of physical discretization.
 # Lengths mm, time s. Effective molten layer, not calibrated 3D CFD.
 # Thermal phase is interpolated from the independent enthalpy grid.
 const CX:int=201
 const CZ:int=35
-const REFINE:int=4
+const REFINE:int=2
 const NX:int=(CX-1)*REFINE+1
 const NZ:int=(CZ-1)*REFINE+1
 const DX:float=.85/REFINE
@@ -78,7 +79,9 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  arc_peak_pa=MU0*current*current/(8.0*PI*PI*ARC_SIGMA_M*ARC_SIGMA_M) if heat_on else 0.0
  arc_center_mm=torch_x
  var weight_sum:float=0.0
- var footprint_radius:float=2.0*wire_radius
+ # Model the liquid meniscus as a finite pool-facing source, not a
+ # wire-sized point. Three radii include the spreading contact neck.
+ var footprint_radius:float=3.0*wire_radius
  var footprint_r2:float=footprint_radius*footprint_radius
  for z in range(active.position.y,active.end.y):
   var pz=(float(z)-(NZ-1)*.5)*DX
@@ -99,7 +102,8 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
     # into a single liquid cell: integrate actual liquid overlap.
     var r2=(px*WIRE_SIN)*(px*WIRE_SIN)+pz*pz
     if r2<footprint_r2:
-     var kernel=pow(maxf(0.0,1.0-r2/footprint_r2),2.0)
+     var k=maxf(0.0,1.0-r2/footprint_r2)
+     var kernel=k*k
      # Contact efficiency is not the liquid volume fraction. A connected
      # molten bridge can accept the wire while its surroundings are mushy.
      weights[i]=kernel*smoothstep(LIQ,.50,phase[i])
@@ -176,7 +180,8 @@ func move_edge(i:int,j:int,_old:float,dt:float)->float:
  return 0.0
 func slope_derivative(dh:float)->float:
  var q=dh/DX
- return 1.0/pow(1.0+q*q,1.5)
+ var d=1.0+q*q
+ return 1.0/(d*sqrt(d))
 func local_stiffness(i:int)->float:
  var h=height[i]
  return slope_derivative(h-height[i-1])+slope_derivative(h-height[i+1])+slope_derivative(h-height[i-NX])+slope_derivative(h-height[i+NX])

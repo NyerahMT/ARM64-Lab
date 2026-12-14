@@ -282,13 +282,16 @@ func validate()->bool:
  if not motion.validate():return false
  # Resolution and independent state checks. The bead remains fine even after
  # the thermal pool travels away. Compare volume against the real height sum.
- if Fine.NX!=801 or Fine.NZ!=137 or absf(Fine.DX-.2125)>.00001:return false
+ if Fine.NX!=401 or Fine.NZ!=69 or absf(Fine.DX-.425)>.00001:return false
  if t.surface.height.size()!=Fine.N or t.surface_range().y<.05:return false
  if absf(t.volume()-t.deposited)>maxf(.02,t.deposited*.002):return false
  # Sustained 5 IPM bead; catch the old capillary spike/alternating grid artifact.
  var steady=get_script().new()
  steady.set_speed_ipm(5.0)
+ var benchmark_start:int=Time.get_ticks_usec()
  for n in range(480):steady.advance()
+ var bench_ms:float=float(Time.get_ticks_usec()-benchmark_start)/480000.0
+ print("WELD PERF solver mean ms=",bench_ms," physical cells=",Fine.N," rate=",1000.0/maxf(bench_ms,.001))
  var ext:Vector2=steady.surface_range()
  var slope:float=steady.surface.max_slope()
  if not is_finite(slope) or ext.y>3.0 or slope>3.5 or absf(steady.volume()-steady.deposited)>.05 or steady.wire_energy<=0.0:
@@ -302,5 +305,13 @@ func validate()->bool:
  if capture<.65:
   print("WELD SHAPE FAIL filler capture=",capture," deposited=",steady.deposited," rejected=",steady.rejected);return false
  print("WELD SHAPE PASS range=",ext," max slope=",slope," wire heating J=",steady.wire_energy," capture=",capture)
+ # Reproduce the user-reported operating point, not just the 5 IPM case.
+ var device_case=get_script().new()
+ device_case.set_speed_ipm(7.1)
+ for n in range(552):device_case.advance()
+ var dr:Vector2=device_case.surface_range()
+ var ds:float=device_case.surface.max_slope()
+ print("WELD DEVICE CASE 7.1 IPM 9.2 s range=",dr," slope=",ds," width=",device_case.pool_width," volume=",device_case.deposited)
+ if not is_finite(ds) or dr.y>3.0 or ds>3.5 or absf(device_case.volume()-device_case.deposited)>.05:return false
  print("WELD FINE SURFACE PASS ",Fine.NX,"x",Fine.NZ," spacing=",Fine.DX," mm; persistent frozen height")
  return true
