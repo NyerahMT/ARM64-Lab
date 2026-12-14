@@ -1,6 +1,7 @@
 param(
     [string]$EvidenceDir = "",
-    [switch]$Play
+    [switch]$Play,
+    [switch]$HeadlessOnly
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -85,6 +86,10 @@ Invoke-Logged $Godot @('--headless','--path',$Game,'--editor','--import','--quit
 Require-Log 'import.log' @()
 Invoke-Logged $Godot @('--headless','--path',$Game,'--quit-after','300','--','--smoke') 'smoke.log'
 Require-Log 'smoke.log' @('WELD LAB SMOKE PASS','WELD MASS PASS','WELD SOLIDIFICATION PASS','WELD THERMAL PASS','WELD TRAVEL PASS','WELD INERTIA PASS','WELD FINE SURFACE PASS')
+if ($HeadlessOnly) {
+    Write-Host 'WINDOWS HEADLESS VALIDATION PASS'
+    return
+}
 if ($Play) {
     Write-Host 'Launching interactive game'
     & $Godot --path $Game --rendering-method mobile
