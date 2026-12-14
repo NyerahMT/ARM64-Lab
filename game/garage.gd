@@ -95,7 +95,7 @@ var sky_mat: ProceduralSkyMaterial
 var bulbs: Array[OmniLight3D]=[]
 var window_fill: OmniLight3D
 var work_light: SpotLight3D
-const EXPECTED_PROPS=13
+const EXPECTED_PROPS=14
 const EXPECTED_PLACES=2
 var places=0
 var property_root: Node3D
@@ -494,6 +494,7 @@ func build_customer_station():
  if job_bench==null:return
  job_bench.name="CustomerWorkbench"
  station=Station.new();add_child(station);station.position=job_bench.position+Vector3(0,U.inch(36),.12);station.build()
+ imported_prop("cleaner_tin_01",job_bench.position+Vector3(-.58,U.inch(36),-.17),.22,0,false)
 func sync_station():
  if not is_instance_valid(station):return
  station.sync(jobs)
@@ -621,7 +622,7 @@ func make_hud():
  label(notes,"No deadline. No money for chores. Just get it right.",13,Color("#bac8b8")).autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
  var time_button=button(notes,"Lighting preview: day / night",15);time_button.pressed.connect(func():set_night(not night))
  var credits=button(notes,"Asset credits",14)
- var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Ranch House and Suburban House Row by vinish.dev\nhttps://vinish.dev/free-3d-models/\nCC BY 4.0 — https://creativecommons.org/licenses/by/4.0/\nAdapted placement and materials. Workshop assets: Poly Haven (CC0).\nCylinder block: Innerscene (CC0). Rain in the Gutter Loop: Ogrebane (CC0). Jazzy blues: LushoGames (CC0). Original signage and procedural Foley.";root.add_child(dialog)
+ var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Ranch House and Suburban House Row by vinish.dev\nhttps://vinish.dev/free-3d-models/\nCC BY 4.0 — https://creativecommons.org/licenses/by/4.0/\nAdapted placement and materials. Workshop assets: Poly Haven (CC0).\nCylinder block: Innerscene (CC0). Rain in the Gutter Loop: Ogrebane (CC0). Jazzy blues: LushoGames (CC0). Original signage and procedural Foley.\nPipe Flange and Magnetic Parts Tray: 3D Assets (CC0). Dustpan and Brush: Grab3D (CC0). Cleaner Tin 01: Poly Haven (CC0).";root.add_child(dialog)
  credits.pressed.connect(func():dialog.popup_centered(Vector2i(670,260)))
  var close=button(notes,"Back to game",18);close.pressed.connect(func():toggle_notebook())
  make_phone(root)
@@ -703,7 +704,7 @@ func accept_job(kind:int):
 func position_job_camera():
  var a=float(work_sector)*PI*.5+PI*.25
  var at=station.global_position
- inspection_camera.global_position=at+Vector3(sin(a)*.35,.47,cos(a)*.35)
+ inspection_camera.global_position=at+Vector3(sin(a)*.29,.40,cos(a)*.29)
  inspection_camera.look_at(at+Vector3.UP*.045,Vector3.UP)
  station.select_sector(work_sector)
 func refresh_work_ui():
@@ -918,7 +919,7 @@ func world_smoke():
   if hit.is_empty() or absf(hit.position.y-ROAD_Y)>.12:
    push_error("ROAD DATUM FAIL "+str(pt)+" "+str(hit));get_tree().quit(1);return
  print("ROAD DATUM PASS: road, sidewalk and driveway")
- print("SELF MADE SMOKE PASS: thirteen imported props, cylinder block, customer loop and world tests")
+ print("SELF MADE SMOKE PASS: fourteen imported props, cylinder block, customer loop and world tests")
  get_tree().quit()
 func _physics_process(dt):
  if visual or smoke:return

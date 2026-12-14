@@ -19,8 +19,9 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: game/assets/generated
-          key: self-made-assets-v10
+          key: self-made-assets-v11-customer
           restore-keys: |
+            self-made-assets-v10
             self-made-assets-v5
             self-made-assets-v4
             self-made-assets-v3
@@ -30,6 +31,8 @@ jobs:
           set -o pipefail
           python3 -u tools/fetch_assets.py --self-test
           python3 -u tools/fetch_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/assets.log"
+          python3 -u tools/fetch_customer_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/customer-assets.log"
+          grep -F "CUSTOMER ASSETS PASS" "$RUNNER_TEMP/visual/customer-assets.log"
           python3 -u tools/fetch_setting.py 2>&1 | tee "$RUNNER_TEMP/visual/setting.log"
           python3 -u tools/generate_audio.py 2>&1 | tee "$RUNNER_TEMP/visual/audio.log"
       - name: Prepare renderer
@@ -58,6 +61,7 @@ jobs:
           grep -F "NIGHT PROJECT PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "NIGHT SCENE PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "CUSTOMER LOOP PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "CUSTOMER IMPORT PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "CUSTOMER STATION PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "PLAYER PRESENCE PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "LAWN PASS" "$RUNNER_TEMP/visual/smoke.log"

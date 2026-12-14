@@ -15,7 +15,7 @@ var verified:Array[bool]=[false,false,false,false]
 func reset():
  cash=START;solvent=2;brush=false;completed=0;reputation=0;clear_job()
 func clear_job():
- kind=-1;phase="idle";dirt=[0.0,0.0,0.0,0.0];inspected=[false,false,false,false];verified=[false,false,false,false]
+ kind=-1;phase="idle";dirt.assign([0.0,0.0,0.0,0.0]);inspected.assign([false,false,false,false]);verified.assign([false,false,false,false])
 func active()->bool:return phase!="idle"
 func customer_name()->String:return "MIKE" if kind==0 else "DANA"
 func can_accept(k:int)->bool:
@@ -23,8 +23,8 @@ func can_accept(k:int)->bool:
 func accept(k:int)->bool:
  if not can_accept(k):return false
  kind=k;phase="inspect";solvent-=1
- dirt=[1.0,.82,.94,.75] if k==0 else [1.0,1.0,.98,.96]
- inspected=[false,false,false,false];verified=[false,false,false,false];return true
+ dirt.assign([1.0,.82,.94,.75] if k==0 else [1.0,1.0,.98,.96])
+ inspected.assign([false,false,false,false]);verified.assign([false,false,false,false]);return true
 func buy(item:String)->bool:
  match item:
   "solvent":
