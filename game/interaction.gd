@@ -7,6 +7,8 @@ var player:CharacterBody3D
 var tool:Node3D
 var tool_area:Area3D
 var carrying=false
+var carry_tween:Tween
+var last_surface=""
 var home:Transform3D
 var home_parent:Node3D
 var areas:Array[Area3D]=[]
@@ -35,7 +37,11 @@ func pickup()->bool:
  if carrying or not is_instance_valid(tool):return false
  carrying=true
  tool.reparent(camera,false)
- tool.position=Vector3(.21,-.17,-.43);tool.rotation=Vector3(-.52,-.35,.42)
+ if is_instance_valid(carry_tween):carry_tween.kill()
+ tool.position=Vector3(.21,-.34,-.43);tool.rotation=Vector3(-.70,-.35,.42)
+ carry_tween=create_tween().set_parallel(true)
+ carry_tween.tween_property(tool,"position",Vector3(.21,-.17,-.43),.20).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+ carry_tween.tween_property(tool,"rotation",Vector3(-.52,-.35,.42),.20).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
  tool_area.set_deferred("collision_layer",0)
  return true
 func placement()->Dictionary:
@@ -49,12 +55,16 @@ func placement()->Dictionary:
 func place()->bool:
  var hit=placement()
  if hit.is_empty():return false
+ if is_instance_valid(carry_tween):carry_tween.kill()
+ last_surface=""
+ if hit.collider is Node and hit.collider.get_parent()!=null:last_surface=str(hit.collider.get_parent().name)
  tool.reparent(get_parent(),true)
  tool.global_position=hit.position+Vector3.UP*.012;tool.global_rotation=Vector3(0,camera.global_rotation.y,0)
  carrying=false;tool_area.set_deferred("collision_layer",2)
  return true
 func restore_home():
  if not carrying:return
+ if is_instance_valid(carry_tween):carry_tween.kill()
  tool.reparent(home_parent,true);tool.global_transform=home
  carrying=false;tool_area.set_deferred("collision_layer",2)
 func validate()->bool:

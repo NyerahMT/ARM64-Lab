@@ -37,6 +37,8 @@ echo "::group::Godot import and scene validation"
 grep -F "SELF MADE SMOKE PASS" "$OUT/smoke.log"
 grep -F "INTERACTION PASS" "$OUT/smoke.log"
 grep -F "AUDIO PASS" "$OUT/smoke.log"
+grep -F "STARTER SHIFT PASS" "$OUT/smoke.log"
+grep -F "PLAYER PRESENCE PASS" "$OUT/smoke.log"
 if grep -E 'SCRIPT ERROR|Parse Error' "$OUT/import.log" "$OUT/smoke.log"; then exit 1; fi
 echo "::endgroup::"
 echo "::group::Export native Xcode project"

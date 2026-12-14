@@ -7,6 +7,28 @@ const Grass=preload("res://lawn.gd")
 const Machine=preload("res://machine_study.gd")
 const Interact=preload("res://interaction.gd")
 const Sound=preload("res://world_audio.gd")
+const Shift=preload("res://starter_shift.gd")
+const Presence=preload("res://player_presence.gd")
+var shift=Shift.new()
+var presence:Node3D
+var task_label:Label
+var task_progress:Label
+var money_label:Label
+var reticle:Label
+var notebook:PanelContainer
+var notebook_tasks:Label
+var toast:Label
+var toast_time=0.0
+var fade:ColorRect
+var fade_tween:Tween
+var aim_text=""
+var tree_motion:Array[Node3D]=[]
+var world_clock=0.0
+var step_phase=0.0
+var walk_blend=0.0
+var camera_base_y=0.0
+var moving_amount=0.0
+var hand_sway=0.0
 var interaction: Node3D
 var audio: Node3D
 var wrench: Node3D
@@ -75,10 +97,14 @@ func _ready():
  site.shop_details()
  controller()
  make_interactions()
+ presence=Presence.new();camera.add_child(presence);presence.build()
  audio=Sound.new();add_child(audio);audio.setup()
  make_lawn()
  if not smoke:make_hud()
+ lights_on=smoke or visual
+ switch_mesh.rotation.x=.35 if lights_on else -.35
  set_night(false)
+ refresh_task_ui()
  if not smoke and not visual:audio.start()
  if smoke:
   if imported!=EXPECTED_PROPS or places!=EXPECTED_PLACES or error_count!=0 or U.length_label(W)!="24 ft 0 in" or absf(U.inch(1)-.0254)>.00001:
@@ -331,7 +357,7 @@ func property():
    var points=[Vector3(-6.6,-.10,-7.0),Vector3(13.5,-.10,-9.2),Vector3(-25.5,-.10,10.0),Vector3(13.5,-.10,12.3),Vector3(27.0,-.10,1.0),Vector3(30.0,-.10,-12.0),Vector3(-30.0,-.10,-9.0),Vector3(6.5,-.10,-15.0)]
    for t in range(points.size()):
     var source=trees[t%trees.size()]
-    var copy=source.duplicate() as Node3D;property_root.add_child(copy);copy.position=Vector3(points[t].x,GROUND_Y,points[t].z);copy.rotation.y=t*1.3;copy.scale=source.global_transform.basis.get_scale()
+    var copy=source.duplicate() as Node3D;property_root.add_child(copy);copy.position=Vector3(points[t].x,GROUND_Y,points[t].z);copy.rotation.y=t*1.3;copy.scale=source.global_transform.basis.get_scale();tree_motion.append(copy)
    print("SETTING TREES ",points.size())
   else:print("SETTING TREES: source node hierarchy has no standalone tree root")
  # The public road is walkable; block only the far edge and sides of the current slice.
@@ -405,7 +431,8 @@ func make_machine():
  var body=StaticBody3D.new();machine.add_child(body)
  var c=CollisionShape3D.new();var s=BoxShape3D.new();s.size=Vector3(2.35,1.55,.82);c.shape=s;c.position=Vector3(0,.775,0);body.add_child(c)
 func set_inspection(on:bool):
- inspection=on;stick=Vector2.ZERO;move_id=-1;look_id=-1
+ if on!=inspection and not visual and not smoke:transition()
+ inspection=on;stick=Vector2.ZERO;move_id=-1;look_id=-1;moving_amount=0.0
  if on:
   inspection_camera.global_position=machine.global_position+Vector3(.28,1.82,1.68)
   inspection_camera.look_at(machine.global_position+Vector3(-.12,1.16,0),Vector3.UP)
@@ -416,46 +443,105 @@ func set_inspection(on:bool):
  if is_instance_valid(preview_button):preview_button.visible=on
  if is_instance_valid(readout):
   readout.visible=on
-  readout.text="LATHE / VISUAL STUDY    •    4.000 in stock bore"
+  readout.text="LATHE   /   Stock bore 4.000 in"
 func controller():
  player=CharacterBody3D.new();player.floor_snap_length=U.inch(9);player.floor_constant_speed=true;player.safe_margin=.001;add_child(player);player.position=Vector3(1.5,.02,9.5)
  var col=CollisionShape3D.new();var shape=CapsuleShape3D.new();shape.radius=.24;shape.height=1.76;col.shape=shape;col.position.y=.88;player.add_child(col)
- camera=Camera3D.new();player.add_child(camera);camera.position.y=EYE;camera.fov=60;camera.near=.045;camera.far=120;camera.current=true
+ camera=Camera3D.new();player.add_child(camera);camera.position.y=EYE;camera_base_y=EYE;camera.fov=60;camera.near=.045;camera.far=120;camera.current=true
  inspection_camera=Camera3D.new();add_child(inspection_camera);inspection_camera.fov=43;inspection_camera.near=.025
-func ui_style(c: Color,edge: Color=Color.TRANSPARENT)->StyleBoxFlat:
- var style=StyleBoxFlat.new();style.bg_color=c;style.set_corner_radius_all(9);style.set_border_width_all(1);style.border_color=edge
- style.content_margin_left=14;style.content_margin_right=14;style.content_margin_top=8;style.content_margin_bottom=8
- return style
+# A single visual language: warm off-white, muted amber, charcoal green.
+func ui_style(c:Color,edge:Color=Color.TRANSPARENT)->StyleBoxFlat:
+ var s=StyleBoxFlat.new();s.bg_color=c;s.set_corner_radius_all(12);s.set_border_width_all(1);s.border_color=edge
+ s.content_margin_left=14;s.content_margin_right=14;s.content_margin_top=10;s.content_margin_bottom=10
+ return s
+func label(parent:Control,txt:String,size_:int,tint:Color=Color("#f0ebde"))->Label:
+ var l=Label.new();parent.add_child(l);l.text=txt;l.add_theme_font_size_override("font_size",size_);l.add_theme_color_override("font_color",tint);l.mouse_filter=Control.MOUSE_FILTER_IGNORE;return l
+func button(parent:Control,txt:String,size_:int=17)->Button:
+ var b=Button.new();parent.add_child(b);b.text=txt;b.focus_mode=Control.FOCUS_NONE;b.add_theme_font_size_override("font_size",size_)
+ b.add_theme_color_override("font_color",Color("#f0ebde"));b.add_theme_stylebox_override("normal",ui_style(Color("#242e2be6"),Color("#85958a66")))
+ b.add_theme_stylebox_override("hover",ui_style(Color("#3c5043"),Color("#b8c6a1")));b.add_theme_stylebox_override("pressed",ui_style(Color("#576749"),Color("#dfca91")))
+ return b
+func panel(parent:Control)->PanelContainer:
+ var n=PanelContainer.new();parent.add_child(n);n.mouse_filter=Control.MOUSE_FILTER_IGNORE;n.add_theme_stylebox_override("panel",ui_style(Color("#19221fe8"),Color("#8b9b8060")));return n
 func make_hud():
  var canvas=CanvasLayer.new();add_child(canvas)
  var root=Control.new();canvas.add_child(root);root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);root.mouse_filter=Control.MOUSE_FILTER_IGNORE
- var panel=PanelContainer.new();root.add_child(panel);panel.position=Vector2(32,22);panel.add_theme_stylebox_override("panel",ui_style(Color("#17201ede"),Color("#70807966")));panel.mouse_filter=Control.MOUSE_FILTER_IGNORE
- var stack=VBoxContainer.new();panel.add_child(stack);stack.mouse_filter=Control.MOUSE_FILTER_IGNORE;stack.add_theme_constant_override("separation",2)
- status=Label.new();stack.add_child(status);status.add_theme_font_size_override("font_size",22);status.add_theme_color_override("font_color",Color("#f3f1e8"))
- location_label=Label.new();stack.add_child(location_label);location_label.text="HOME  /  PROPERTY";location_label.add_theme_font_size_override("font_size",11);location_label.modulate=Color("#bdcbbf")
- var btn=Button.new();root.add_child(btn);btn.text="Day / Night";btn.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT);btn.offset_left=-170;btn.offset_right=-32;btn.offset_top=22;btn.offset_bottom=66
- btn.add_theme_stylebox_override("normal",ui_style(Color("#17201ede"),Color("#70807966")));btn.add_theme_stylebox_override("pressed",ui_style(Color("#495c50")));btn.add_theme_stylebox_override("hover",ui_style(Color("#32443a")));btn.add_theme_font_size_override("font_size",15);btn.focus_mode=Control.FOCUS_NONE;btn.pressed.connect(func():set_night(not night))
- var credits=Button.new();root.add_child(credits);credits.text="Credits";credits.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT);credits.offset_left=-126;credits.offset_right=-32;credits.offset_top=-62;credits.offset_bottom=-20
- credits.add_theme_stylebox_override("normal",ui_style(Color("#17201ede")));credits.add_theme_font_size_override("font_size",13)
- var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Ranch House and Suburban House Row by vinish.dev\nhttps://vinish.dev/free-3d-models/\nCC BY 4.0 — https://creativecommons.org/licenses/by/4.0/\nAdapted placement; tree instances reused.\nWorkshop models and textures: Poly Haven (CC0).";root.add_child(dialog)
- credits.pressed.connect(func():dialog.popup_centered(Vector2i(670,260)))
- work_button=Button.new();root.add_child(work_button);work_button.text="Interact";work_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT);work_button.offset_left=-206;work_button.offset_right=-32;work_button.offset_top=-151;work_button.offset_bottom=-83
- work_button.add_theme_stylebox_override("normal",ui_style(Color("#243c37"),Color("#819b87")));work_button.add_theme_stylebox_override("pressed",ui_style(Color("#536f5c")));work_button.add_theme_font_size_override("font_size",22);work_button.focus_mode=Control.FOCUS_NONE
+ world_hud=root
+ var top=panel(root);top.position=Vector2(32,22)
+ var stack=VBoxContainer.new();top.add_child(stack);stack.mouse_filter=Control.MOUSE_FILTER_IGNORE;stack.add_theme_constant_override("separation",3)
+ var line=HBoxContainer.new();stack.add_child(line);line.mouse_filter=Control.MOUSE_FILTER_IGNORE;line.add_theme_constant_override("separation",20)
+ status=label(line,"4:35 PM",21)
+ money_label=label(line,"$250",21,Color("#d8cf9e"))
+ location_label=label(stack,"HOME  /  PROPERTY",12,Color("#bac8b8"))
+ var card=panel(root);card.position=Vector2(32,112);card.custom_minimum_size=Vector2(296,0)
+ var tasks=VBoxContainer.new();card.add_child(tasks);tasks.mouse_filter=Control.MOUSE_FILTER_IGNORE;tasks.add_theme_constant_override("separation",4)
+ task_progress=label(tasks,"FIRST SHIFT   /   0 OF 4",11,Color("#dfca91"))
+ task_label=label(tasks,"Turn on the shop lights",18)
+ var hint=label(tasks,"Look at an object, then tap Interact.",12,Color("#bac8b8"))
+ hint.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+ var book=button(root,"Notebook",16);book.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT);book.offset_left=-174;book.offset_right=-32;book.offset_top=22;book.offset_bottom=69
+ book.pressed.connect(func():toggle_notebook())
+ # Thumb-reachable action, stable position; only contextual label changes.
+ work_button=button(root,"Interact",22);work_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT);work_button.offset_left=-203;work_button.offset_right=-32;work_button.offset_top=-109;work_button.offset_bottom=-32
  work_button.pressed.connect(func():pending_interact=true)
- prompt=Label.new();root.add_child(prompt);prompt.set_anchors_and_offsets_preset(Control.PRESET_CENTER);prompt.offset_left=-220;prompt.offset_right=220;prompt.offset_top=27;prompt.offset_bottom=58;prompt.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;prompt.add_theme_font_size_override("font_size",17);prompt.add_theme_color_override("font_shadow_color",Color(0,0,0,.9));prompt.add_theme_constant_override("shadow_offset_y",2);prompt.mouse_filter=Control.MOUSE_FILTER_IGNORE
- preview_button=Button.new();root.add_child(preview_button);preview_button.text="Compare +.030 in";preview_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);preview_button.offset_left=32;preview_button.offset_right=245;preview_button.offset_top=-66;preview_button.offset_bottom=-20
- preview_button.add_theme_stylebox_override("normal",ui_style(Color("#243c37")));preview_button.focus_mode=Control.FOCUS_NONE;preview_button.visible=false
+ prompt=label(root,"",18);prompt.set_anchors_and_offsets_preset(Control.PRESET_CENTER);prompt.offset_left=-236;prompt.offset_right=236;prompt.offset_top=26;prompt.offset_bottom=58;prompt.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
+ prompt.add_theme_color_override("font_shadow_color",Color(0,0,0,.95));prompt.add_theme_constant_override("shadow_offset_y",2);prompt.modulate.a=0.0
+ reticle=label(root,"·",25);reticle.set_anchors_and_offsets_preset(Control.PRESET_CENTER);reticle.offset_left=-15;reticle.offset_right=15;reticle.offset_top=-18;reticle.offset_bottom=18;reticle.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;reticle.vertical_alignment=VERTICAL_ALIGNMENT_CENTER
+ reticle.add_theme_color_override("font_shadow_color",Color(0,0,0,.9));reticle.add_theme_constant_override("shadow_offset_y",1)
+ preview_button=button(root,"Compare +.030 in",18);preview_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);preview_button.offset_left=32;preview_button.offset_right=251;preview_button.offset_top=-92;preview_button.offset_bottom=-32;preview_button.visible=false
  preview_button.pressed.connect(func():
   if not inspection:return
   machine.set_preview(not machine.overbore)
-  readout.text="BORE PREVIEW  /  4.030 in   •   .015 in per side" if machine.overbore else "BORE PREVIEW  /  4.000 in stock")
- readout=Label.new();root.add_child(readout);readout.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE);readout.offset_left=300;readout.offset_right=-205;readout.offset_top=35;readout.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;readout.add_theme_font_size_override("font_size",17);readout.visible=false;readout.mouse_filter=Control.MOUSE_FILTER_IGNORE
- var aim=Label.new();root.add_child(aim);aim.text="·";aim.add_theme_font_size_override("font_size",24);aim.set_anchors_and_offsets_preset(Control.PRESET_CENTER);aim.offset_left=-4;aim.offset_top=-16;aim.modulate=Color(1,1,1,.72);aim.mouse_filter=Control.MOUSE_FILTER_IGNORE
+  readout.text="4.030 in bore   /   .015 in per side" if machine.overbore else "LATHE   /   Stock bore 4.000 in"
+  audio.effect("switch",machine.global_position))
+ readout=label(root,"",17);readout.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE);readout.offset_left=330;readout.offset_right=-193;readout.offset_top=37;readout.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;readout.visible=false
+ toast=label(root,"",21,Color("#f1d99a"));toast.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);toast.offset_left=-275;toast.offset_right=275;toast.offset_top=-102;toast.offset_bottom=-65;toast.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;toast.modulate.a=0.0
+ toast.add_theme_color_override("font_shadow_color",Color(0,0,0,.95));toast.add_theme_constant_override("shadow_offset_y",2)
+ notebook=panel(root);notebook.set_anchors_and_offsets_preset(Control.PRESET_CENTER);notebook.offset_left=-245;notebook.offset_right=245;notebook.offset_top=-198;notebook.offset_bottom=198;notebook.mouse_filter=Control.MOUSE_FILTER_STOP;notebook.hide()
+ var notes=VBoxContainer.new();notebook.add_child(notes);notes.add_theme_constant_override("separation",9)
+ label(notes,"SELF MADE",12,Color("#dfca91"));label(notes,"First shift",28)
+ notebook_tasks=label(notes,"",17);notebook_tasks.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+ label(notes,"Move with your left thumb. Drag to look. Interact at the crosshair.",13,Color("#bac8b8")).autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+ var time_button=button(notes,"Lighting preview: day / night",15);time_button.pressed.connect(func():set_night(not night))
+ var credits=button(notes,"Asset credits",14)
+ var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Ranch House and Suburban House Row by vinish.dev\nhttps://vinish.dev/free-3d-models/\nCC BY 4.0 — https://creativecommons.org/licenses/by/4.0/\nAdapted placement and materials. Workshop assets: Poly Haven (CC0).\nOriginal procedural Foley and player model.";root.add_child(dialog)
+ credits.pressed.connect(func():dialog.popup_centered(Vector2i(670,260)))
+ var close=button(notes,"Back to game",18);close.pressed.connect(func():toggle_notebook())
+ fade=ColorRect.new();root.add_child(fade);fade.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);fade.color=Color(0.03,0.04,0.035,0);fade.mouse_filter=Control.MOUSE_FILTER_IGNORE
+func toggle_notebook():
+ if not is_instance_valid(notebook):return
+ notebook.visible=not notebook.visible
+ stick=Vector2.ZERO;move_id=-1;look_id=-1;pending_interact=false;moving_amount=0.0
+ work_button.visible=not notebook.visible
+ preview_button.visible=inspection and not notebook.visible
+ refresh_task_ui()
+func transition():
+ if not is_instance_valid(fade):return
+ if is_instance_valid(fade_tween):fade_tween.kill()
+ fade.color.a=.72
+ fade_tween=create_tween();fade_tween.tween_property(fade,"color:a",0.0,.24).set_trans(Tween.TRANS_SINE)
+func refresh_task_ui():
+ if not is_instance_valid(task_label):return
+ task_label.text=shift.next_text()
+ task_progress.text="FIRST SHIFT   /   "+str(shift.count())+" OF 4"
+ money_label.text="$"+str(shift.balance)
+ notebook_tasks.text=shift.notes()
+func record_task(id:String):
+ if not shift.record(id):return
+ refresh_task_ui()
+ if is_instance_valid(toast):
+  toast.text="First shift complete   +$75" if shift.complete() else "Task complete   •   "+str(shift.count())+"/4"
+  toast_time=3.0;toast.modulate.a=1.0
+ if shift.complete():audio.confirm()
 func _unhandled_input(e):
  if visual or smoke:return
+ if is_instance_valid(notebook) and notebook.visible:
+  if e is InputEventKey and e.pressed and e.keycode==KEY_ESCAPE:toggle_notebook()
+  return
  if e is InputEventKey and e.pressed and not e.echo and e.keycode==KEY_E:pending_interact=true;return
  if inspection:return
  if e is InputEventKey and e.pressed and e.keycode==KEY_N:set_night(not night)
+ if e is InputEventKey and e.pressed and e.keycode==KEY_TAB:toggle_notebook();return
  if e is InputEventScreenTouch:
   if e.pressed:
    if e.position.x<get_viewport().get_visible_rect().size.x*.43 and move_id==-1:move_id=e.index;origin=e.position
@@ -490,6 +576,7 @@ func toggle_lights():
  switch_mesh.rotation.x=.35 if lights_on else -.35
  set_night(night)
  audio.effect("switch",switch_mesh.global_position)
+ if lights_on:record_task("lights")
 func make_interactions():
  interaction=Interact.new();add_child(interaction)
  interaction.setup(camera,player,wrench)
@@ -506,29 +593,51 @@ func make_interactions():
 func interact_now():
  if inspection:set_inspection(false);return
  if interaction.carrying:
-  if interaction.place():audio.effect("metal",wrench.global_position)
+  if interaction.place():
+   audio.effect("metal",wrench.global_position)
+   if interaction.last_surface=="painted_wooden_table":record_task("bench")
   return
  match interaction.focus():
-  "lathe":set_inspection(true);audio.effect("switch",machine.global_position)
+  "lathe":
+   set_inspection(true);audio.effect("switch",machine.global_position);record_task("lathe")
   "lights":toggle_lights()
   "door":toggle_door()
   "wrench":
    var at=wrench.global_position
-   if interaction.pickup():audio.effect("metal",at)
+   if interaction.pickup():audio.effect("metal",at);record_task("pickup")
 func refresh_prompt():
  if not is_instance_valid(prompt):return
+ aim_text=""
  if inspection:
-  prompt.text="";work_button.text="Back";return
+  work_button.text="Back";reticle.visible=false;return
+ reticle.visible=true
  work_button.text="Interact"
  if interaction.carrying:
-  prompt.text="Place wrench" if not interaction.placement().is_empty() else "Aim at a nearby surface"
-  return
- match interaction.focus():
-  "lathe":prompt.text="Inspect lathe"
-  "lights":prompt.text="Turn lights off" if lights_on else "Turn lights on"
-  "door":prompt.text="Close garage door" if door_target>.5 else "Open garage door"
-  "wrench":prompt.text="Pick up wrench"
-  _:prompt.text=""
+  aim_text="Place wrench" if not interaction.placement().is_empty() else "Aim at a nearby surface"
+ else:
+  match interaction.focus():
+   "lathe":aim_text="Inspect lathe"
+   "lights":aim_text="Turn lights off" if lights_on else "Turn lights on"
+   "door":aim_text="Close garage door" if door_target>.5 else "Open garage door"
+   "wrench":aim_text="Pick up wrench"
+ if not aim_text.is_empty():prompt.text=aim_text
+ var focused=not aim_text.is_empty() and aim_text!="Aim at a nearby surface"
+ reticle.text="○" if focused else "·"
+ reticle.modulate=Color("#f3dca0") if focused else Color(1,1,1,.75)
+ work_button.modulate=Color.WHITE if focused else Color(1,1,1,.72)
+func _process(dt:float):
+ if smoke:return
+ world_clock+=dt
+ # Small movement of existing decorative trees, not a new simulation.
+ for k in range(tree_motion.size()):
+  var tree=tree_motion[k];tree.rotation.x=sin(world_clock*.83+k*1.7)*.008;tree.rotation.z=sin(world_clock*.57+k)*.006
+ if is_instance_valid(presence) and is_instance_valid(interaction):
+  presence.tick(dt,interaction.carrying and not inspection,wrench,step_phase,moving_amount)
+ if not is_instance_valid(prompt):return
+ var show_prompt=not aim_text.is_empty() and not inspection and not notebook.visible
+ prompt.modulate.a=lerpf(prompt.modulate.a,1.0 if show_prompt else 0.0,1.0-exp(-12.0*dt))
+ toast_time=maxf(0,toast_time-dt)
+ toast.modulate.a=minf(1.0,toast_time*2.0)
 func make_lawn():
  lawn=Grass.new();lawn.name="InstancedLawn";add_child(lawn)
  # Explicit exclusion masks match solid architecture and paving. The
@@ -548,6 +657,8 @@ func world_smoke():
  # Let Jolt register collision objects; verify the actual step controller.
  await get_tree().physics_frame
  await get_tree().physics_frame
+ if not shift.validate() or not presence.validate():
+  push_error("WORLD REGRESSION FAIL: player presentation or starter shift");get_tree().quit(1);return
  if not door_track.validate():
   push_error("WORLD REGRESSION FAIL: sectional door geometry");get_tree().quit(1);return
  if not interaction.validate() or not audio.validate():
@@ -579,7 +690,8 @@ func _physics_process(dt):
  refresh_prompt()
  audio.set_context(night,is_inside(),lights_on)
  audio.tick(dt)
- if inspection:return
+ if inspection or (is_instance_valid(notebook) and notebook.visible):
+  moving_amount=0.0;return
  var old_pos=player.position
  var v=stick+Vector2(float(Input.is_physical_key_pressed(KEY_D))-float(Input.is_physical_key_pressed(KEY_A)),float(Input.is_physical_key_pressed(KEY_S))-float(Input.is_physical_key_pressed(KEY_W)))
  var dir=Vector3(v.x,0,v.y).limit_length().rotated(Vector3.UP,yaw)
@@ -589,11 +701,18 @@ func _physics_process(dt):
  if player.is_on_floor() and motion.length_squared()>.0000001:
   var before=player.position.y
   stepped=Walk.try_step(player,motion)
-  if stepped:camera.position.y-=player.position.y-before
+  if stepped:camera_base_y-=player.position.y-before
  if not stepped:
   player.velocity.y-=9.81*dt;player.move_and_slide()
- camera.position.y=lerpf(camera.position.y,EYE,1.0-exp(-14.0*dt))
- audio.walked(Vector2(player.position.x-old_pos.x,player.position.z-old_pos.z).length(),player.is_on_floor() or stepped,foot_surface(),player.global_position)
+ var walked=Vector2(player.position.x-old_pos.x,player.position.z-old_pos.z).length()
+ var grounded=player.is_on_floor() or stepped
+ moving_amount=lerpf(moving_amount,clampf(walked/maxf(dt*2.4,.0001),0.0,1.0) if grounded else 0.0,1.0-exp(-9.0*dt))
+ step_phase+=walked*TAU/1.32
+ camera_base_y=lerpf(camera_base_y,EYE,1.0-exp(-14.0*dt))
+ camera.position.y=camera_base_y+sin(step_phase*2.0)*.013*moving_amount
+ camera.position.x=sin(step_phase)*.008*moving_amount
+ camera.rotation.z=sin(step_phase)*.003*moving_amount
+ audio.walked(walked,grounded,foot_surface(),player.global_position)
  grass_timer+=dt
  if grass_timer>.24:
   grass_timer=0.0;lawn.refresh(player.position)
@@ -613,9 +732,9 @@ func capture(folder: String):
   push_error("WORLD REGRESSION FAIL: rendered grass");get_tree().quit(1);return
  for mode in [false,true]:
   set_night(mode)
-  for shot in [0,1,2,3,4,5,6,7,8,9,10,11,12,13]:
-   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0),Vector3(1.9,.10,-.35),Vector3(1.9,.10,-.35),Vector3(6.5,.02,11.8),Vector3(8.0,.02,1.0),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(-1.65,.02,-1.05)]
-   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4),Vector3(1.5,1.18,-2.67),Vector3(1.5,1.18,-2.67),Vector3(0,.25,19.0),Vector3(9.0,.4,-5.0),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),wrench.global_position]
+  for shot in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]:
+   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0),Vector3(1.9,.10,-.35),Vector3(1.9,.10,-.35),Vector3(6.5,.02,11.8),Vector3(8.0,.02,1.0),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(-1.65,.02,-1.05),Vector3(1.5,.02,9.5),Vector3(-.25,.02,2.60)]
+   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4),Vector3(1.5,1.18,-2.67),Vector3(1.5,1.18,-2.67),Vector3(0,.25,19.0),Vector3(9.0,.4,-5.0),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),wrench.global_position,Vector3(0,1.25,0),Vector3(-.45,1.20,-2.4)]
    player.position=positions[shot];player.rotation=Vector3.ZERO;camera.rotation=Vector3.ZERO
    camera.look_at(targets[shot],Vector3.UP)
    pose_door(0.0 if shot==10 else .5 if shot==11 else 1.0)
@@ -623,6 +742,10 @@ func capture(folder: String):
    if shot==13:
     interaction.pickup()
     refresh_prompt()
+   if shot==14:toggle_notebook()
+   if shot==15:
+    for id in ["lights","pickup","bench","lathe"]:record_task(id)
+    toast_time=3.0
    if shot==7:
     machine.set_preview(true);readout.text="BORE PREVIEW / 4.030 in • .015 in per side"
    lawn.refresh(player.position,true)
@@ -636,5 +759,7 @@ func capture(folder: String):
     push_error("SCREENSHOT FAILED");get_tree().quit(2);return
    print("CAPTURE ",name_," ",img.get_size())
    if shot==13:interaction.restore_home()
+   if shot==14:toggle_notebook()
+   if shot==15:shift.reset();toast_time=0.0;refresh_task_ui()
  print("SELF MADE VISUAL CAPTURE PASS")
  get_tree().quit()

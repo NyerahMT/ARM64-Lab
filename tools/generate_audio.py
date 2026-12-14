@@ -70,10 +70,36 @@ def door(t,i,r):
     stop=math.exp(-((t-2.13)/.045)**2)*r.uniform(-1,1)*.65
     return env*(motor+rattle)+stop
 write("door",2.3,door,.60,False,99)
+# Distant road wash: broad tire noise with passing low motor harmonics.
+traffic_low=smooth_noise(.004);traffic_mid=smooth_noise(.035)
+def traffic(t,i,r):
+    motor=0.0
+    for center,amp in [(4.5,.8),(13.2,.5),(20.1,.65)]:
+        u=t-center
+        env=math.exp(-(u/2.2)**2)
+        motor+=amp*env*(.16*math.sin(TAU*(71*t-1.2*u*u))+.07*math.sin(TAU*(142*t-2.4*u*u)))
+    return traffic_low(r)*.45+traffic_mid(r)*(.22+.6*abs(motor))+motor
+write("traffic",24,traffic,.38,True,155)
+def dog(t,i,r):
+    out=0
+    for start in [.12,.76]:
+        u=t-start
+        if 0<=u<.25:
+            env=min(1,u/.016)*math.exp(-u*11)
+            out+=env*(.62*math.sin(TAU*(160*u-85*u*u))+.28*math.sin(TAU*(320*u-130*u*u))+.15*r.uniform(-1,1))
+    return out
+write("dog",1.2,dog,.45,False,203)
+def reward(t,i,r):
+    out=0
+    for start,f in [(0,440),(.10,554.37),(.22,659.25)]:
+        u=t-start
+        if u>=0:out+=min(1,u/.012)*math.exp(-u*9)*(math.sin(TAU*f*u)+.14*math.sin(TAU*f*2*u))
+    return out
+write("reward",.70,reward,.42,False,66)
 (root/"manifest.json").write_text(json.dumps(records,indent=2))
 for rec in records:
     with wave.open(str(root/(rec["name"]+".wav")),"rb") as w:
         assert w.getframerate()==R and w.getnchannels()==1 and w.getsampwidth()==2
         assert w.getnframes()==round(R*rec["seconds"])
-assert len(records)==16
+assert len(records)==19
 print("AUDIO GENERATION PASS",len(records),"original WAV assets")
