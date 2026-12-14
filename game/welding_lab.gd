@@ -340,7 +340,7 @@ func build_torch():
  # Hollow guide tip and coaxial feed path. Wire approaches the leading
  # edge; the support is separate from the feed conduit.
  var rod_start_child= torch.get_child_count()
- var feed_axis=(wire_base-Vector3(WIRE_ENTRY_MM*.001,0,0)).normalized()
+ var feed_axis=Vector3(Solver.WIRE_COS,Solver.Fine.WIRE_SIN,0)
  var guide_end=wire_base+feed_axis*.023
  var guide=cylinder(torch,Vector3.ZERO,.0026,.0018,.023,brass);aim_segment(guide,wire_base,guide_end)
  var sleeve_end=guide_end+feed_axis*.009

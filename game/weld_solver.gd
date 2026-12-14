@@ -4,11 +4,12 @@ extends RefCounted
 const Fine=preload("res://weld_free_surface.gd")
 const WIRE_DIAMETER_MM:float=.035*25.4
 const WIRE_ENTRY_MM:float=1.4
-const WIRE_GUIDE_X_MM:float=15.0
 const WIRE_GUIDE_Y_MM:float=10.0
-const WIRE_SLOPE:float=WIRE_GUIDE_Y_MM/(WIRE_GUIDE_X_MM-WIRE_ENTRY_MM)
+const WIRE_SLOPE:float=10.0/13.6
 const WIRE_COS:float=13.6/sqrt(13.6*13.6+10.0*10.0)
-const WIRE_NOMINAL_LENGTH:float=sqrt(13.6*13.6+10.0*10.0)
+# Fixed initial mechanical alignment of actual end rim, not a moving target.
+const WIRE_GUIDE_X_MM:float=WIRE_ENTRY_MM+(WIRE_GUIDE_Y_MM-WIRE_DIAMETER_MM*.5*WIRE_COS)*WIRE_COS/Fine.WIRE_SIN-WIRE_DIAMETER_MM*.5*Fine.WIRE_SIN-.35
+const WIRE_NOMINAL_LENGTH:float=(WIRE_GUIDE_Y_MM-WIRE_DIAMETER_MM*.5*WIRE_COS)/Fine.WIRE_SIN
 # Game-model voltage/length calibration, not a measured machine curve.
 const ARC_NOMINAL_GAP:float=4.0
 const ARC_VOLTS_PER_MM:float=.8
@@ -184,9 +185,22 @@ func rod_radius_mm(volume_mm3:float)->float:
 func rod_clearance()->float:
  return rod_tip_cached.y+avc_offset-rod_rim_height()-surface.sample(torch_x+rod_contact_x(),torch_z)
 func rod_phase_at(x_mm:float,z_mm:float)->float:
- var x=clampi(roundi(x_mm/DX),0,NX-1)
- var z=clampi(roundi(z_mm/DX+float(NZ-1)*.5),0,NZ-1)
- return liquid[index(x,z)]
+ var u=clampf(x_mm/DX,0.0,float(NX-1))
+ var v=clampf(z_mm/DX+float(NZ-1)*.5,0.0,float(NZ-1))
+ var x=floori(u);var z=floori(v)
+ var x1=mini(x+1,NX-1);var z1=mini(z+1,NZ-1)
+ return lerpf(lerpf(liquid[index(x,z)],liquid[index(x1,z)],u-x),lerpf(liquid[index(x,z1)],liquid[index(x1,z1)],u-x),v-z)
+func rod_wet_fraction()->float:
+ # Sample finite projected end face, not a single thermal cell.
+ var radius=wire_diameter*.5
+ var center=rod_tip_cached
+ var total:float=0.0
+ for j in range(-1,2):
+  for k in range(-1,2):
+   var x=center.x+float(j)*radius*Fine.WIRE_SIN*.70710678
+   var z=torch_z+float(k)*radius*.70710678
+   total+=rod_phase_at(torch_x+x,z)
+ return total/9.0
 func rod_sensible_capacity()->float:
  return wire_area()*ROD_HEAT_LENGTH_MM*1e-9*WIRE_RHO*WIRE_CP
 func update_rod_temperature():
@@ -263,7 +277,7 @@ func advance_wire(commanded:float)->float:
  rod_tip_cached=rod_free_tip()
  rod_deflection=rod_axis_mm()*(-blocked_length)
  wire_in_contact=rod_clearance()<=.015
- var wet=wire_in_contact and rod_phase_at(torch_x+rod_contact_x(),torch_z)>Fine.LIQ
+ var wet=wire_in_contact and rod_wet_fraction()>Fine.LIQ
  rod_force=blocked_length*1.5 if wire_in_contact and not wet else minf(blocked_length*.35,TAU*wire_diameter*.0005*Fine.GAMMA_L)
  if not wire_in_contact:
   rod_force=0.0
@@ -373,8 +387,9 @@ func advance():
   rod_state="DRIP" if rod_attached>0.0 else "FREE"
  update_rod_temperature()
  if not wire_in_contact:rod_detach_if_unstable()
- # Transfer occurs at the physical end rim, not a target in the pool.
- var transfer_x=rod_contact_x()
+ # Use geometric end-face center for the finite transfer footprint.
+ # Lower rim is for collision only; neither point follows the pool.
+ var transfer_x=rod_tip_cached.x
  # Estimate the energy available for melting wire from the same footprint
  # used by the thermal sink. A cold contact stalls instead of depositing.
  var nodes:Array[int]=[]
@@ -462,7 +477,10 @@ func validate()->bool:
  var t=get_script().new()
  # Check enthalpy landmarks and stable explicit conduction coefficient.
  if absf(t.kelvin(0)-AMBIENT)>.01 or absf(t.kelvin(HS)-TS)>.01 or absf(t.kelvin(HL)-TL)>.01 or DIFF*DT/(DX*DX)>.25:return false
- for n in range(240):t.advance()
+ for n in range(240):
+  t.advance()
+  if n%60==59:
+   print("WELD FEED TRACE t=",t.elapsed," tip=",t.wire_tip_mm()," clear=",t.rod_clearance()," state=",t.rod_state," wet=",t.rod_wet_fraction()," temp=",t.rod_temperature," deposited=",t.deposited," attached=",t.rod_attached," spilled=",t.rod_spilled," cmd=",t.wire_commanded)
  if t.pool_cells<4 or t.deposited<1.0 or t.torch_x<=START or t.max_temp<TS:
   print("WELD POOL FAIL cells=",t.pool_cells," deposited=",t.deposited," T=",t.max_temp);return false
  var mass_error=absf(t.volume()-t.deposited)
