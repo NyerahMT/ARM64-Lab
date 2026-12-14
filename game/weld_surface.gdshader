@@ -4,6 +4,11 @@ uniform sampler2D field : filter_linear, repeat_disable;
 uniform vec2 grid_size = vec2(201.0,35.0);
 uniform vec2 physical_size = vec2(0.17,0.0289);
 uniform bool thermal_view=false;
+uniform sampler2D steel_color : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D steel_roughness : filter_linear_mipmap, repeat_enable;
+uniform sampler2D steel_normal : hint_normal, filter_linear_mipmap, repeat_enable;
+uniform sampler2D local_reflection : filter_linear, repeat_disable;
+uniform bool local_reflection_enabled=false;
 uniform vec3 wire_a;
 uniform vec3 wire_b;
 uniform vec3 electrode_a;
@@ -53,12 +58,19 @@ void fragment(){
  float tint=smoothstep(520.0,1050.0,peak)*(1.0-liquid);
  float grain=sin(plate_pos.y*81000.0+sin(plate_pos.x*1300.0)*.65)*.008;
  float brushed=sin(plate_pos.y*12000.0+sin(plate_pos.x*470.0)*.4)*.012;
- vec3 steel=vec3(.25,.27,.29)+vec3(grain+brushed)*(1.0-liquid)*(1.0-bead*.8);
+ vec2 material_uv=plate_pos/.13;
+ vec3 source=texture(steel_color,material_uv).rgb;
+ vec3 steel=mix(vec3(.25,.27,.29),source,.68)+vec3(grain+brushed)*(1.0-liquid)*(1.0-bead*.8);
  vec3 oxide=mix(vec3(.29,.20,.09),vec3(.10,.15,.24),smoothstep(650.0,940.0,peak));
  ALBEDO=mix(mix(steel,oxide,tint*.60),vec3(.40,.42,.43),bead*.74);
  ALBEDO=mix(ALBEDO,vec3(.45,.47,.49),liquid);
  METALLIC=mix(.78,.96,liquid);
- ROUGHNESS=mix(.40,.085,max(liquid,bead*.42));
+ ROUGHNESS=mix(clamp(texture(steel_roughness,material_uv).r,.23,.64),.085,max(liquid,bead*.42));
+ // Apply authored normal only to the solid plate; never bake ripple shapes.
+ vec3 detail=texture(steel_normal,material_uv).rgb*2.0-1.0;
+ vec3 tangent=normalize((VIEW_MATRIX*vec4(1.0,0.0,0.0,0.0)).xyz);
+ vec3 bitangent=normalize((VIEW_MATRIX*vec4(0.0,0.0,1.0,0.0)).xyz);
+ if(!thermal_view){NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.22*(1.0-liquid)*(1.0-bead));}
  // Keep incandescence restrained, let reflection define the liquid.
  float hot=smoothstep(950.0,2300.0,t);
  vec3 inc=mix(vec3(.46,.025,.002),vec3(.83,.38,.10),smoothstep(1400.0,2200.0,t));
@@ -72,7 +84,14 @@ void fragment(){
   float a=0.0;
   if(arc_active){a=segment_glint(o,ray,arc_a,arc_b,.0011);}
   float fresnel=.30+.70*pow(1.0-clamp(dot(normalize(NORMAL),normalize(VIEW)),0.0,1.0),3.0);
-  EMISSION+=liquid*fresnel*(w*vec3(.76,.79,.80)*.80+e*vec3(.36,.40,.44)*.55+a*vec3(.74,.82,1.0)*.68);
+  EMISSION+=liquid*fresnel*(w*vec3(.76,.79,.80)*.55+e*vec3(.36,.40,.44)*.35+a*vec3(.74,.82,1.0)*.45);
+  if(local_reflection_enabled){
+   vec3 flat=normalize((VIEW_MATRIX*vec4(0.0,1.0,0.0,0.0)).xyz);
+   vec2 shift=clamp((NORMAL-flat).xy*.13,vec2(-.10),vec2(.10));
+   vec2 uv=clamp(vec2(1.0-SCREEN_UV.x,SCREEN_UV.y)+shift,vec2(.002),vec2(.998));
+   vec4 reflected=texture(local_reflection,uv);
+   EMISSION+=reflected.rgb*reflected.a*liquid*fresnel*.72;
+  }
  }
  if(thermal_view){
   ALBEDO=mix(vec3(.015,.04,.13),mix(vec3(.98,.16,.02),vec3(1.0,1.0,.65),smoothstep(1450.0,2100.0,t)),smoothstep(293.0,1500.0,t));

@@ -11,6 +11,12 @@ const ROAD_Y=-.04
 const PLATE_Y=.9854
 const ORIGIN=Vector3(0,PLATE_Y,-1.5)
 var env:Environment
+var arc_audio:AudioStreamPlayer
+var gas_audio:AudioStreamPlayer
+var postflow:float=0.0
+var audio_muted=false
+var reflection_view:SubViewport
+var reflection_cam:Camera3D
 var sky_mat:ProceduralSkyMaterial
 var sun:DirectionalLight3D
 var bulbs:Array[OmniLight3D]=[]
@@ -58,7 +64,7 @@ func _ready():
  lighting();architecture();light_lab();build_bench();build_plate();build_torch()
  if error_count!=0 or imported!=3:push_error("WELD LAB FAIL garage assets");get_tree().quit(1);return
  camera=Camera3D.new();add_child(camera);camera.fov=36;camera.near=.002;camera.far=35;camera.make_current()
- make_hud();update_visuals()
+ make_reflection();make_audio();make_hud();update_visuals()
  if visual:
   var folder=""
   for arg in args:
@@ -71,6 +77,13 @@ func light_lab():
  sky_mat.ground_bottom_color=Color("#343638");sky_mat.ground_horizon_color=Color("#818587")
  env.ambient_light_color=Color("#cbd2df");env.ambient_light_energy=.30;env.fog_enabled=false
  env.tonemap_exposure=.82
+ var hdr=load("res://assets/generated/weld/workshop.hdr") as Texture2D
+ if hdr==null:push_error("WELD LAB FAIL HDRI");error_count+=1;return
+ var pano=PanoramaSkyMaterial.new();pano.panorama=hdr
+ var reflection_sky=Sky.new();reflection_sky.sky_material=pano;reflection_sky.radiance_size=Sky.RADIANCE_SIZE_128
+ env.sky=reflection_sky;env.background_mode=Environment.BG_COLOR;env.background_color=Color("#373a3d");env.reflected_light_source=Environment.REFLECTED_SOURCE_SKY
+ env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
+ print("WELD HDRI PASS workshop panorama")
  sun.light_energy=.48
  for l in bulbs:l.light_energy=1.1
  window_fill.light_energy=.60;work_light.light_energy=.80
@@ -87,9 +100,29 @@ func build_bench():
  imported_prop("metal_tool_chest",Vector3(-2.1,0,-2.55),.82,0,true)
  imported_prop("tool_cart",Vector3(2.3,0,-1.2),.89,-90,true)
  imported_prop("steel_frame_shelves_02",Vector3(2.85,0,-2.55),1.93,90,true)
+ # Licensed workshop dressing, distinct from the live test fixture.
+ add_weld_asset("tig-welder",Vector3(-.98,.0,-1.48),0.56,0)
+ add_weld_asset("welding-table",Vector3(-2.14,0,-.30),1.08,90)
+ add_weld_asset("welding-screen",Vector3(1.8,0,-2.65),1.92,0)
+ add_weld_asset("steel-stock-rack",Vector3(.05,0,-2.89),1.90,0)
+ add_weld_asset("auto-darkening-welding-helmet",Vector3(-.62,.96,-1.68),.30,20)
  # Simple authored fixed travel fixture. Not a robotic manipulator yet.
  box_part("Travel rail",ORIGIN+Vector3(0,.17,-.24),Vector3(.65,.055,.06),frame)
  for x in [-.31,.31]:box_part("Rail support",ORIGIN+Vector3(x,.071,-.24),Vector3(.05,.19,.05),frame)
+func add_weld_asset(slug:String,p:Vector3,height:float,angle:float):
+ var resource="res://assets/generated/weld/"+slug+".glb"
+ if not ResourceLoader.exists(resource):error_count+=1;push_error("WELD LAB FAIL missing "+slug);return
+ var scene=load(resource) as PackedScene
+ if scene==null:error_count+=1;return
+ var pivot=Node3D.new();add_child(pivot)
+ var model=scene.instantiate() as Node3D;pivot.add_child(model)
+ var bounds=mesh_bounds(model,pivot)
+ if bounds.size.y<=.0001:error_count+=1;return
+ var factor=height/bounds.size.y
+ model.scale*=factor;model.position*=factor
+ model.position-=Vector3(bounds.get_center().x,bounds.position.y,bounds.get_center().z)*factor
+ pivot.position=p;pivot.rotation_degrees.y=angle
+ print("WELD MODEL PASS ",slug," ",bounds.size*factor)
 func build_plate():
  var steel=paint(Color("#666c70"),.38,.72)
  var width=.3048;var depth=.2032;var thickness=.0254
@@ -117,6 +150,11 @@ func build_plate():
  var n=MeshInstance3D.new();n.name="Continuous plate and weld surface";n.mesh=mesh;add_child(n);n.position=ORIGIN
  field=ImageTexture.create_from_image(solver.image())
  surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);n.material_override=surface_mat
+ for item in ["color","roughness","normal"]:
+  var tex_=load("res://assets/generated/weld/steel_"+item+".jpg") as Texture2D
+  if tex_==null:error_count+=1;push_error("WELD LAB FAIL steel "+item)
+  else:surface_mat.set_shader_parameter("steel_"+item,tex_)
+ print("WELD PBR PASS color, roughness, normal")
  print("WELD OPTICAL SURFACE ",verts.size()," vertices; full plate, shared state texture")
 func cylinder(parent:Node3D,p:Vector3,top:float,bottom:float,length:float,m:Material)->MeshInstance3D:
  var mesh=CylinderMesh.new();mesh.top_radius=top;mesh.bottom_radius=bottom;mesh.height=length;mesh.radial_segments=24
@@ -167,6 +205,43 @@ func build_torch():
  wire=cylinder(torch,Vector3.ZERO,.0006,.0006,.026,metal)
  var guide=cylinder(torch,Vector3.ZERO,.0021,.0021,.024,body)
  aim_segment(guide,wire_base,wire_base+(wire_base-wire_tip).normalized()*.022)
+func make_reflection():
+ # Mobile-compatible mirrored camera of the real torch meshes. Restrict to
+ # layer 2; no recursive plate draw. Shader flips X, perturbs using normals.
+ for child in torch.find_children("*","MeshInstance3D",true,false):
+  child.layers=3
+ reflection_view=SubViewport.new()
+ reflection_view.size=Vector2i(640,295)
+ reflection_view.transparent_bg=true
+ reflection_view.render_target_update_mode=SubViewport.UPDATE_ALWAYS
+ add_child(reflection_view)
+ reflection_view.world_3d=get_viewport().world_3d
+ reflection_cam=Camera3D.new();reflection_view.add_child(reflection_cam)
+ reflection_cam.cull_mask=2;reflection_cam.fov=camera.fov;reflection_cam.near=.002;reflection_cam.far=2.0
+ var e=env.duplicate() as Environment;e.background_mode=Environment.BG_COLOR;e.background_color=Color.BLACK
+ reflection_cam.environment=e;reflection_cam.make_current()
+ surface_mat.set_shader_parameter("local_reflection",reflection_view.get_texture())
+ print("WELD REFLECTION PASS local mirrored viewport initialized")
+func make_audio():
+ if visual:return
+ arc_audio=audio_loop("dc_arc.wav")
+ gas_audio=audio_loop("gas.wav")
+func audio_loop(file:String)->AudioStreamPlayer:
+ var player=AudioStreamPlayer.new();add_child(player)
+ var source=load("res://assets/generated/weld/"+file) as AudioStreamWAV
+ if source==null:push_error("WELD LAB FAIL audio "+file);return player
+ var stream=source.duplicate() as AudioStreamWAV
+ stream.loop_mode=AudioStreamWAV.LOOP_FORWARD;stream.loop_begin=0;stream.loop_end=int(round(stream.get_length()*stream.mix_rate))
+ player.stream=stream;player.volume_db=-80;player.play()
+ return player
+func update_audio(dt:float):
+ if not is_instance_valid(arc_audio) or not is_instance_valid(gas_audio):return
+ if solver.heat_on:postflow=2.5
+ else:postflow=maxf(0.0,postflow-dt)
+ var arc_on=solver.heat_on and not paused and not audio_muted
+ var gas_on=(solver.heat_on or postflow>0) and not paused and not audio_muted
+ arc_audio.volume_db=move_toward(arc_audio.volume_db,-12.0 if arc_on else -80.0,dt*110.0)
+ gas_audio.volume_db=move_toward(gas_audio.volume_db,-20.0 if gas_on else -80.0,dt*70.0)
 func update_visuals():
  field.update(solver.image())
  var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0)
@@ -190,6 +265,12 @@ func update_visuals():
   camera.position=p+Vector3(-.013,.11,.0005);camera.look_at(p+Vector3(-.013,0,0),Vector3.FORWARD)
  else:
   camera.position=p+Vector3(-.014,.038,.074);camera.look_at(p+Vector3(-.014,.001,0),Vector3.UP)
+ if is_instance_valid(reflection_cam):
+  var pos=camera.global_position;pos.y=2.0*PLATE_Y-pos.y
+  var forward=-camera.global_basis.z;forward.y=-forward.y
+  var up=camera.global_basis.y;up.y=-up.y
+  reflection_cam.global_position=pos;reflection_cam.look_at(pos+forward,up)
+  surface_mat.set_shader_parameter("local_reflection_enabled",not overview)
  if is_instance_valid(telemetry):
   telemetry.text="%.1f s   |   %.2f in   |   %.0f K peak\nPool %.1f mm wide   |   Filler %.1f mm³\nVolume balance %.3f mm³   |   %.0f solver Hz"%[solver.elapsed,(solver.torch_x-Solver.START)/25.4,solver.max_temp,solver.pool_width,solver.deposited,absf(solver.volume()-solver.deposited),sim_rate]
 func make_hud():
@@ -218,9 +299,16 @@ func make_hud():
   elif overhead:overhead=false;overview=true;view_button.text="Track arc"
   else:overview=false;view_button.text="Top view"
   update_visuals())
- label(row,"Approximate solver",13,Color("#bfc9c6"))
+ var mute=button(row,"Sound",15)
+ mute.pressed.connect(func():audio_muted=not audio_muted;mute.text="Muted" if audio_muted else "Sound")
+ var credits=button(controls,"Credits",14)
+ credits.pressed.connect(func():
+  var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Workshop HDRI: Poly Haven, CC0\nMetal009: ambientCG, CC0\nTIG welder, welding table, screen, stock rack, helmet: vinish.dev, CC BY 4.0\nhttps://vinish.dev/free-3d-models/metal-shop-and-welding\nModels scaled and placed.\nDC arc/gas: original synthetic audio.\nWeld-camera references: Xiris (not bundled)."
+  root.add_child(dialog);dialog.confirmed.connect(dialog.queue_free);dialog.canceled.connect(dialog.queue_free);dialog.popup_centered(Vector2i(640,330)))
+ label(row,"Lab 01",13,Color("#bfc9c6"))
 func _process(dt:float):
  if smoke or visual or field==null:return
+ update_audio(dt)
  report_time+=dt
  if not paused:
   accum=minf(accum+dt,.12)

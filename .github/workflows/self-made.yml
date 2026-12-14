@@ -19,13 +19,17 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: game/assets/generated
-          key: self-made-weld-lab-v1
+          key: self-made-weld-lab-v2-art
+          restore-keys: |
+            self-made-weld-lab-v1
       - name: Download licensed assets
         run: |
           mkdir -p "$RUNNER_TEMP/visual"
           set -o pipefail
           python3 -u tools/fetch_assets.py --self-test
           python3 -u tools/fetch_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/assets.log"
+          python3 -u tools/fetch_weld_visuals.py 2>&1 | tee "$RUNNER_TEMP/visual/weld-assets.log"
+          grep -F "WELD VISUAL ASSETS PASS" "$RUNNER_TEMP/visual/weld-assets.log"
       - name: Prepare renderer
         run: |
           # Only Ubuntu's official signed archives are required. Avoid unrelated
@@ -52,6 +56,10 @@ jobs:
           grep -F "WELD THERMAL PASS" "$RUNNER_TEMP/visual/smoke.log"
           xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path game --rendering-method mobile --resolution 1280x590 --audio-driver Dummy -- --visual --visual-dir="$RUNNER_TEMP/visual" 2>&1 | tee "$RUNNER_TEMP/visual/render.log"
           grep -F "WELD LAB VISUAL PASS" "$RUNNER_TEMP/visual/render.log"
+          grep -F "WELD HDRI PASS" "$RUNNER_TEMP/visual/render.log"
+          grep -F "WELD PBR PASS" "$RUNNER_TEMP/visual/render.log"
+          grep -F "WELD REFLECTION PASS" "$RUNNER_TEMP/visual/render.log"
+          test "$(grep -c "WELD MODEL PASS" "$RUNNER_TEMP/visual/render.log")" -eq 5
           if grep -E 'SCRIPT ERROR|Parse Error|Missing model|Missing material|Missing setting|Missing audio|Shader compilation failed|SHADER ERROR|WORLD REGRESSION FAIL|WELD LAB FAIL|WELD POOL FAIL|WELD MASS FAIL' "$RUNNER_TEMP/visual/"*.log; then exit 1; fi
           /usr/bin/python3 - <<'PY'
           import pathlib,os,struct
