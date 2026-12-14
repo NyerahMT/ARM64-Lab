@@ -2,8 +2,6 @@ shader_type spatial;
 render_mode cull_disabled;
 uniform sampler2D field : filter_linear, repeat_disable;
 uniform sampler2D surface_height : filter_linear, repeat_disable;
-uniform sampler2D freeze_field : filter_linear, repeat_disable;
-uniform sampler2D weld_grain : filter_linear_mipmap_anisotropic, repeat_enable;
 uniform vec2 fine_grid_size=vec2(401.0,69.0);
 uniform sampler2D thermal_lut : filter_linear, repeat_disable;
 uniform vec2 grid_size = vec2(201.0,35.0);
@@ -80,48 +78,28 @@ void fragment(){
  vec3 frozen=vec3(.36,.37,.38);
  // Nominal neutral conductor reflectance, pending measured n,k of liquid 304L.
  vec3 wet=vec3(.46,.47,.48);
- ALBEDO=mix(mix(steel,oxide,tint*.32),frozen,bead*.86);
+ ALBEDO=mix(mix(steel,oxide,tint*.32),frozen,bead);
  ALBEDO=mix(ALBEDO,wet,melt);
  ALBEDO*=1.0-.025*front;
  METALLIC=mix(.95,1.0,melt);
  // Cooling history controls a reduced-order solid microfacet finish.
- float frozen_finish=mix(.24,.43,state.r);
+ float frozen_finish=mix(.19,.31,state.r);
  float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),frozen_finish,bead);
  ROUGHNESS=mix(solid_rough,.11,melt)+front*.025;
  SPECULAR=.5;
- // The frozen material has its own optical relief; do not reuse the
- // brushed plate normal on the bead. Freeze-time contours determine the
- // local front direction. The microstructure is a nominal texture,
- // not a resolved metallurgical simulation or stamped weld geometry.
+ // Reconstruct the actual geometric normal in the fragment stage using
+ // the interpolated world surface. The bead receives no patterned normal,
+ // color, or roughness overlays. Preserve the crown and toe gradients.
  vec3 detail=texture(steel_normal,material_uv).rgb*2.0-1.0;
  vec3 tangent=normalize((VIEW_MATRIX*vec4(1.0,0.0,0.0,0.0)).xyz);
  vec3 bitangent=normalize((VIEW_MATRIX*vec4(0.0,0.0,1.0,0.0)).xyz);
  if(!thermal_view){
-  vec2 micro=detail.xy*.18*(1.0-bead);
-  float frozen_mask=bead*(1.0-melt)*melted;
-  if(frozen_mask>.015){
-   vec2 step_uv=1.0/grid_size;
-   vec2 fuv=clamp(field_uv,vec2(0.0),vec2(1.0));
-   float fc=texture(freeze_field,fuv).r;
-   float fx0=texture(freeze_field,fuv-vec2(step_uv.x,0.0)).r;
-   float fx1=texture(freeze_field,fuv+vec2(step_uv.x,0.0)).r;
-   float fz0=texture(freeze_field,fuv-vec2(0.0,step_uv.y)).r;
-   float fz1=texture(freeze_field,fuv+vec2(0.0,step_uv.y)).r;
-   if(fx0<=0.0){fx0=fc;} if(fx1<=0.0){fx1=fc;}
-   if(fz0<=0.0){fz0=fc;} if(fz1<=0.0){fz1=fc;}
-   vec2 grad=vec2(fx1-fx0,fz1-fz0);
-   vec2 growth=length(grad)>.005?normalize(grad):vec2(1.0,0.0);
-   vec2 across=vec2(-growth.y,growth.x);
-   // Elongation along the heat-flow/solidification direction.
-   vec2 grain_uv=vec2(dot(plate_pos,growth)/.0032,dot(plate_pos,across)/.0015);
-   vec3 grain=texture(weld_grain,grain_uv).rgb;
-   vec2 relief=(grain.rg*2.0-1.0);
-   micro+=(growth*relief.x*.16+across*relief.y*.32)*frozen_mask;
-   float variation=(grain.b-.5)*2.0;
-   ROUGHNESS=clamp(ROUGHNESS+variation*.14*frozen_mask,.12,.65);
-   ALBEDO*=1.0+variation*.085*frozen_mask;
-  }
-  NORMAL=normalize(NORMAL+(tangent*micro.x+bitangent*micro.y)*(1.0-melt));
+  vec3 geometric=normalize(cross(dFdx(VERTEX),dFdy(VERTEX)));
+  if(dot(geometric,NORMAL)<0.0){geometric=-geometric;}
+  // Use the smooth solver normal with a modest contribution from the
+  // real triangle plane, avoiding a faceted mesh appearance.
+  NORMAL=normalize(mix(NORMAL,geometric,bead*.18));
+  NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.15*(1.0-melt)*(1.0-bead));
  }
  // Restrained thermal radiance; no opaque brown/orange liquid paint.
  // Grey-body approximation: emissivity and scene exposure are not yet calibrated.

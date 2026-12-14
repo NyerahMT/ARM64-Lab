@@ -76,6 +76,8 @@ var active_program:String="Bead on plate"
 var shade:SpinBox
 var manual_axis:String="TRAVEL"
 var stock_alarm:bool=false
+var feed_stall_time:float=0.0
+var feed_stall_logged:bool=false
 
 class Profile extends Control:
  var points:PackedVector2Array=PackedVector2Array()
@@ -351,7 +353,7 @@ func build_live():
  filler_button=key(left,"FILLER",func():toggle_filler())
  txt(left,"MANUAL AXIS",14,Color("#c8cbca"))
  var selector=OptionButton.new();left.add_child(selector)
- for item in ["TRAVEL","TORCH Z","FILLER X","FILLER Z"]:selector.add_item(item)
+ for item in ["TRAVEL","TORCH Z","FILLER X","FILLER Z","FILLER FEED"]:selector.add_item(item)
  selector.item_selected.connect(func(i:int):manual_axis=selector.get_item_text(i))
  r=row(left)
  key(r,"− JOG",func():jog_axis(-1))
@@ -474,7 +476,7 @@ func start_run():
  lab.solver.reset();apply_program()
  lab.solver.heat_on=true;lab.solver.stopped=false;lab.solver.resume_travel()
  lab.paused=false;lab.accum=0.0;lab.state_dirty=true
- stock_alarm=false
+ stock_alarm=false;feed_stall_time=0.0;feed_stall_logged=false
  stage="PREHEAT";graph.samples.clear();graph.queue_redraw();event_log("START / preheat")
 
 func stop_run():
@@ -513,6 +515,10 @@ func jog_axis(direction:int):
    s.avc_offset=clampf(s.avc_offset+direction*.254,-3.0,8.0)
   "FILLER X":s.rod_x=clampf(s.rod_x+direction*.5,-5.0,5.0)
   "FILLER Z":s.rod_height=clampf(s.rod_height+direction*.5,-3.0,5.0)
+  "FILLER FEED":
+   if s.heat_on:event_log("Stop arc for manual filler feed jog");return
+   var moved:float=s.jog_filler(direction*.5)
+   event_log("Feed jog %+.2f mm / %s"%[moved,s.rod_state])
  if manual_axis!="TRAVEL":
   # Position changes must update even with the feed motor stopped.
   if not s.heat_on:s.advance_wire(0.0)
@@ -557,7 +563,14 @@ func tick(dt:float):
  meters["current"].text="Actual %.0f"%(s.current if s.heat_on else 0.0)
  meters["voltage"].text="Actual %.1f"%(s.voltage if s.heat_on else 0.0)
  meters["travel"].text="Actual %.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.elapsed>s.preheat_seconds else 0.0)
- meters["feed"].text="Actual %.1f"%(s.wire_actual_feed*60.0/25.4)
+ meters["feed"].text="%.1f / %.1f"%(s.wire_actual_feed*60.0/25.4,s.wire_feed*60.0/25.4)
+ if stage in ["WELD","HOLD"] and s.filler and s.wire_feed>0.0 and s.wire_actual_feed<.1:
+  feed_stall_time+=dt
+  if feed_stall_time>=1.0 and not feed_stall_logged:
+   feed_stall_logged=true;event_log("FILLER STALLED / "+s.rod_state)
+ else:
+  feed_stall_time=0.0
+  if feed_stall_logged:event_log("Filler movement restored");feed_stall_logged=false
  meters["width"].text="Set %.1f"%s.weave_width
  meters["osc_speed"].text="Set %.1f"%s.weave_speed
  avc_button.text="AVC: "+("ON" if s.avc_enabled else "OFF")
@@ -567,7 +580,7 @@ func tick(dt:float):
  estop_button.text="RESET E-STOP" if emergency else "E-STOP"
  start_button.disabled=emergency or stage in ["PREHEAT","WELD","HOLD","COOLING"]
  stop_button.disabled=emergency or stage not in ["PREHEAT","WELD","HOLD"]
- readout.text="Gap %.2f mm  |  Z %+.2f\nTravel %.2f in  |  %.0f Hz\nPool %.2f mm  |  %.0f K\nFiller .035 in  |  %s\nNozzle X %+.1f  Z %+.1f\nDeposit %.2f mm³\nStock %.0f mm"%[s.arc_gap,s.avc_offset,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width,s.max_temp,s.rod_state,s.rod_x,s.rod_height,s.deposited,s.rod_supply_available()]
+ readout.text="Gap %.2f mm  |  Z %+.2f\nTravel %.2f in  |  %.0f Hz\nPool %.2f mm  |  %.0f K\nFiller .035 in  |  %s\nNozzle X %+.1f  Z %+.1f\nDeposit %.2f mm³\nStock %.0f mm\nFed %.1f mm / %.2f mm³/s"%[s.arc_gap,s.avc_offset,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width,s.max_temp,s.rod_state,s.rod_x,s.rod_height,s.deposited,s.rod_supply_available(),s.wire_motor_mm,s.wire_transfer_rate]
  trace_clock+=dt
  if trace_clock>=.20:
   trace_clock=0.0

@@ -72,6 +72,8 @@ var wire_blocked:float=0.0
 var wire_net_fed:float=0.0
 var wire_in_contact:bool=false
 var wire_actual_feed:float=0.0
+var wire_motor_mm:float=0.0
+var wire_transfer_rate:float=0.0
 # Finite straight filler stock; axial extension is independent of its holder.
 const ROD_STOCK_MM:float=330.0 # available as straight-rod program setting
 const DEFAULT_SUPPLY_MM:float=10000.0 # mechanized feeder reserve, finite
@@ -139,7 +141,7 @@ func reset():
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
  avc_offset=0.0;avc_velocity=0.0;arc_gap=ARC_NOMINAL_GAP;voltage=voltage_setpoint;torch_z=0.0;weave_phase=0.0
- wire_length=WIRE_NOMINAL_LENGTH;wire_commanded=0.0;wire_blocked=0.0;wire_net_fed=0.0;wire_in_contact=false;wire_actual_feed=0.0
+ wire_length=WIRE_NOMINAL_LENGTH;wire_commanded=0.0;wire_blocked=0.0;wire_net_fed=0.0;wire_in_contact=false;wire_actual_feed=0.0;wire_motor_mm=0.0;wire_transfer_rate=0.0
  rod_heat=0.0;rod_temperature=AMBIENT;rod_force=0.0;rod_deflection=Vector2.ZERO;rod_tip_cached=rod_free_tip();rod_state="FREE"
  rod_attached=0.0;rod_falling=0.0;rod_spilled=0.0;rod_drops.clear();rod_drop_count=0;rod_arc_power=0.0
  rod_drop_position=Vector3.ZERO;rod_drop_velocity=Vector3.ZERO
@@ -220,13 +222,16 @@ func rod_arc_heating()->float:
  if not heat_on or not filler:return 0.0
  var tip=rod_free_tip()
  var clearance=rod_axis_clearance(wire_length)
- if clearance<=.12:return 0.0
+ # Liquid contact is heated by the pool; a dry stub can still intercept
+ # the arc. Do not make proximity to steel an artificial thermal switch.
+ if clearance<=.12 and rod_wet_fraction()>Fine.LIQ:return 0.0
  # Reduced heat interception of the argon column by the finite rod tip.
  # It is an energy partition, not additional heat created by the rod.
  var radial=tip.x/2.0
  var axial=(clearance-arc_gap*.5)/maxf(arc_gap*.65,.5)
  var cross_section=wire_area()/maxf(PI*2.0*2.0,.001)
- return maxf(0.0,current*voltage*efficiency*cross_section*1.3*exp(-.5*(radial*radial+axial*axial)))
+ var exposure=smoothstep(-.10,.12,clearance) if clearance>.12 else .65
+ return maxf(0.0,current*voltage*efficiency*cross_section*1.3*exp(-.5*(radial*radial+axial*axial))*exposure)
 func rod_detach_if_unstable():
  if rod_attached<=0.0 or rod_falling>0.0:return
  var r=rod_radius_mm(rod_attached)
@@ -278,6 +283,23 @@ func wire_area()->float:
  return PI*wire_diameter*wire_diameter*.25
 func wire_specific_energy()->float:
  return 1e-9*WIRE_RHO*(WIRE_CP*(TL-AMBIENT)+WIRE_FUSION)
+# Arc-off manual motor jog is an actual axial move, not nozzle translation.
+func jog_filler(mm:float)->float:
+ if heat_on or not filler:return 0.0
+ var before=wire_length
+ if mm>=0.0:
+  advance_wire(mm*wire_area())
+ else:
+  wire_length=maxf(0.0,wire_length+mm)
+  rod_tip_cached=rod_free_tip()
+  wire_in_contact=rod_clearance()<=.015
+  rod_force=0.0;rod_state="STUB" if wire_in_contact else "FREE"
+ var delta=wire_length-before
+ wire_motor_mm+=delta
+ wire_net_fed+=delta*wire_area()
+ wire_commanded+=maxf(0.0,mm)*wire_area()
+ wire_blocked+=maxf(0.0,mm)*wire_area()-delta*wire_area()
+ return delta
 func advance_wire(commanded:float)->float:
  # Nozzle position and axis define the tip. A collision stalls feed or
  # pushes stock back through the compliant guide, never pivots the rod.
@@ -416,14 +438,15 @@ func advance():
  var sensible=cap*(TL-AMBIENT)
  var conduction=ROD_K*wire_area()*1e-6*maxf(rod_temperature-AMBIENT,0.0)/.003
  rod_heat=maxf(0.0,rod_heat+rod_arc_power*DT-conduction*DT)
- if not wire_in_contact and filler and rod_heat>sensible:
+ if (not wire_in_contact or rod_state=="STUB") and filler and rod_heat>sensible:
   # Burnoff uses actual solid stock. Latent heat plus heating of new cold
   # material entering the tip control the regression of the solid end.
   var melt=minf((rod_heat-sensible)/wire_specific_energy(),minf(wire_length*wire_area(),rod_remaining_mm()*wire_area()))
   rod_heat-=melt*wire_specific_energy()
   wire_length-=melt/wire_area();rod_attached+=melt
   rod_tip_cached=rod_free_tip()
-  rod_state="DRIP" if rod_attached>0.0 else "FREE"
+  wire_in_contact=rod_clearance()<=.015
+  rod_state="STUB" if wire_in_contact else ("DRIP" if rod_attached>0.0 else "FREE")
  update_rod_temperature()
  if not wire_in_contact:rod_detach_if_unstable()
  # Use geometric end-face center for the finite transfer footprint.
@@ -490,6 +513,8 @@ func advance():
  wire_net_fed+=fed
  wire_blocked+=commanded-fed
  wire_actual_feed=maxf(0.0,fed)/(wire_area()*DT)
+ wire_motor_mm+=fed/wire_area()
+ wire_transfer_rate=retained/DT
  rejected+=commanded-retained
  update_rod_temperature()
  if required>0.0 and total>0.0:
@@ -669,6 +694,17 @@ func validate()->bool:
  if (axis_case.wire_tip_mm()-tip_before-tip_delta).distance_to(axis_case.rod_axis_mm()*.2)>.0001:return false
  if absf(axis_case.wire_diameter-.889)>.000001:return false
  print("WELD NOZZLE PASS exact .035 inch diameter, free translation=",tip_delta," fixed-axis feed and cold axial collision")
+ var manual=get_script().new()
+ manual.heat_on=false;manual.rod_height=4.0
+ var origin:Vector2=manual.rod_free_tip()
+ var movement:float=manual.jog_filler(.5)
+ if absf(movement-.5)>.001 or (manual.rod_free_tip()-origin).distance_to(manual.rod_axis_mm()*.5)>.001:return false
+ if absf(manual.jog_filler(-.5)+.5)>.001 or manual.rod_free_tip().distance_to(origin)>.001:return false
+ print("WELD FEED JOG PASS independent axial advance and retract, arc off")
+ var dry=get_script().new()
+ dry.rod_height=-.1;dry.advance_wire(dry.wire_area()*.1)
+ if dry.rod_state!="STUB" or dry.rod_arc_heating()<=0.0:return false
+ print("WELD DRY CONTACT PASS arc heat reaches stalled tip")
  # Independent pendant drop and ballistic test, with volume preserved.
  var drip=get_script().new()
  drip.rod_height=3.0
