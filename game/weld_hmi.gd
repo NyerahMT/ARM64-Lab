@@ -75,11 +75,72 @@ var test_mode:bool=false
 var active_program:String="Bead on plate"
 var shade:SpinBox
 var manual_axis:String="TRAVEL"
+var torch_knob:AxisKnob
+var wire_knob:AxisKnob
+var torch_position_label:Label
+var wire_position_label:Label
 var stock_alarm:bool=false
 var meter_clock:float=0.0
 var new_plate_dialog:ConfirmationDialog
 var feed_stall_time:float=0.0
 var feed_stall_logged:bool=false
+
+# Spring-centered two-axis jog knob. Touch and mouse are both captured;
+# the global release path also stops a drag that ends off the control.
+class AxisKnob extends Control:
+ var deflection:Vector2=Vector2.ZERO
+ var owner_touch:int=-1
+ var mouse_active:bool=false
+ func _ready():
+  mouse_filter=Control.MOUSE_FILTER_STOP
+  custom_minimum_size=Vector2(72,72)
+  size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ func center():
+  owner_touch=-1;mouse_active=false;deflection=Vector2.ZERO;queue_redraw()
+ func set_point(point:Vector2):
+  var radius=maxf(1.0,minf(size.x,size.y)*.39)
+  var raw=((point-size*.5)/radius).limit_length(1.0)
+  var magnitude=raw.length()
+  deflection=Vector2.ZERO if magnitude<.10 else Vector2(raw.x,-raw.y).normalized()*((magnitude-.10)/.90)
+  queue_redraw()
+ func _gui_input(event:InputEvent):
+  if event is InputEventScreenTouch:
+   if event.pressed and owner_touch<0 and not mouse_active:
+    owner_touch=event.index;set_point(event.position);accept_event()
+   elif not event.pressed and event.index==owner_touch:
+    center();accept_event()
+  elif event is InputEventScreenDrag and event.index==owner_touch:
+   set_point(event.position);accept_event()
+  elif event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_LEFT:
+   if owner_touch>=0:accept_event();return
+   if event.pressed:
+    mouse_active=true;set_point(event.position)
+   else:center()
+   accept_event()
+  elif event is InputEventMouseMotion and mouse_active:
+   set_point(event.position);accept_event()
+ func _input(event:InputEvent):
+  if event is InputEventScreenTouch and not event.pressed and event.index==owner_touch:center()
+  elif event is InputEventMouseButton and not event.pressed and event.button_index==MOUSE_BUTTON_LEFT and mouse_active:center()
+ func _notification(what:int):
+  if what==NOTIFICATION_APPLICATION_FOCUS_OUT:center()
+  if what==NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree():center()
+ func _draw():
+  var c=size*.5
+  var r=minf(size.x,size.y)*.42
+  draw_rect(Rect2(Vector2.ZERO,size),Color("#242729"))
+  draw_circle(c,r,Color("#111416"))
+  draw_arc(c,r,0.0,TAU,40,Color("#777d80"),1.5,true)
+  draw_line(c-Vector2(r,0),c+Vector2(r,0),Color("#51575a"),1.0)
+  draw_line(c-Vector2(0,r),c+Vector2(0,r),Color("#51575a"),1.0)
+  for a in [0.0,PI*.5,PI,PI*1.5]:
+   var d=Vector2(cos(a),sin(a))
+   draw_line(c+d*(r-5.0),c+d*r,Color("#bfc3c4"),2.0)
+  var p=c+Vector2(deflection.x,-deflection.y)*r*.68
+  draw_line(c,p,Color("#a6acaf"),3.0,true)
+  draw_circle(p,r*.32,Color("#646a6d"))
+  draw_arc(p,r*.32,0.0,TAU,24,Color("#d5d8d9"),1.2,true)
+  draw_circle(p,r*.11,Color("#303436"))
 
 class Profile extends Control:
  var points:PackedVector2Array=PackedVector2Array()
@@ -353,13 +414,22 @@ func build_live():
  avc_button=key(left,"AVC",func():toggle_avc())
  osc_button=key(left,"OSCILLATION",func():toggle_osc())
  filler_button=key(left,"FILLER",func():toggle_filler())
- txt(left,"MANUAL AXIS",14,Color("#c8cbca"))
- var selector=OptionButton.new();left.add_child(selector)
- for item in ["TRAVEL","CROSS SLIDE","TORCH Z","FILLER X","FILLER Z","FILLER FEED"]:selector.add_item(item)
- selector.item_selected.connect(func(i:int):manual_axis=selector.get_item_text(i))
+ txt(left,"MANUAL POSITION",13,Color("#c8cbca"))
+ var sticks=row(left)
+ var torch_group=stack(sticks);torch_group.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ txt(torch_group,"TORCH X/Y",11)
+ torch_knob=AxisKnob.new();torch_group.add_child(torch_knob)
+ torch_position_label=txt(torch_group,"X 0.0  Y 0.0",10)
+ var wire_group=stack(sticks);wire_group.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ txt(wire_group,"WIRE X/Y",11)
+ wire_knob=AxisKnob.new();wire_group.add_child(wire_knob)
+ wire_position_label=txt(wire_group,"X 0.0  Y 0.0",10)
  r=row(left)
- key(r,"− JOG",func():jog_axis(-1))
- key(r,"+ JOG",func():jog_axis(1))
+ key(r,"TRAVEL −",func():manual_axis="TRAVEL";jog_axis(-1),Color("#44484a"),24)
+ key(r,"TRAVEL +",func():manual_axis="TRAVEL";jog_axis(1),Color("#44484a"),24)
+ r=row(left)
+ key(r,"WIRE IN",func():manual_axis="FILLER FEED";jog_axis(1),Color("#44484a"),24)
+ key(r,"WIRE OUT",func():manual_axis="FILLER FEED";jog_axis(-1),Color("#44484a"),24)
  key(left,"RETURN X",func():return_start())
  key(left,"NEW PLATE",func():request_new_plate())
  monitor_panel=region(live,.805,.155,.195,.74)
@@ -428,7 +498,24 @@ func event_log(message:String):
   for i in range(maxi(0,log_lines.size()-1),log_lines.size()):lines.append(log_lines[i])
   log_view.text="\n".join(lines)
 
+func release_knobs():
+ if is_instance_valid(torch_knob):torch_knob.center()
+ if is_instance_valid(wire_knob):wire_knob.center()
+ lab.solver.set_operator_axes(Vector2.ZERO,Vector2.ZERO)
+
+func drive_axes(dt:float):
+ if emergency or mode!="LIVE":
+  release_knobs();return
+ var torch_input:Vector2=torch_knob.deflection if is_instance_valid(torch_knob) else Vector2.ZERO
+ var wire_input:Vector2=wire_knob.deflection if is_instance_valid(wire_knob) else Vector2.ZERO
+ lab.solver.set_operator_axes(torch_input,wire_input)
+ # While paused, cold manual positioning must not require a running
+ # thermal simulation. Active runs consume the commands at solver DT.
+ if lab.paused and not lab.solver.heat_on:
+  if lab.solver.apply_operator_axes(clampf(dt,0.0,.05)):lab.state_dirty=true
+
 func halt():
+ release_knobs()
  lab.solver.heat_on=false;lab.solver.stopped=true;lab.solver.travel_hold=true
  lab.solver.jog_pending=false;lab.solver.avc_velocity=0.0
  lab.solver.wire_actual_feed=0.0;lab.jog_direction=0
@@ -608,7 +695,9 @@ func tick(dt:float):
   if feed_stall_logged:event_log("Filler movement restored");feed_stall_logged=false
  meters["width"].text="Set %.1f"%s.weave_width
  meters["osc_speed"].text="Set %.1f"%s.weave_speed
- avc_button.text="AVC: "+("ON" if s.avc_enabled else "OFF")
+ avc_button.text="AVC: MANUAL Y" if s.avc_manual_override else ("AVC: "+("ON" if s.avc_enabled else "OFF"))
+ torch_position_label.text="%+.1f / %+.1f"%[s.cross_center,s.avc_offset]
+ wire_position_label.text="%+.1f / %+.1f"%[s.rod_x,s.rod_height]
  osc_button.text="OSC: "+("ON" if s.weave_enabled else "OFF")
  filler_button.text="FILLER: "+("ON" if s.filler else "OFF")
  hold_button.text="RESUME TRAVEL" if s.travel_hold else "TRAVEL HOLD"
@@ -687,7 +776,15 @@ func validate_controls()->bool:
  if absf(lab.solver.cross_center-.5)>.001 or lab.solver.deposited!=preserved:return false
  start_run()
  if lab.solver.pass_count!=2 or lab.solver.deposited!=preserved:return false
- stop_run();new_plate()
+ torch_knob.deflection=Vector2(.6,.8);wire_knob.deflection=Vector2(-.8,.6)
+ drive_axes(.05)
+ if not lab.solver.avc_manual_override or lab.solver.operator_torch.distance_to(Vector2(.6,.8))>.001 or lab.solver.operator_wire.distance_to(Vector2(-.8,.6))>.001:return false
+ release_knobs();drive_axes(.05)
+ if lab.solver.avc_manual_override or lab.solver.operator_torch!=Vector2.ZERO or lab.solver.operator_wire!=Vector2.ZERO:return false
+ torch_knob.deflection=Vector2.UP;drive_axes(.05);toggle_emergency()
+ if torch_knob.deflection!=Vector2.ZERO or lab.solver.operator_torch!=Vector2.ZERO or lab.solver.heat_on:return false
+ toggle_emergency();new_plate()
+ print("WELD KNOBS PASS independent HMI command bindings, spring release and emergency interlock")
  if lab.solver.deposited!=0.0 or lab.solver.pass_count!=0:return false
  go_home()
  print("WELD HMI PASS menu, program save/load, parameter binding, start, emergency latch and manual jog")

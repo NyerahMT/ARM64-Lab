@@ -824,6 +824,7 @@ func _process(dt:float):
  if is_instance_valid(operator_ui) and operator_ui.mode!="LIVE":
   if state_dirty:update_visuals()
   return
+ if is_instance_valid(operator_ui):operator_ui.drive_axes(dt)
  report_time+=dt
  if not paused:
   if jog_direction!=0:

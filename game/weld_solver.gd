@@ -64,6 +64,9 @@ var program_end:float=END
 var avc_enabled:bool=true
 var avc_offset:float=0.0
 var avc_velocity:float=0.0
+var avc_manual_override:bool=false
+var operator_torch:Vector2=Vector2.ZERO
+var operator_wire:Vector2=Vector2.ZERO
 var arc_gap:float=ARC_NOMINAL_GAP
 var torch_z:float=0.0
 var weave_enabled:bool=false
@@ -148,6 +151,7 @@ func reset():
   var arr=PackedFloat32Array();arr.resize(N)
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
+ operator_torch=Vector2.ZERO;operator_wire=Vector2.ZERO;avc_manual_override=false
  avc_offset=0.0;avc_velocity=0.0;arc_gap=ARC_NOMINAL_GAP;voltage=voltage_setpoint;torch_z=0.0;weave_phase=0.0
  wire_length=WIRE_NOMINAL_LENGTH;wire_commanded=0.0;wire_blocked=0.0;wire_net_fed=0.0;wire_in_contact=false;wire_actual_feed=0.0;wire_motor_mm=0.0;wire_transfer_rate=0.0
  rod_heat=0.0;rod_temperature=AMBIENT;rod_force=0.0;rod_deflection=Vector2.ZERO;rod_tip_cached=rod_free_tip();rod_state="FREE"
@@ -155,6 +159,25 @@ func reset():
  rod_drop_position=Vector3.ZERO;rod_drop_velocity=Vector3.ZERO
  pass_started=0.0;pass_origin=START;pass_count=0;cross_center=0.0;pass_deposit_start=0.0
  elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;wire_energy=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;active_lo=NX;active_hi=0;travel_hold=false;jog_target=START;jog_pending=false
+# Operator X is transverse/cross-slide (world Z); Y is vertical.
+# The independent wire stick moves the nozzle relative to the torch.
+# Stick magnitude is a rate command in mm/s, not a new absolute target.
+func set_operator_axes(torch_input:Vector2,wire_input:Vector2):
+ operator_torch=torch_input.limit_length(1.0)
+ operator_wire=wire_input.limit_length(1.0)
+ avc_manual_override=absf(operator_torch.y)>.001
+ if avc_manual_override:avc_velocity=0.0
+func apply_operator_axes(dt:float)->bool:
+ if operator_torch==Vector2.ZERO and operator_wire==Vector2.ZERO:return false
+ var old_cross=cross_center
+ cross_center=clampf(cross_center+operator_torch.x*2.0*dt,-8.0,8.0)
+ torch_z+=cross_center-old_cross
+ avc_offset=clampf(avc_offset+operator_torch.y*1.25*dt,-3.0,8.0)
+ rod_x=clampf(rod_x+operator_wire.x*1.5*dt,-5.0,5.0)
+ rod_height=clampf(rod_height+operator_wire.y*1.5*dt,-3.0,5.0)
+ if not heat_on:
+  advance_wire(0.0);update_avc(0.0)
+ return true
 func pass_time()->float:return elapsed-pass_started
 func position_pass(x:float,z:float)->bool:
  if heat_on:return false
@@ -187,7 +210,8 @@ func update_avc(dt:float):
  var raw=12.0+ARC_VOLTS_PER_MM*(arc_gap-ARC_NOMINAL_GAP)
  voltage=lerpf(voltage,raw,1.0-exp(-dt/AVC_FILTER_S))
  var error=voltage_setpoint-voltage
- var command=clampf(error*3.0,-AVC_MAX_RATE,AVC_MAX_RATE) if avc_enabled and absf(error)>AVC_DEADBAND_V else 0.0
+ var command=clampf(error*3.0,-AVC_MAX_RATE,AVC_MAX_RATE) if avc_enabled and not avc_manual_override and absf(error)>AVC_DEADBAND_V else 0.0
+ if avc_manual_override:avc_velocity=0.0
  avc_velocity=move_toward(avc_velocity,command,AVC_ACCEL*dt)
  avc_offset=clampf(avc_offset+avc_velocity*dt,-3.0,8.0)
  arc_gap=ARC_NOMINAL_GAP+avc_offset-surface.sample(torch_x,torch_z)
@@ -365,6 +389,7 @@ static func oscillation_position(seconds:float,width:float,speed:float,left_hold
 func advance():
  elapsed+=DT
  if stopped:heat_on=false
+ apply_operator_axes(DT)
  if jog_pending:
   torch_x=move_toward(torch_x,jog_target,JOG_RATE*DT)
   if absf(torch_x-jog_target)<.00001:jog_pending=false
@@ -810,5 +835,24 @@ func validate()->bool:
  for k in range(220):multi.advance()
  if multi.deposited<=first_volume or multi.rod_remaining_mm()>=first_stock or absf(multi.volume()-multi.deposited)>.05:return false
  print("WELD MULTIPASS PASS retained first pass ",first_volume," mm3; total ",multi.deposited," mm3; fresh preheat, offset, stock and mass preserved")
+ var sticks=get_script().new()
+ sticks.heat_on=true;sticks.avc_enabled=true
+ sticks.set_operator_axes(Vector2(.6,.8),Vector2(-.8,.6))
+ if not sticks.apply_operator_axes(.5):return false
+ if absf(sticks.cross_center-.6)>.001 or absf(sticks.avc_offset-.5)>.001:return false
+ if absf(sticks.rod_x+.6)>.001 or absf(sticks.rod_height-.45)>.001:return false
+ if not sticks.avc_manual_override or not sticks.avc_enabled:return false
+ var held_height:float=sticks.avc_offset
+ sticks.update_avc(.25)
+ if absf(sticks.avc_offset-held_height)>.001:return false
+ sticks.set_operator_axes(Vector2.ZERO,Vector2.ZERO)
+ if sticks.avc_manual_override or sticks.apply_operator_axes(.5) or not sticks.avc_enabled:return false
+ sticks.update_avc(.25)
+ if sticks.avc_offset>=held_height:return false
+ sticks.heat_on=false
+ sticks.set_operator_axes(Vector2(1,0),Vector2(0,-1))
+ if not sticks.apply_operator_axes(.25) or absf(sticks.cross_center-1.1)>.001:return false
+ sticks.set_operator_axes(Vector2.ZERO,Vector2.ZERO)
+ print("WELD OPERATOR AXES PASS independent proportional torch and wire motion, live AVC override and release, cold adjustment")
  print("WELD FINE SURFACE PASS ",Fine.NX,"x",Fine.NZ," spacing=",Fine.DX," mm; persistent frozen height")
  return true
