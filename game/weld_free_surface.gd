@@ -56,7 +56,7 @@ func coarse_sample(data:PackedFloat32Array,x:int,z:int)->float:
  var a=lerpf(data[iz*CX+ix],data[iz*CX+jx],u-ix)
  var b=lerpf(data[jz*CX+ix],data[jz*CX+jx],u-ix)
  return lerpf(a,b,v-iz)
-func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float,wire_radius:float=.6,torch_z:float=0.0,rod_force_n:float=0.0):
+func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float,wire_radius:float=.6,torch_z:float=0.0,rod_force_n:float=0.0,source_z:float=INF):
  last_retained=0.0;last_rejected=feed_volume
  var active=Rect2i()
  if bounds.has_area():
@@ -79,6 +79,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  arc_peak_pa=MU0*current*current/(8.0*PI*PI*ARC_SIGMA_M*ARC_SIGMA_M) if heat_on else 0.0
  arc_center_mm=torch_x
  var weight_sum:float=0.0
+ var feed_z:float=source_z if is_finite(source_z) else torch_z
  # Model the liquid meniscus as a finite pool-facing source, not a
  # wire-sized point. Three radii include the spreading contact neck.
  var footprint_radius:float=3.0*wire_radius
@@ -106,7 +107,8 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
     # The projected wire and its short melt meniscus have finite area.
     # A partially frozen contact cannot concentrate the entire feed volume
     # into a single liquid cell: integrate actual liquid overlap.
-    var r2=(px*WIRE_SIN)*(px*WIRE_SIN)+pz*pz
+    var rz=pz+torch_z-feed_z
+    var r2=(px*WIRE_SIN)*(px*WIRE_SIN)+rz*rz
     if r2<footprint_r2:
      var k=maxf(0.0,1.0-r2/footprint_r2)
      var kernel=k*k

@@ -202,7 +202,6 @@ func advance_rod_drop()->Vector4:
  # Return impact x,z and mass only when the falling drop reaches the plate.
  if rod_falling<=0.0:return Vector4.ZERO
  var r=rod_radius_mm(rod_falling)
- var before=rod_drop_position
  rod_drop_velocity.y-=Fine.G*1000.0*DT
  rod_drop_position+=rod_drop_velocity*DT
  var work=surface.sample(rod_drop_position.x,rod_drop_position.z)
@@ -249,7 +248,7 @@ func advance_wire(commanded:float)->float:
  var wet=rod_phase_at(torch_x+contact.x,torch_z)>Fine.LIQ
  var contact_force=maxf(0.0,candidate-collision_length)
  # Equivalent compliant holder stiffness; not a calibrated beam/contact FEA.
- rod_force=contact_force*1.5 if not wet else contact_force*.35
+ rod_force=contact_force*1.5 if not wet else minf(contact_force*.35,TAU*wire_diameter*.0005*Fine.GAMMA_L)
  rod_deflection=Vector2.ZERO
  rod_tip_cached=free
  if penetration>0.0:
@@ -265,8 +264,10 @@ func advance_wire(commanded:float)->float:
   rod_deflection=rod_tip_cached-free
  wire_in_contact=rod_clearance()<=.06
  if not wire_in_contact:
-  rod_state="FREE"
+  rod_state="DRIP" if rod_attached>0.0 else "FREE"
   return 0.0
+ wet=rod_phase_at(torch_x+rod_tip_cached.x,torch_z)>Fine.LIQ
+ rod_force=contact_force*1.5 if not wet else minf(contact_force*.35,TAU*wire_diameter*.0005*Fine.GAMMA_L)
  rod_state="TRANSFER" if wet else "STUB"
  if not wet:return 0.0
  return minf(commanded,maxf(0.0,candidate-collision_length)*wire_area())
@@ -358,7 +359,7 @@ func advance():
  if not wire_in_contact and filler and rod_heat>sensible:
   # Burnoff uses actual solid stock. Latent heat plus heating of new cold
   # material entering the tip control the regression of the solid end.
-  var melt=minf((rod_heat-sensible)/wire_specific_energy(),wire_length*wire_area(),rod_remaining_mm()*wire_area())
+  var melt=minf((rod_heat-sensible)/wire_specific_energy(),minf(wire_length*wire_area(),rod_remaining_mm()*wire_area()))
   rod_heat-=melt*wire_specific_energy()
   wire_length-=melt/wire_area();rod_attached+=melt
   rod_tip_cached=rod_free_tip()
@@ -409,7 +410,7 @@ func advance():
    contact_melt=0.0;attached_offer=0.0
   else:store_rod_spatter(impact,impact.w)
  var volume_in=contact_melt+attached_offer+impact_offer
- surface.advance(liquid,temp,bounds,torch_x,source_x,volume_in,heat_on,current,DT,wire_diameter*.5,source_z,rod_force if wire_in_contact and impact_offer<=0.0 else 0.0)
+ surface.advance(liquid,temp,bounds,torch_x,source_x,volume_in,heat_on,current,DT,wire_diameter*.5,torch_z,rod_force if wire_in_contact and impact_offer<=0.0 and rod_state=="TRANSFER" else 0.0,source_z)
  var retained=surface.last_retained
  deposited+=retained
  var retained_drop=minf(impact_offer,retained)
@@ -589,5 +590,16 @@ func validate()->bool:
  drip.store_rod_spatter(drop_impact,drop_impact.w)
  if absf(drip.rod_spilled-12.0)>.001:return false
  print("WELD ROD DROP PASS capillary release, gravity impact and retained spatter volume")
+ # Actual arc-driven melting while the solid tip is suspended above work.
+ var raised=get_script().new()
+ raised.rod_height=3.0
+ raised.rod_tip_cached=raised.rod_free_tip()
+ var airborne_melt:float=0.0
+ for n in range(72):
+  raised.advance()
+  if not raised.wire_in_contact:airborne_melt=maxf(airborne_melt,raised.rod_attached+raised.rod_falling+raised.rod_spilled)
+ if airborne_melt<=.01:
+  print("WELD ROD HEAT FAIL airborne volume=",airborne_melt," tip K=",raised.rod_temperature);return false
+ print("WELD ROD HEAT PASS arc-driven airborne burnoff=",airborne_melt," mm3")
  print("WELD FINE SURFACE PASS ",Fine.NX,"x",Fine.NZ," spacing=",Fine.DX," mm; persistent frozen height")
  return true

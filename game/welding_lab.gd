@@ -46,6 +46,8 @@ var arc_shell:MeshInstance3D
 var plasma_mat:ShaderMaterial
 var wire_end:MeshInstance3D
 var rod_ball:MeshInstance3D
+var rod_hot_material:StandardMaterial3D
+var rod_lut:Image
 var fall_ball:MeshInstance3D
 var spatter_nodes:Array[MeshInstance3D]=[]
 var rod_readout:Label
@@ -209,7 +211,9 @@ func build_plate():
  height_field=ImageTexture.create_from_image(solver.surface.image())
  surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);surface_mat.set_shader_parameter("grid_size",Vector2(Solver.NX,Solver.NZ));surface_mat.set_shader_parameter("physical_size",Vector2(length,strip));n.material_override=surface_mat
  surface_mat.set_shader_parameter("surface_height",height_field)
- surface_mat.set_shader_parameter("thermal_lut",make_thermal_lut())
+ var thermal_texture=make_thermal_lut()
+ rod_lut=thermal_texture.get_image()
+ surface_mat.set_shader_parameter("thermal_lut",thermal_texture)
  surface_mat.set_shader_parameter("fine_grid_size",Vector2(Solver.Fine.NX,Solver.Fine.NZ))
  for item in ["color","roughness","normal"]:
   var tex_=load("res://assets/generated/weld/steel_"+item+".jpg") as Texture2D
@@ -359,9 +363,11 @@ func build_torch():
   tube_path([Vector3(x,.108,0),Vector3(x,.124,-.006),Vector3(x,.139,-.028),Vector3(x,.148,-.055),Vector3(x,.156,-.095),Vector3(x,.191,-.150),Vector3(x,.205,-.204)],.0026,hose_mat)
  torch_box("Hose retention saddle",Vector3(0,.202,-.203),Vector3(.026,.008,.026),body)
  wire=cylinder(torch,Vector3.ZERO,.0006,.0006,.026,metal);wire.name="Finite TIG filler rod"
- wire_end=cylinder(torch,Vector3.ZERO,.0006,.00042,.00055,metal);wire_end.name="Short tapered filler melt contact"
- rod_ball=make_rod_drop(torch,metal)
- fall_ball=make_rod_drop(self,metal)
+ rod_hot_material=metal.duplicate() as StandardMaterial3D
+ rod_hot_material.emission_enabled=true
+ wire_end=cylinder(torch,Vector3.ZERO,.0006,.0006,.00055,rod_hot_material);wire_end.name="Heated solid rod tip"
+ rod_ball=make_rod_drop(torch,rod_hot_material)
+ fall_ball=make_rod_drop(self,rod_hot_material)
  arc=Node3D.new();arc.name="Transparent plasma";torch.add_child(arc)
  arc_shell=MeshInstance3D.new();arc_shell.name="Emission volume proxy"
  var proxy=BoxMesh.new();proxy.size=Vector3.ONE;arc_shell.mesh=proxy
@@ -415,9 +421,16 @@ func update_visuals():
  # Hide the overlapping tapered cap, which previously looked detached.
  var raised_base=wire_base+Vector3(0,solver.rod_height*.001,0)
  for k in range(rod_parts.size()):rod_parts[k].position=rod_part_origins[k]+Vector3(0,solver.rod_height*.001,0)
- aim_segment(wire,wire_tip,raised_base)
+ var hot_length=minf(.001,wire_tip.distance_to(raised_base)*.5)
+ var hot_neck=wire_tip+(raised_base-wire_tip).normalized()*hot_length
+ wire_end.visible=solver.filler and solver.rod_temperature>900.0
+ aim_segment(wire,hot_neck if wire_end.visible else wire_tip,raised_base)
+ if wire_end.visible:aim_segment(wire_end,wire_tip,hot_neck)
  wire.visible=solver.filler
- wire_end.visible=false
+ if rod_lut!=null:
+  var bin=clampi(roundi((solver.rod_temperature-293.0)/2500.0*255.0),0,255)
+  rod_hot_material.emission=rod_lut.get_pixel(bin,0)
+  rod_hot_material.emission_energy_multiplier=.30
  rod_ball.visible=solver.rod_attached>.00001
  if rod_ball.visible:
   var r:float=solver.rod_radius_mm(solver.rod_attached)*.001
