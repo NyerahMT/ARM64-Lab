@@ -563,7 +563,7 @@ func tick(dt:float):
  meters["current"].text="Actual %.0f"%(s.current if s.heat_on else 0.0)
  meters["voltage"].text="Actual %.1f"%(s.voltage if s.heat_on else 0.0)
  meters["travel"].text="Actual %.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.elapsed>s.preheat_seconds else 0.0)
- meters["feed"].text="%.1f / %.1f"%(s.wire_actual_feed*60.0/25.4,s.wire_feed*60.0/25.4)
+ meters["feed"].text="%.1f / %.1f"%[s.wire_actual_feed*60.0/25.4,s.wire_feed*60.0/25.4]
  if stage in ["WELD","HOLD"] and s.filler and s.wire_feed>0.0 and s.wire_actual_feed<.1:
   feed_stall_time+=dt
   if feed_stall_time>=1.0 and not feed_stall_logged:
