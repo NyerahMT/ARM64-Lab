@@ -2,6 +2,7 @@ extends RefCounted
 # Reduced-order bead-on-plate model. All solver lengths in mm, time s,
 # enthalpy J/mm^2, temperature K. Effective heated layer, not penetration CFD.
 const Fine=preload("res://weld_free_surface.gd")
+const WIRE_DIAMETER_MM:float=.035*25.4
 const WIRE_ENTRY_MM:float=1.4
 const WIRE_GUIDE_X_MM:float=15.0
 const WIRE_GUIDE_Y_MM:float=10.0
@@ -41,6 +42,7 @@ var enthalpy:PackedFloat32Array
 var temp:PackedFloat32Array
 var liquid:PackedFloat32Array
 var peak:PackedFloat32Array
+var freeze_rate:PackedFloat32Array
 var surface=Fine.new()
 var elapsed:float=0
 var torch_x:float=START
@@ -67,6 +69,7 @@ const ROD_STOCK_MM:float=330.0
 const ROD_K:float=25.0 # nominal hot stainless thermal conductivity W/m/K
 const ROD_HEAT_LENGTH_MM:float=1.0
 var rod_height:float=0.0
+var rod_x:float=0.0
 var rod_heat:float=0.0
 var rod_temperature:float=AMBIENT
 var rod_force:float=0.0
@@ -84,7 +87,7 @@ var rod_drop_count:int=0
 var efficiency:float=.68
 var travel:float=3.0
 var wire_feed:float=10.0
-var wire_diameter:float=1.2
+var wire_diameter:float=WIRE_DIAMETER_MM
 var filler:bool=true
 var heat_on:bool=true
 var stopped:bool=false
@@ -121,13 +124,13 @@ func _init():
  reset()
 func reset():
  surface.reset()
- for a in ["enthalpy","temp","liquid","peak"]:
+ for a in ["enthalpy","temp","liquid","peak","freeze_rate"]:
   var arr=PackedFloat32Array();arr.resize(N)
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
  avc_offset=0.0;avc_velocity=0.0;arc_gap=ARC_NOMINAL_GAP;voltage=voltage_setpoint;torch_z=0.0;weave_phase=0.0
  wire_length=WIRE_NOMINAL_LENGTH;wire_commanded=0.0;wire_blocked=0.0;wire_net_fed=0.0;wire_in_contact=false;wire_actual_feed=0.0
- rod_heat=0.0;rod_temperature=AMBIENT;rod_force=0.0;rod_deflection=Vector2.ZERO;rod_tip_cached=Vector2(WIRE_ENTRY_MM,rod_height);rod_state="FREE"
+ rod_heat=0.0;rod_temperature=AMBIENT;rod_force=0.0;rod_deflection=Vector2.ZERO;rod_tip_cached=rod_free_tip();rod_state="FREE"
  rod_attached=0.0;rod_falling=0.0;rod_spilled=0.0;rod_drops.clear();rod_drop_count=0;rod_arc_power=0.0
  rod_drop_position=Vector3.ZERO;rod_drop_velocity=Vector3.ZERO
  elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;wire_energy=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;active_lo=NX;active_hi=0;travel_hold=false;jog_target=START;jog_pending=false
@@ -157,14 +160,29 @@ func update_avc(dt:float):
 func wire_tip_mm()->Vector2:
  # Actual tip after the finite rod has advanced, melted or deflected.
  return rod_tip_cached
+func rod_nozzle_mm()->Vector2:
+ return Vector2(WIRE_GUIDE_X_MM+rod_x,WIRE_GUIDE_Y_MM+rod_height)
+func rod_axis_mm()->Vector2:
+ return Vector2(-WIRE_COS,-Fine.WIRE_SIN)
+func rod_tip_at(length_mm:float)->Vector2:
+ return rod_nozzle_mm()+rod_axis_mm()*length_mm
 func rod_free_tip()->Vector2:
- return Vector2(WIRE_GUIDE_X_MM-wire_length*WIRE_COS,WIRE_GUIDE_Y_MM+rod_height-wire_length*Fine.WIRE_SIN)
+ return rod_tip_at(wire_length)
+func rod_rim_height()->float:
+ return wire_diameter*.5*WIRE_COS
+func rod_contact_x()->float:
+ # Lower rim of the oblique end face, not a target toward the arc.
+ return rod_tip_cached.x+wire_diameter*.5*Fine.WIRE_SIN
+func rod_axis_clearance(length_mm:float)->float:
+ var tip=rod_tip_at(length_mm)
+ var rim_x=tip.x+wire_diameter*.5*Fine.WIRE_SIN
+ return tip.y+avc_offset-rod_rim_height()-surface.sample(torch_x+rim_x,torch_z)
 func rod_remaining_mm()->float:
  return maxf(0.0,ROD_STOCK_MM-(deposited+rod_attached+rod_falling+rod_spilled)/wire_area())
 func rod_radius_mm(volume_mm3:float)->float:
  return pow(maxf(0.0,volume_mm3)*3.0/(4.0*PI),1.0/3.0)
 func rod_clearance()->float:
- return rod_tip_cached.y+avc_offset-surface.sample(torch_x+rod_tip_cached.x,torch_z)
+ return rod_tip_cached.y+avc_offset-rod_rim_height()-surface.sample(torch_x+rod_contact_x(),torch_z)
 func rod_phase_at(x_mm:float,z_mm:float)->float:
  var x=clampi(roundi(x_mm/DX),0,NX-1)
  var z=clampi(roundi(z_mm/DX+float(NZ-1)*.5),0,NZ-1)
@@ -176,7 +194,7 @@ func update_rod_temperature():
 func rod_arc_heating()->float:
  if not heat_on or not filler:return 0.0
  var tip=rod_free_tip()
- var clearance=tip.y+avc_offset-surface.sample(torch_x+tip.x,torch_z)
+ var clearance=rod_axis_clearance(wire_length)
  if clearance<=.12:return 0.0
  # Reduced heat interception of the argon column by the finite rod tip.
  # It is an energy partition, not additional heat created by the rod.
@@ -213,64 +231,47 @@ func store_rod_spatter(hit:Vector4,volume_mm3:float):
  if volume_mm3<=1e-7:return
  rod_spilled+=volume_mm3
  rod_drops.append(Vector4(hit.x,hit.y,hit.z,volume_mm3))
-func wire_contact_mm()->Vector2:
- # First collision on a straight feed axis translated with the AVC slide.
- # The solved contact is returned in torch-local coordinates.
- var previous:float=WIRE_GUIDE_X_MM
- var x:float=previous
- for k in range(1,100):
-  x=WIRE_GUIDE_X_MM-float(k)*.2
-  var y=(x-WIRE_ENTRY_MM)*WIRE_SLOPE+rod_height
-  if y+avc_offset<=surface.sample(torch_x+x,torch_z):
-   var lo=x;var hi=previous
-   for n in range(8):
+# First collision along the swept nozzle axis, bounded by actual extension.
+func rod_contact_limit(extension:float)->float:
+ if extension<=0.0:return 0.0
+ var stride=Fine.DX*.75
+ var previous:float=0.0
+ var n=maxi(1,ceili(extension/stride))
+ for k in range(1,n+1):
+  var length_mm=minf(extension,float(k)*stride)
+  if rod_axis_clearance(length_mm)<=0.0:
+   var lo=previous
+   var hi=length_mm
+   for it in range(8):
     var mid=(lo+hi)*.5
-    if (mid-WIRE_ENTRY_MM)*WIRE_SLOPE+rod_height+avc_offset<=surface.sample(torch_x+mid,torch_z):lo=mid
-    else:hi=mid
-   var hit=(lo+hi)*.5
-   return Vector2(hit,(hit-WIRE_ENTRY_MM)*WIRE_SLOPE+rod_height)
-  previous=x
- return Vector2(WIRE_ENTRY_MM,-avc_offset)
+    if rod_axis_clearance(mid)<=0.0:hi=mid
+    else:lo=mid
+   return lo
+  previous=length_mm
+ return extension
 func wire_area()->float:
  return PI*wire_diameter*wire_diameter*.25
 func wire_specific_energy()->float:
  return 1e-9*WIRE_RHO*(WIRE_CP*(TL-AMBIENT)+WIRE_FUSION)
 func advance_wire(commanded:float)->float:
- # The motor pushes finite solid stock. Collision can rotate the rod in
- # its compliant holder; no rod is deleted or teleported into the bead.
- var contact=wire_contact_mm()
- var collision_length=maxf(0.0,(WIRE_GUIDE_X_MM-contact.x)/WIRE_COS)
+ # Nozzle position and axis define the tip. A collision stalls feed or
+ # pushes stock back through the compliant guide, never pivots the rod.
  var candidate=minf(rod_remaining_mm(),wire_length+commanded/wire_area())
- wire_length=maxf(wire_length,minf(candidate,collision_length))
- var free=rod_free_tip()
- var work=surface.sample(torch_x+free.x,torch_z)-avc_offset
- var penetration=maxf(0.0,work-free.y)
- var wet=rod_phase_at(torch_x+contact.x,torch_z)>Fine.LIQ
- var contact_force=maxf(0.0,candidate-collision_length)
- # Equivalent compliant holder stiffness; not a calibrated beam/contact FEA.
- rod_force=contact_force*1.5 if not wet else minf(contact_force*.35,TAU*wire_diameter*.0005*Fine.GAMMA_L)
- rod_deflection=Vector2.ZERO
- rod_tip_cached=free
- if penetration>0.0:
-  # Rotate about the guide at constant exposed length, then project out
-  # of the work. Contact slips forward rather than passing through steel.
-  var dy=clampf(WIRE_GUIDE_Y_MM+rod_height-work,-wire_length,wire_length)
-  var xx=WIRE_GUIDE_X_MM-sqrt(maxf(0.0,wire_length*wire_length-dy*dy))
-  rod_tip_cached=Vector2(xx,work)
-  for n in range(3):
-   work=surface.sample(torch_x+rod_tip_cached.x,torch_z)-avc_offset
-   dy=clampf(WIRE_GUIDE_Y_MM+rod_height-work,-wire_length,wire_length)
-   rod_tip_cached=Vector2(WIRE_GUIDE_X_MM-sqrt(maxf(0.0,wire_length*wire_length-dy*dy)),work)
-  rod_deflection=rod_tip_cached-free
- wire_in_contact=rod_clearance()<=.06
+ var collision_length=rod_contact_limit(candidate)
+ var blocked_length=maxf(0.0,candidate-collision_length)
+ wire_length=collision_length
+ rod_tip_cached=rod_free_tip()
+ rod_deflection=rod_axis_mm()*(-blocked_length)
+ wire_in_contact=rod_clearance()<=.015
+ var wet=wire_in_contact and rod_phase_at(torch_x+rod_contact_x(),torch_z)>Fine.LIQ
+ rod_force=blocked_length*1.5 if wire_in_contact and not wet else minf(blocked_length*.35,TAU*wire_diameter*.0005*Fine.GAMMA_L)
  if not wire_in_contact:
+  rod_force=0.0
   rod_state="DRIP" if rod_attached>0.0 else "FREE"
   return 0.0
- wet=rod_phase_at(torch_x+rod_tip_cached.x,torch_z)>Fine.LIQ
- rod_force=contact_force*1.5 if not wet else minf(contact_force*.35,TAU*wire_diameter*.0005*Fine.GAMMA_L)
  rod_state="TRANSFER" if wet else "STUB"
  if not wet:return 0.0
- return minf(commanded,maxf(0.0,candidate-collision_length)*wire_area())
+ return minf(commanded,blocked_length*wire_area())
 func advance():
  elapsed+=DT
  if stopped:heat_on=false
@@ -333,8 +334,14 @@ func advance():
  for z in range(1,NZ-1):
   for x in range(lo,hi+1):
    var i=index(x,z)
+   var old_t=temp[i]
+   var old_phase=liquid[i]
    var t=kelvin(enthalpy[i]);temp[i]=t;peak[i]=maxf(peak[i],t)
    liquid[i]=phase(enthalpy[i])
+   if old_phase>=Fine.LIQ and liquid[i]<Fine.LIQ:
+    freeze_rate[i]=maxf(0.0,(old_t-t)/DT)
+   elif liquid[i]>.50:
+    freeze_rate[i]=0.0
    max_temp=maxf(max_temp,t)
    if liquid[i]>Fine.LIQ:
     fine_min_x=mini(fine_min_x,x);fine_max_x=maxi(fine_max_x,x)
@@ -366,8 +373,8 @@ func advance():
   rod_state="DRIP" if rod_attached>0.0 else "FREE"
  update_rod_temperature()
  if not wire_in_contact:rod_detach_if_unstable()
- var contact=wire_tip_mm().x
- var transfer_x=contact-wire_diameter*.25/Fine.WIRE_SIN
+ # Transfer occurs at the physical end rim, not a target in the pool.
+ var transfer_x=rod_contact_x()
  # Estimate the energy available for melting wire from the same footprint
  # used by the thermal sink. A cold contact stalls instead of depositing.
  var nodes:Array[int]=[]
@@ -444,7 +451,7 @@ func image()->Image:
  # Normalize channels exactly as before; conversion is native engine code.
  var pixels=PackedFloat32Array();pixels.resize(N*4)
  for i in range(N):
-  pixels[i*4]=0.0
+  pixels[i*4]=clampf(log(1.0+freeze_rate[i])/log(1001.0),0.0,1.0)
   pixels[i*4+1]=clampf((temp[i]-AMBIENT)/2500.0,0.0,1.0)
   pixels[i*4+2]=liquid[i]
   pixels[i*4+3]=clampf((peak[i]-AMBIENT)/2500.0,0.0,1.0)
@@ -467,7 +474,12 @@ func validate()->bool:
  var frozen=t.surface.height.duplicate()
  for n in range(30):t.advance()
  if frozen!=t.surface.height or t.surface_range().y<.05:return false
- print("WELD SOLIDIFICATION PASS frozen surface remains; volume=",t.volume()," mm3")
+ var frozen_rates:int=0
+ for rate in t.freeze_rate:
+  if rate>0.0:frozen_rates+=1
+ if frozen_rates==0:
+  print("WELD SOLIDIFICATION FAIL no recorded cooling fronts");return false
+ print("WELD SOLIDIFICATION PASS frozen surface remains; volume=",t.volume()," mm3; cooling front samples=",frozen_rates)
  var auto=get_script().new();auto.filler=false
  for n in range(200):auto.advance()
  if auto.pool_cells<4 or absf(auto.volume())>.02 or auto.deposited!=0:return false
@@ -573,8 +585,22 @@ func validate()->bool:
  cold.heat_on=false;cold.rod_height=-1.0
  var cold_length:float=cold.wire_length
  var cold_offer:float=cold.advance_wire(cold.wire_area()*.1)
- if cold_offer!=0.0 or cold.rod_force<=0.0 or cold.rod_state!="STUB" or absf(cold.wire_length-cold_length)>.001 or cold.rod_deflection.length()<.01:return false
- print("WELD ROD STUB PASS force=",cold.rod_force," deflection=",cold.rod_deflection)
+ if cold_offer!=0.0 or cold.rod_force<=0.0 or cold.rod_state!="STUB" or cold.wire_length>=cold_length or cold.rod_deflection.length()<.01:return false
+ if absf((cold.rod_tip_cached-cold.rod_nozzle_mm()).cross(cold.rod_axis_mm()))>.0001:return false
+ print("WELD ROD STUB PASS force=",cold.rod_force," axial slip=",cold.rod_deflection)
+ var axis_case=get_script().new()
+ axis_case.rod_height=4.0
+ axis_case.advance_wire(0.0)
+ var tip_before:Vector2=axis_case.wire_tip_mm()
+ var length_before:float=axis_case.wire_length
+ axis_case.rod_x=1.25;axis_case.rod_height+=.75
+ axis_case.advance_wire(0.0)
+ var tip_delta:Vector2=axis_case.wire_tip_mm()-tip_before
+ if tip_delta.distance_to(Vector2(1.25,.75))>.0001 or absf(axis_case.wire_length-length_before)>.0001 or axis_case.wire_in_contact:return false
+ axis_case.advance_wire(axis_case.wire_area()*.2)
+ if (axis_case.wire_tip_mm()-tip_before-tip_delta).distance_to(axis_case.rod_axis_mm()*.2)>.0001:return false
+ if absf(axis_case.wire_diameter-.889)>.000001:return false
+ print("WELD NOZZLE PASS exact .035 inch diameter, free translation=",tip_delta," fixed-axis feed and cold axial collision")
  # Independent pendant drop and ballistic test, with volume preserved.
  var drip=get_script().new()
  drip.rod_height=3.0

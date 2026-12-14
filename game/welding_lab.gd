@@ -41,7 +41,7 @@ var arc:Node3D
 var arc_light:OmniLight3D
 var wire:MeshInstance3D
 var wire_tip=Vector3(.0014,0,0)
-var wire_base=Vector3(.015,.010,0)
+var wire_base=Vector3(Solver.WIRE_GUIDE_X_MM*.001,Solver.WIRE_GUIDE_Y_MM*.001,0)
 var arc_shell:MeshInstance3D
 var plasma_mat:ShaderMaterial
 var wire_end:MeshInstance3D
@@ -362,10 +362,11 @@ func build_torch():
   var hose_mat=rubber if k!=1 else paint(Color("#344955"),.63)
   tube_path([Vector3(x,.108,0),Vector3(x,.124,-.006),Vector3(x,.139,-.028),Vector3(x,.148,-.055),Vector3(x,.156,-.095),Vector3(x,.191,-.150),Vector3(x,.205,-.204)],.0026,hose_mat)
  torch_box("Hose retention saddle",Vector3(0,.202,-.203),Vector3(.026,.008,.026),body)
- wire=cylinder(torch,Vector3.ZERO,.0006,.0006,.026,metal);wire.name="Finite TIG filler rod"
+ var filler_radius=Solver.WIRE_DIAMETER_MM*.0005
+ wire=cylinder(torch,Vector3.ZERO,filler_radius,filler_radius,.026,metal);wire.name="Finite .035 inch TIG filler"
  rod_hot_material=metal.duplicate() as StandardMaterial3D
  rod_hot_material.emission_enabled=true
- wire_end=cylinder(torch,Vector3.ZERO,.0006,.0006,.00055,rod_hot_material);wire_end.name="Heated solid rod tip"
+ wire_end=cylinder(torch,Vector3.ZERO,filler_radius,filler_radius,.00055,rod_hot_material);wire_end.name="Heated solid rod tip"
  rod_ball=make_rod_drop(torch,rod_hot_material)
  fall_ball=make_rod_drop(self,rod_hot_material)
  arc=Node3D.new();arc.name="Transparent plasma";torch.add_child(arc)
@@ -419,8 +420,9 @@ func update_visuals():
  wire_tip=Vector3(contact.x*.001,contact.y*.001,0)
  # Single continuous cylinder terminates at the solved intersection.
  # Hide the overlapping tapered cap, which previously looked detached.
- var raised_base=wire_base+Vector3(0,solver.rod_height*.001,0)
- for k in range(rod_parts.size()):rod_parts[k].position=rod_part_origins[k]+Vector3(0,solver.rod_height*.001,0)
+ var nozzle_shift=Vector3(solver.rod_x*.001,solver.rod_height*.001,0)
+ var raised_base=wire_base+nozzle_shift
+ for k in range(rod_parts.size()):rod_parts[k].position=rod_part_origins[k]+nozzle_shift
  var hot_length=minf(.001,wire_tip.distance_to(raised_base)*.5)
  var hot_neck=wire_tip+(raised_base-wire_tip).normalized()*hot_length
  wire_end.visible=solver.filler and solver.rod_temperature>900.0
@@ -460,6 +462,7 @@ func update_visuals():
  plasma_mat.set_shader_parameter("strength",1.65)
  surface_mat.set_shader_parameter("wire_a",torch.to_global(wire_tip))
  surface_mat.set_shader_parameter("wire_b",torch.to_global(raised_base))
+ surface_mat.set_shader_parameter("wire_radius_m",solver.wire_diameter*.0005)
  surface_mat.set_shader_parameter("electrode_a",torch.to_global(Vector3(0,ELECTRODE_TIP,0)))
  surface_mat.set_shader_parameter("electrode_b",torch.to_global(Vector3(0,.022,0)))
  surface_mat.set_shader_parameter("arc_a",torch.to_global(foot))
@@ -469,7 +472,7 @@ func update_visuals():
  update_camera(p)
  apply_shade()
  if is_instance_valid(process_readout):process_readout.text="%.0f A / %.1f V  ·  %.2f mm gap"%[solver.current,solver.voltage,solver.arc_gap]
- if is_instance_valid(rod_readout):rod_readout.text="Rod Z %+.1f mm  |  %s"%[solver.rod_height,solver.rod_state]
+ if is_instance_valid(rod_readout):rod_readout.text="X %+.1f  Z %+.1f mm  |  %s"%[solver.rod_x,solver.rod_height,solver.rod_state]
  if is_instance_valid(avc_button):avc_button.text="AVC: %s  ·  %.2f mm"%["ON" if solver.avc_enabled else "OFF",solver.avc_offset]
  if is_instance_valid(weave_button):weave_button.text="Weave: ON" if solver.weave_enabled else "Weave: OFF"
  if is_instance_valid(speed_readout):
@@ -601,10 +604,14 @@ func make_hud():
  shade_slider.min_value=0;shade_slider.max_value=6;shade_slider.step=1
  shade_slider.custom_minimum_size=Vector2(170,26)
  shade_slider.value_changed.connect(func(value:float):shade_level=int(value);apply_shade())
- rod_readout=label(controls,"Rod Z +0.0 mm",13)
+ rod_readout=label(controls,".035 in filler  |  X/Z",13)
  var rod_row=HBoxContainer.new();controls.add_child(rod_row)
- var rod_down=button(rod_row,"Rod −",13);rod_down.size_flags_horizontal=Control.SIZE_EXPAND_FILL
- var rod_up=button(rod_row,"Rod +",13);rod_up.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ var rod_back=button(rod_row,"X−",12);rod_back.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ var rod_forward=button(rod_row,"X+",12);rod_forward.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ var rod_down=button(rod_row,"Z−",12);rod_down.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ var rod_up=button(rod_row,"Z+",12);rod_up.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ rod_back.pressed.connect(func():solver.rod_x=clampf(solver.rod_x-.5,-5.0,5.0))
+ rod_forward.pressed.connect(func():solver.rod_x=clampf(solver.rod_x+.5,-5.0,5.0))
  rod_down.pressed.connect(func():solver.rod_height=clampf(solver.rod_height-.5,-3.0,5.0))
  rod_up.pressed.connect(func():solver.rod_height=clampf(solver.rod_height+.5,-3.0,5.0))
  filler_button=button(controls,"Filler: ON",16)

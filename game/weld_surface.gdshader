@@ -17,6 +17,7 @@ uniform vec3 electrode_b;
 uniform vec3 arc_a;
 uniform vec3 arc_b;
 uniform bool wire_visible=true;
+uniform float wire_radius_m=.0004445;
 uniform bool arc_active=true;
 varying vec2 field_uv;
 varying vec2 plate_pos;
@@ -74,20 +75,28 @@ void fragment(){
  vec3 blue=vec3(.11,.18,.29);
  vec3 oxide=mix(mix(straw,violet,smoothstep(650.0,835.0,peak)),blue,smoothstep(850.0,1080.0,peak));
  // Nominal dark neutral stainless conductor; surface finish is not measured.
- vec3 frozen=vec3(.32,.34,.35);
+ vec3 frozen=vec3(.36,.37,.38);
  // Nominal neutral conductor reflectance, pending measured n,k of liquid 304L.
  vec3 wet=vec3(.46,.47,.48);
  ALBEDO=mix(mix(steel,oxide,tint*.32),frozen,bead*.86);
  ALBEDO=mix(ALBEDO,wet,melt);
  ALBEDO*=1.0-.025*front;
  METALLIC=mix(.95,1.0,melt);
- float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.40,bead);
+ // Cooling history controls a reduced-order solid microfacet finish.
+ float frozen_finish=mix(.24,.43,state.r);
+ float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),frozen_finish,bead);
  ROUGHNESS=mix(solid_rough,.11,melt)+front*.025;
+ SPECULAR=.5;
  // Apply authored normal only to the solid plate; never bake ripple shapes.
  vec3 detail=texture(steel_normal,material_uv).rgb*2.0-1.0;
  vec3 tangent=normalize((VIEW_MATRIX*vec4(1.0,0.0,0.0,0.0)).xyz);
  vec3 bitangent=normalize((VIEW_MATRIX*vec4(0.0,0.0,1.0,0.0)).xyz);
- if(!thermal_view){NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.18*(1.0-melt)*(1.0-bead));}
+ if(!thermal_view){
+  // Mipmapped microtexture, not a stamped ripple or displaced crown.
+  vec3 weld_detail=texture(steel_normal,plate_pos/.018).rgb*2.0-1.0;
+  vec2 micro=mix(detail.xy*.18,weld_detail.xy*mix(.025,.10,state.r),bead);
+  NORMAL=normalize(NORMAL+(tangent*micro.x+bitangent*micro.y)*(1.0-melt));
+ }
  // Restrained thermal radiance; no opaque brown/orange liquid paint.
  // Grey-body approximation: emissivity and scene exposure are not yet calibrated.
  EMISSION=texture(thermal_lut,vec2((clamp(state.g,0.0,1.0)*255.0+.5)/256.0,.5)).rgb*.30*.32;
@@ -96,7 +105,7 @@ void fragment(){
   vec3 ray=normalize((INV_VIEW_MATRIX*vec4(reflect(-normalize(VIEW),normalize(NORMAL)),0.0)).xyz);
   // Rough specular lobes: finite projected wire and arc, continuous
   // coverage across the surface. No binary ray-hit emission boundaries.
-  float w=wire_visible?reflected_profile(o,ray,wire_a,wire_b,.0006):0.0;
+  float w=wire_visible?reflected_profile(o,ray,wire_a,wire_b,wire_radius_m):0.0;
   float e=reflected_profile(o,ray,electrode_a,electrode_b,.0008);
   float a=arc_active?reflected_profile(o,ray,arc_a,arc_b,.0005):0.0;
   float fresnel=.56+.44*pow(1.0-clamp(dot(normalize(NORMAL),normalize(VIEW)),0.0,1.0),5.0);
