@@ -62,6 +62,9 @@ var report_time=0.0
 var smoke=false
 var visual=false
 var speed_readout:Label
+var process_readout:Label
+var avc_button:Button
+var weave_button:Button
 var hold_button:Button
 var shade_readout:Label
 var shade_level:int=0
@@ -387,16 +390,16 @@ func update_visuals():
   field.update(solver.image())
   height_field.update(solver.surface.image())
   state_dirty=false
- var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0)
+ var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,solver.avc_offset*.001,solver.torch_z*.001)
  torch.position=p
- var contact:Vector2=solver.wire_contact_mm()
+ var contact:Vector2=solver.wire_tip_mm()
  wire_tip=Vector3(contact.x*.001,contact.y*.001,0)
  # Single continuous cylinder terminates at the solved intersection.
  # Hide the overlapping tapered cap, which previously looked detached.
  aim_segment(wire,wire_tip,wire_base)
  wire.visible=solver.filler
  wire_end.visible=false
- var foot=Vector3(0,sample_height(solver.torch_x,0.0)+.00006,0)
+ var foot=Vector3(0,sample_height(solver.torch_x,solver.torch_z)-solver.avc_offset*.001+.00006,0)
  var tip=Vector3(0,ELECTRODE_TIP,0)
  var gap=maxf(tip.y-foot.y,.0003)
  arc.visible=solver.heat_on and tip.y-foot.y>.0003
@@ -415,11 +418,14 @@ func update_visuals():
  surface_mat.set_shader_parameter("arc_active",arc.visible)
  update_camera(p)
  apply_shade()
+ if is_instance_valid(process_readout):process_readout.text="%.0f A / %.1f V  ·  %.2f mm gap"%[solver.current,solver.voltage,solver.arc_gap]
+ if is_instance_valid(avc_button):avc_button.text="AVC: %s  ·  %.2f mm"%["ON" if solver.avc_enabled else "OFF",solver.avc_offset]
+ if is_instance_valid(weave_button):weave_button.text="Weave: ON" if solver.weave_enabled else "Weave: OFF"
  if is_instance_valid(speed_readout):
   speed_readout.text="%.1f IPM  |  %s"%[solver.speed_ipm(),"HOLD" if solver.travel_hold else ("AUTO" if solver.heat_on else "IDLE")]
  if is_instance_valid(hold_button):hold_button.text="Travel: HOLD" if solver.travel_hold else "Travel: AUTO"
  if is_instance_valid(telemetry):
-  telemetry.text="%.1f s   |   %.2f in   |   %.0f K peak\nPool %.1f mm wide   |   Filler %.1f mm³\nVolume balance %.3f mm³   |   %.0f solver Hz"%[solver.elapsed,(solver.torch_x-Solver.START)/25.4,solver.max_temp,solver.pool_width,solver.deposited,measured_balance,sim_rate]
+  telemetry.text="%.1f s   |   %.2f in   |   %.0f K peak\nPool %.1f mm wide   |   Filler %.1f mm³\nVolume balance %.3f mm³   |   %.0f solver Hz\nWire %.1f mm/s  |  %s"%[solver.elapsed,(solver.torch_x-Solver.START)/25.4,solver.max_temp,solver.pool_width,solver.deposited,measured_balance,sim_rate,solver.wire_actual_feed,"CONTACT" if solver.wire_in_contact else "FREE"]
 func update_camera(p:Vector3):
  var target:Vector3
  var offset:Vector3
@@ -511,7 +517,7 @@ func make_hud():
  var right=panel(root);right.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT);right.offset_left=-242;right.offset_right=-22;right.offset_top=18
  var controls=VBoxContainer.new();right.add_child(controls)
  label(controls,"MECHANIZED GTAW",12,Color("#dfca91"))
- label(controls,"160 A / 12 V  ·  1.2 mm filler",13)
+ process_readout=label(controls,"160 A / 12 V",13)
  speed_readout=label(controls,"7.1 IPM",16,Color("#dfca91"))
  var speed=HSlider.new();controls.add_child(speed)
  speed.min_value=.5;speed.max_value=20.0;speed.step=.1;speed.value=solver.speed_ipm()
@@ -535,6 +541,10 @@ func make_hud():
  reverse.button_up.connect(func():end_jog(-1))
  forward_jog.button_up.connect(func():end_jog(1))
  label(controls,"0.025 in / tap  ·  hold to repeat",11)
+ avc_button=button(controls,"AVC: ON",14)
+ avc_button.pressed.connect(func():solver.avc_enabled=not solver.avc_enabled;solver.avc_velocity=0.0)
+ weave_button=button(controls,"Weave: OFF",14)
+ weave_button.pressed.connect(func():solver.weave_enabled=not solver.weave_enabled)
  shade_readout=label(controls,"Lens: Clear",15,Color("#dfca91"))
  shade_slider=HSlider.new();controls.add_child(shade_slider)
  shade_slider.min_value=0;shade_slider.max_value=6;shade_slider.step=1

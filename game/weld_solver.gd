@@ -6,6 +6,15 @@ const WIRE_ENTRY_MM:float=1.4
 const WIRE_GUIDE_X_MM:float=15.0
 const WIRE_GUIDE_Y_MM:float=10.0
 const WIRE_SLOPE:float=WIRE_GUIDE_Y_MM/(WIRE_GUIDE_X_MM-WIRE_ENTRY_MM)
+const WIRE_COS:float=13.6/sqrt(13.6*13.6+10.0*10.0)
+const WIRE_NOMINAL_LENGTH:float=sqrt(13.6*13.6+10.0*10.0)
+# Game-model voltage/length calibration, not a measured machine curve.
+const ARC_NOMINAL_GAP:float=4.0
+const ARC_VOLTS_PER_MM:float=.8
+const AVC_FILTER_S:float=.10
+const AVC_DEADBAND_V:float=.08
+const AVC_MAX_RATE:float=2.0
+const AVC_ACCEL:float=12.0
 const WIRE_RHO:float=7900.0
 const WIRE_CP:float=650.0
 const WIRE_FUSION:float=247000.0
@@ -37,6 +46,22 @@ var elapsed:float=0
 var torch_x:float=START
 var current:float=160.0
 var voltage:float=12.0
+var voltage_setpoint:float=12.0
+var avc_enabled:bool=true
+var avc_offset:float=0.0
+var avc_velocity:float=0.0
+var arc_gap:float=ARC_NOMINAL_GAP
+var torch_z:float=0.0
+var weave_enabled:bool=false
+var weave_phase:float=0.0
+var weave_width:float=2.0
+var weave_frequency:float=.65
+var wire_length:float=WIRE_NOMINAL_LENGTH
+var wire_commanded:float=0.0
+var wire_blocked:float=0.0
+var wire_net_fed:float=0.0
+var wire_in_contact:bool=false
+var wire_actual_feed:float=0.0
 var efficiency:float=.68
 var travel:float=3.0
 var wire_feed:float=10.0
@@ -81,6 +106,8 @@ func reset():
   var arr=PackedFloat32Array();arr.resize(N)
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
+ avc_offset=0.0;avc_velocity=0.0;arc_gap=ARC_NOMINAL_GAP;voltage=voltage_setpoint;torch_z=0.0;weave_phase=0.0
+ wire_length=WIRE_NOMINAL_LENGTH;wire_commanded=0.0;wire_blocked=0.0;wire_net_fed=0.0;wire_in_contact=false;wire_actual_feed=0.0
  elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;wire_energy=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;active_lo=NX;active_hi=0;travel_hold=false;jog_target=START;jog_pending=false
 func index(x:int,z:int)->int:return z*NX+x
 func kelvin(e:float)->float:
@@ -88,24 +115,60 @@ func kelvin(e:float)->float:
  if e<HL:return TS+(TL-TS)*(e-HS)/(HL-HS)
  return TL+(e-HL)/CAP
 func phase(e:float)->float:return clampf((e-HS)/(HL-HS),0.0,1.0)
-# First intersection of a fixed straight feed axis and the computed surface.
-# Search from the guide, then bisect the contact; no bending toward a spike.
+# Arc voltage is estimated from the vertical arc gap. A filtered measurement
+# drives a rate- and acceleration-limited height axis, never an instant snap.
+func update_avc(dt:float):
+ arc_gap=ARC_NOMINAL_GAP+avc_offset-surface.sample(torch_x,torch_z)
+ if not heat_on:
+  avc_velocity=0.0
+  voltage=0.0
+  return
+ var raw=voltage_setpoint+ARC_VOLTS_PER_MM*(arc_gap-ARC_NOMINAL_GAP)
+ voltage=lerpf(voltage,raw,1.0-exp(-dt/AVC_FILTER_S))
+ var error=voltage_setpoint-voltage
+ var command=clampf(error*3.0,-AVC_MAX_RATE,AVC_MAX_RATE) if avc_enabled and absf(error)>AVC_DEADBAND_V else 0.0
+ avc_velocity=move_toward(avc_velocity,command,AVC_ACCEL*dt)
+ avc_offset=clampf(avc_offset+avc_velocity*dt,-3.0,8.0)
+ arc_gap=ARC_NOMINAL_GAP+avc_offset-surface.sample(torch_x,torch_z)
+ if arc_gap<.25:
+  heat_on=false;stopped=true;avc_velocity=0.0;voltage=0.0
+func wire_tip_mm()->Vector2:
+ # Torch-local solid wire tip. The guide and feed direction never bend.
+ return Vector2(WIRE_GUIDE_X_MM-wire_length*WIRE_COS,WIRE_GUIDE_Y_MM-wire_length*Fine.WIRE_SIN)
 func wire_contact_mm()->Vector2:
+ # First collision on a straight feed axis translated with the AVC slide.
+ # The solved contact is returned in torch-local coordinates.
  var previous:float=WIRE_GUIDE_X_MM
  var x:float=previous
  for k in range(1,100):
   x=WIRE_GUIDE_X_MM-float(k)*.2
   var y=(x-WIRE_ENTRY_MM)*WIRE_SLOPE
-  if y<=surface.sample(torch_x+x,0.0):
+  if y+avc_offset<=surface.sample(torch_x+x,torch_z):
    var lo=x;var hi=previous
-   for n in range(9):
+   for n in range(8):
     var mid=(lo+hi)*.5
-    if (mid-WIRE_ENTRY_MM)*WIRE_SLOPE<=surface.sample(torch_x+mid,0.0):lo=mid
+    if (mid-WIRE_ENTRY_MM)*WIRE_SLOPE+avc_offset<=surface.sample(torch_x+mid,torch_z):lo=mid
     else:hi=mid
    var hit=(lo+hi)*.5
    return Vector2(hit,(hit-WIRE_ENTRY_MM)*WIRE_SLOPE)
   previous=x
- return Vector2(WIRE_ENTRY_MM,0.0)
+ return Vector2(WIRE_ENTRY_MM,-avc_offset)
+func wire_area()->float:
+ return PI*wire_diameter*wire_diameter*.25
+func wire_specific_energy()->float:
+ return 1e-9*WIRE_RHO*(WIRE_CP*(TL-AMBIENT)+WIRE_FUSION)
+func advance_wire(commanded:float)->float:
+ # Feed motor advances a persistent solid length. Collision stops feed
+ # until liquid capture permits burnoff. Geometry does not chase the pool.
+ var contact=wire_contact_mm()
+ var collision_length=maxf(0.0,(WIRE_GUIDE_X_MM-contact.x)/WIRE_COS)
+ var candidate=wire_length+commanded/wire_area()
+ wire_length=minf(candidate,collision_length)
+ wire_in_contact=absf(wire_length-collision_length)<.02
+ if not wire_in_contact:return 0.0
+ # Only material reaching the contact can melt. Any unaccepted motor
+ # command is stalled; displaced stock can retract through the guide.
+ return minf(commanded,maxf(0.0,candidate-collision_length)*wire_area())
 func advance():
  elapsed+=DT
  if stopped:heat_on=false
@@ -115,6 +178,12 @@ func advance():
  elif heat_on and not travel_hold and elapsed>PREHEAT:
   torch_x=minf(END,torch_x+travel*DT)
   if torch_x>=END:heat_on=false
+ if weave_enabled and heat_on and elapsed>PREHEAT and not travel_hold:
+  weave_phase=fposmod(weave_phase+TAU*weave_frequency*DT,TAU)
+  torch_z=sin(weave_phase)*weave_width*.5
+ elif not weave_enabled:
+  torch_z=move_toward(torch_z,0.0,DT*3.0)
+ update_avc(DT)
  var cx=int(torch_x/DX)
  var target_lo=maxi(1,cx-13)
  var target_hi=mini(NX-2,cx+13)
@@ -135,7 +204,7 @@ func advance():
  var norm=0.0
  if heat_on:
   for z in range(1,NZ-1):
-   var pz=(float(z)-(NZ-1)*.5)*DX
+   var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
    if absf(pz)>radius:continue
    for x in range(xs,xe+1):
     var px=float(x)*DX-torch_x
@@ -143,7 +212,7 @@ func advance():
   energy_in+=power*DT
  # Explicit finite-difference heat conduction on the previous temperature field.
  for z in range(1,NZ-1):
-  var pz=(float(z)-(NZ-1)*.5)*DX
+  var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
   for x in range(lo,hi+1):
    var i=index(x,z)
    var t=temp[i]
@@ -173,40 +242,49 @@ func advance():
  var bounds=Rect2i()
  if fine_max_x>=fine_min_x and fine_max_z>=fine_min_z:
   bounds=Rect2i(fine_min_x,fine_min_z,fine_max_x-fine_min_x+1,fine_max_z-fine_min_z+1)
- var volume_in=PI*wire_diameter*wire_diameter*.25*wire_feed*DT if heat_on and elapsed>PREHEAT and filler else 0.0
- var contact=wire_contact_mm().x if volume_in>0.0 else WIRE_ENTRY_MM
- # The descending wire feeds a finite meniscus, not a point at the
- # advancing edge. Use the centroid halfway from the axis to the
- # pool-facing edge of its projected cross-section as a source closure.
+ var commanded=wire_area()*wire_feed*DT if heat_on and elapsed>PREHEAT and filler else 0.0
+ var old_length=wire_length
+ var offered=advance_wire(commanded) if filler else 0.0
+ var contact=wire_tip_mm().x
  var transfer_x=contact-wire_diameter*.25/Fine.WIRE_SIN
- surface.advance(liquid,temp,bounds,torch_x,torch_x+transfer_x,volume_in,heat_on,current,DT,wire_diameter*.5)
- deposited+=surface.last_retained;rejected+=surface.last_rejected
- # Energy to raise ambient filler to liquidus and melt it. Charge the
- # effective thermal layer at the actual contact, conserving sink energy.
- var required=surface.last_retained*1e-9*WIRE_RHO*(WIRE_CP*(TL-AMBIENT)+WIRE_FUSION)
- if required>0.0:
-  # Integrate the filler enthalpy sink over the physical projected
-  # melt footprint, not one coarse thermal cell. Weight by local melt.
-  var nodes:Array[int]=[]
-  var fractions:Array[float]=[]
-  var total:float=0.0
+ # Estimate the energy available for melting wire from the same footprint
+ # used by the thermal sink. A cold contact stalls instead of depositing.
+ var nodes:Array[int]=[]
+ var fractions:Array[float]=[]
+ var total:float=0.0
+ var available:float=0.0
+ if offered>0.0:
   var wx=clampi(roundi((torch_x+transfer_x)/DX),1,NX-2)
-  var wz=floori(float(NZ)*.5)
+  var wz=clampi(roundi(float(NZ-1)*.5+torch_z/DX),1,NZ-2)
   for z in range(maxi(1,wz-2),mini(NZ-2,wz+2)+1):
    for x in range(maxi(1,wx-3),mini(NX-2,wx+3)+1):
     var wi=index(x,z)
     var px=(float(x)*DX-torch_x-transfer_x)*Fine.WIRE_SIN
-    var pz=float(z-wz)*DX
+    var pz=(float(z)-float(NZ-1)*.5)*DX-torch_z
     var r2=px*px+pz*pz
     if r2>=2.25 or liquid[wi]<Fine.LIQ:continue
-    var w=liquid[wi]*pow(1.0-r2/2.25,2.0)
+    var k=1.0-r2/2.25
+    var w=liquid[wi]*k*k
     nodes.append(wi);fractions.append(w);total+=w
-  if total>0.0:
-   for k in range(nodes.size()):
-    var wi=nodes[k]
-    var removed=minf(enthalpy[wi],required*fractions[k]/(total*DX*DX))
-    enthalpy[wi]-=removed;wire_energy+=removed*DX*DX
-    temp[wi]=kelvin(enthalpy[wi]);liquid[wi]=phase(enthalpy[wi])
+    available+=maxf(0.0,enthalpy[wi]-HS)*DX*DX
+ var volume_in=minf(offered,available/wire_specific_energy())
+ surface.advance(liquid,temp,bounds,torch_x,torch_x+transfer_x,volume_in,heat_on,current,DT,wire_diameter*.5,torch_z)
+ deposited+=surface.last_retained
+ wire_commanded+=commanded
+ var stock_delta=(wire_length-old_length)*wire_area()
+ var fed=stock_delta+surface.last_retained
+ wire_net_fed+=fed
+ wire_blocked+=commanded-fed
+ wire_actual_feed=maxf(0.0,fed)/(wire_area()*DT)
+ # 'rejected' is the unmet deposition command, including extension stock.
+ rejected+=commanded-surface.last_retained
+ var required=surface.last_retained*wire_specific_energy()
+ if required>0.0 and total>0.0:
+  for k in range(nodes.size()):
+   var wi=nodes[k]
+   var removed=minf(enthalpy[wi],required*fractions[k]/(total*DX*DX))
+   enthalpy[wi]-=removed;wire_energy+=removed*DX*DX
+   temp[wi]=kelvin(enthalpy[wi]);liquid[wi]=phase(enthalpy[wi])
 func volume()->float:return surface.volume()
 func surface_range()->Vector2:return surface.surface_range()
 func image()->Image:
@@ -296,7 +374,11 @@ func validate()->bool:
  var slope:float=steady.surface.max_slope()
  if not is_finite(slope) or ext.y>3.0 or slope>3.5 or absf(steady.volume()-steady.deposited)>.05 or steady.wire_energy<=0.0:
   print("WELD SHAPE FAIL range=",ext," slope=",slope," wire J=",steady.wire_energy);return false
- var requested:float=steady.deposited+steady.rejected
+ var requested:float=steady.wire_commanded
+ var stock:float=(steady.wire_length-WIRE_NOMINAL_LENGTH)*steady.wire_area()
+ if absf(steady.wire_net_fed-steady.deposited-stock)>.01 or absf(steady.wire_commanded-steady.wire_net_fed-steady.wire_blocked)>.01:
+  print("WELD WIRE FAIL feed ledger");return false
+ print("WELD WIRE PASS commanded=",requested," delivered=",steady.wire_net_fed," stock change=",stock," blocked=",steady.wire_blocked)
  var capture:float=steady.deposited/maxf(requested,.000001)
  var expected:float=PI*steady.wire_diameter*steady.wire_diameter*.25*steady.wire_feed*(steady.elapsed-PREHEAT)
  print("WELD CONTACT METRICS range=",ext," max slope=",slope," capture=",capture," retained=",steady.deposited," rejected=",steady.rejected," requested=",requested)
@@ -313,5 +395,26 @@ func validate()->bool:
  var ds:float=device_case.surface.max_slope()
  print("WELD DEVICE CASE 7.1 IPM 9.2 s range=",dr," slope=",ds," width=",device_case.pool_width," volume=",device_case.deposited)
  if not is_finite(ds) or dr.y>3.0 or ds>3.5 or absf(device_case.volume()-device_case.deposited)>.05:return false
+ # Independent servo response: an elevated surface produces a lower
+ # sensed voltage, then lifts the torch without jumping to the new height.
+ var servo=get_script().new()
+ var ix=roundi(servo.torch_x/Fine.DX)
+ var iz=floori(float(Fine.NZ)*.5)
+ for zz in range(iz-1,iz+2):
+  for xx in range(ix-1,ix+2):servo.surface.height[servo.surface.idx(xx,zz)]=1.0
+ for n in range(4):servo.update_avc(DT)
+ if servo.avc_offset<=0.0 or servo.avc_offset>.06:return false
+ for n in range(120):servo.update_avc(DT)
+ if absf(servo.arc_gap-ARC_NOMINAL_GAP)>.20:return false
+ servo.avc_enabled=false;servo.avc_velocity=0.0
+ var height_before:float=servo.avc_offset
+ for n in range(60):servo.update_avc(DT)
+ if absf(servo.avc_offset-height_before)>.0001:return false
+ print("WELD AVC PASS filtered voltage, finite Z response, disable, gap=",servo.arc_gap)
+ var oscillation=get_script().new()
+ oscillation.weave_enabled=true
+ for n in range(160):oscillation.advance()
+ if absf(oscillation.torch_z)<.15 or absf(oscillation.volume()-oscillation.deposited)>.02:return false
+ print("WELD WEAVE PASS coupled thermal and filler motion; lateral=",oscillation.torch_z)
  print("WELD FINE SURFACE PASS ",Fine.NX,"x",Fine.NZ," spacing=",Fine.DX," mm; persistent frozen height")
  return true

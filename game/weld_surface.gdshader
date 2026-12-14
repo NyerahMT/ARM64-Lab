@@ -73,14 +73,15 @@ void fragment(){
  vec3 violet=vec3(.19,.12,.24);
  vec3 blue=vec3(.11,.18,.29);
  vec3 oxide=mix(mix(straw,violet,smoothstep(650.0,835.0,peak)),blue,smoothstep(850.0,1080.0,peak));
- vec3 frozen=vec3(.43,.45,.47);
+ // Nominal dark neutral stainless conductor; surface finish is not measured.
+ vec3 frozen=vec3(.32,.34,.35);
  // Nominal neutral conductor reflectance, pending measured n,k of liquid 304L.
- vec3 wet=vec3(.56,.57,.58);
- ALBEDO=mix(mix(steel,oxide,tint*.58),frozen,bead*.86);
+ vec3 wet=vec3(.46,.47,.48);
+ ALBEDO=mix(mix(steel,oxide,tint*.32),frozen,bead*.86);
  ALBEDO=mix(ALBEDO,wet,melt);
  ALBEDO*=1.0-.025*front;
  METALLIC=mix(.95,1.0,melt);
- float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.34,bead);
+ float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.40,bead);
  ROUGHNESS=mix(solid_rough,.11,melt)+front*.025;
  // Apply authored normal only to the solid plate; never bake ripple shapes.
  vec3 detail=texture(steel_normal,material_uv).rgb*2.0-1.0;

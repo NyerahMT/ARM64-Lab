@@ -56,7 +56,7 @@ func coarse_sample(data:PackedFloat32Array,x:int,z:int)->float:
  var a=lerpf(data[iz*CX+ix],data[iz*CX+jx],u-ix)
  var b=lerpf(data[jz*CX+ix],data[jz*CX+jx],u-ix)
  return lerpf(a,b,v-iz)
-func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float,wire_radius:float=.6):
+func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float,wire_radius:float=.6,torch_z:float=0.0):
  last_retained=0.0;last_rejected=feed_volume
  var active=Rect2i()
  if bounds.has_area():
@@ -84,7 +84,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  var footprint_radius:float=3.0*wire_radius
  var footprint_r2:float=footprint_radius*footprint_radius
  for z in range(active.position.y,active.end.y):
-  var pz=(float(z)-(NZ-1)*.5)*DX
+  var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
   for x in range(active.position.x,active.end.x):
    var i=idx(x,z)
    phase[i]=coarse_sample(coarse_phase,x,z)
