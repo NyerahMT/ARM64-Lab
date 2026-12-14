@@ -81,33 +81,38 @@ func lighting():
  var sky=Sky.new();sky_mat=ProceduralSkyMaterial.new();sky.sky_material=sky_mat;env.sky=sky
  env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
  env.tonemap_mode=Environment.TONE_MAPPER_FILMIC
- env.tonemap_exposure=.95;env.tonemap_white=3.0
+ env.tonemap_exposure=1.0;env.tonemap_white=3.8
+ # Atmospheric perspective softens the horizon without expensive volumetrics.
+ env.fog_enabled=true;env.fog_density=.008;env.fog_sky_affect=.45
+ env.adjustment_enabled=true;env.adjustment_saturation=1.08;env.adjustment_contrast=1.07
  var we=WorldEnvironment.new();we.environment=env;add_child(we)
- sun=DirectionalLight3D.new();sun.rotation_degrees=Vector3(-27,42,0);sun.shadow_enabled=true;sun.shadow_blur=1.5;sun.directional_shadow_max_distance=65.0;add_child(sun)
+ sun=DirectionalLight3D.new();sun.rotation_degrees=Vector3(-23,42,0);sun.shadow_enabled=true;sun.shadow_blur=2.0;sun.directional_shadow_max_distance=65.0;add_child(sun)
  var probe=ReflectionProbe.new();probe.size=Vector3(W+.5,H+.5,D+.5);probe.position=Vector3(0,H/2,0);probe.interior=true;probe.box_projection=true;add_child(probe)
 func set_night(on: bool):
  night=on
- sky_mat.sky_top_color=Color("#101d38") if on else Color("#6098c6")
- sky_mat.sky_horizon_color=Color("#27354e") if on else Color("#d4dce2")
+ sky_mat.sky_top_color=Color("#111b30") if on else Color("#5389ba")
+ sky_mat.sky_horizon_color=Color("#33465b") if on else Color("#eadbc5")
  sky_mat.ground_bottom_color=Color("#141a22") if on else Color("#777d6a")
- sky_mat.ground_horizon_color=Color("#27354e") if on else Color("#a9aea0")
- env.ambient_light_color=Color("#bbc8dc") if on else Color("#e4e8f0")
- env.ambient_light_energy=.27 if on else .48
- sun.light_color=Color("#9db6eb") if on else Color("#fff0dc")
- sun.light_energy=.035 if on else 1.55
- for l in bulbs:l.light_energy=1.32 if on else .32
+ sky_mat.ground_horizon_color=Color("#33465b") if on else Color("#d4d0b5")
+ env.fog_light_color=Color("#33465b") if on else Color("#d8d8c5")
+ env.fog_density=.009 if on else .006
+ env.ambient_light_color=Color("#a7b6d3") if on else Color("#c4d8ed")
+ env.ambient_light_energy=.23 if on else .43
+ sun.light_color=Color("#9db6eb") if on else Color("#ffe1b5")
+ sun.light_energy=.035 if on else 1.42
+ for l in bulbs:l.light_energy=1.2 if on else .18
  window_fill.light_energy=.035 if on else .55
- work_light.light_energy=.85 if on else .26
+ work_light.light_energy=1.08 if on else .36
  porch_light.light_energy=1.55 if on else 0.0
  for l in street_lights:l.light_energy=1.1 if on else 0.0
  if is_instance_valid(status):status.text="11:20 PM" if on else "4:35 PM"
 func architecture():
- var slab=surface("concrete_floor",Color("#e1e7e8"),.65)
- var wall=surface("painted_plaster_wall",Color("#f3f4ef"),.65)
- var road=surface("asphalt_floor",Color("#97958e"),.5)
+ var slab=surface("concrete_floor",Color("#ece8e0"),.65)
+ var wall=surface("painted_plaster_wall",Color("#fff2df"),.65)
+ var road=surface("asphalt_floor",Color("#b4b2ab"),.5)
  var trim=paint(Color("#d7d4c9"))
  var dark=paint(Color("#3b413b"),.48,.15)
- var green=surface("grass_path_3",Color("#a8bd8b"),.52)
+ var green=surface("grass_path_3",Color.WHITE,.72)
  var wood=surface("wood_table",Color("#c5c2b6"),1.0)
  var steel=paint(Color("#5d645e"),.43,.3)
  var light=paint(Color("#f9ecd1"),.32);light.emission_enabled=true;light.emission=Color("#fff0ce");light.emission_energy_multiplier=1.5
@@ -162,7 +167,7 @@ func architecture():
  for z in [-1.60,1.28]:
   box_part("Fixture body",Vector3(0,H-.10,z),Vector3(2.05,.12,.18),dark)
   box_part("Diffuser",Vector3(0,H-.17,z),Vector3(1.96,.04,.14),light)
-  var l=OmniLight3D.new();l.position=Vector3(0,H-.25,z);l.omni_range=5.4;l.light_color=Color("#fff4e3");l.shadow_enabled=true;l.light_size=.23;l.shadow_blur=1.6;add_child(l);bulbs.append(l)
+  var l=OmniLight3D.new();l.position=Vector3(0,H-.25,z);l.omni_range=5.4;l.light_color=Color("#ffead3");l.shadow_enabled=true;l.light_size=.23;l.shadow_blur=1.6;add_child(l);bulbs.append(l)
  window_fill=OmniLight3D.new();window_fill.position=Vector3(W/2-.35,1.75,-.75);window_fill.omni_range=4.4;window_fill.light_color=Color("#c5dfff");add_child(window_fill)
  work_light=SpotLight3D.new();work_light.position=Vector3(-1.7,2.35,-D/2+.68);work_light.rotation_degrees=Vector3(-78,0,0);work_light.spot_range=3.1;work_light.spot_angle=50;work_light.light_color=Color("#fff1d9");work_light.shadow_enabled=true;work_light.shadow_blur=1.6;add_child(work_light)
  box_part("Task fixture",Vector3(-1.7,2.45,-D/2+.62),Vector3(1.34,.08,.14),dark)
@@ -171,7 +176,7 @@ func architecture():
  box_part("Side path",Vector3(W/2+.65,ROAD_Y-.04,0),Vector3(.95,.08,D+1.1),slab,true)
 # The workshop stays playable; the roof and exterior are an independent architectural layer.
 func garage_envelope():
- var siding=surface("white_planks_clean",Color("#d6d1bd"),.56)
+ var siding=surface("white_planks_clean",Color("#d4d9cb"),.56)
  var roof=surface("roof_slates_03",Color("#8c9190"),.65)
  var fascia=paint(Color("#deddd1"),.6)
  var flashing=paint(Color("#424c4d"),.6,.25)
