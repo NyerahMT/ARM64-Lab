@@ -31,3 +31,6 @@ GLB inspected: imported street root +1.8 m, road local Y=0, local Z=14.175–20.
 
 ## V0.5: art direction rather than content
 Review of all twelve V0.4 renders identified pale, widely separated grass clumps, inconsistent surface palette, harsh overhead illumination and an exposed horizon. Replaced grass blade geometry with shorter thinner blades distributed across wider tufts (384 near-field blades/m² vs 180); distance-dependent density, explicit linear-color shader palette matched to graded ground, restrained wind. Coordinated warm daylight/cool sky, softer shadows, warmer workshop surfaces and light atmospheric fog. No gameplay expansion. This is an art experiment, not approved visual quality. Compare the same twelve actual views before acceptance. Existing collision and grass validation gates remain intact.
+
+## V0.6: approved two-layer art direction
+See ART_DIRECTION.md. Matte world surfaces, simplified imported material response, lower grass geometry density; original industrial lathe visual study with chamfered castings, controls, ways, chuck, carriage and dimensioned bore comparison. Inspection camera and exact dimension state; comparison overlay exaggerates only difference. Sixteen rendered views. No working machining simulation yet.

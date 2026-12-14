@@ -16,8 +16,8 @@ void vertex() {
 void fragment() {
   // Explicit linear color palette, matched to the graded lawn base.
   float patch = 0.94 + 0.06 * sin(ground_pos.x * 0.9 + sin(ground_pos.y * 0.75));
-  vec3 root = vec3(0.038,0.073,0.021);
-  vec3 tip = vec3(0.115,0.195,0.053);
+  vec3 root = vec3(0.105,0.195,0.058);
+  vec3 tip = vec3(0.185,0.310,0.095);
   ALBEDO = mix(root,tip,smoothstep(0.0,1.0,blade_height)) * variation * patch;
   ROUGHNESS = 1.0;
 }

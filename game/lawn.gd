@@ -1,10 +1,10 @@
 extends Node3D
-# Each instance is six short curved/tapered blades, 18 triangles.
+# Each instance is four stylized curved/tapered blades, 12 triangles.
 # Chunking lets the renderer cull small regions and limits active geometry.
 const CHUNK=4.0
-const GRID=32
-const BLADES=6
-const TRIANGLES_PER_TUFT=18
+const GRID=16
+const BLADES=4
+const TRIANGLES_PER_TUFT=12
 var chunks:Array[MultiMeshInstance3D]=[]
 # Authoritative placement data: headless RenderingServer has no GPU buffer readback.
 var roots:Array[PackedVector3Array]=[]
@@ -20,8 +20,8 @@ func tuft_mesh()->ArrayMesh:
  for blade in range(BLADES):
   var angle=float(blade)*TAU/BLADES+rng.randf_range(-.32,.32)
   var along=Vector3(cos(angle),0,sin(angle));var across=Vector3(-sin(angle),0,cos(angle))
-  var h=rng.randf_range(.035,.072);var w=rng.randf_range(.006,.012)
-  var base=along*rng.randf_range(.012,.052)
+  var h=rng.randf_range(.055,.11);var w=rng.randf_range(.016,.028)
+  var base=along*rng.randf_range(.015,.065)
   var mid=base+along*.009+Vector3.UP*h*.55
   var tip=base+along*rng.randf_range(.014,.026)+Vector3.UP*h
   var root=Color.WHITE;var center=Color.WHITE;var top=Color.WHITE
@@ -75,9 +75,9 @@ func refresh(at:Vector3,force:bool=false):
  last=at;active_instances=0
  for tile in chunks:
   var d=Vector2(at.x-tile.position.x-CHUNK/2,at.z-tile.position.z-CHUNK/2).length()
-  # 64 tufts per square meter near, smoothly reduced as distance increases.
+  # 16 stylized tufts per square meter near, reduced at distance.
   # Keep the near-field dense but reduce the outer geometry budget.
-  var ratio=1.0 if d<6.5 else lerpf(1.0,.34,clampf((d-6.5)/6.0,0.0,1.0)) if d<12.5 else lerpf(.34,.065,clampf((d-12.5)/14.5,0.0,1.0)) if d<27.0 else 0.0
+  var ratio=1.0 if d<8.0 else lerpf(1.0,.15,clampf((d-8.0)/10.0,0.0,1.0)) if d<18.0 else 0.0
   var n=roundi(tile.multimesh.instance_count*ratio)
   tile.multimesh.visible_instance_count=n;tile.visible=n>0;active_instances+=n
 func validate()->bool:

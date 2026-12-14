@@ -4,6 +4,13 @@ const W=24.0*U.FOOT
 const D=22.0*U.FOOT
 const H=9.0*U.FOOT
 const Grass=preload("res://lawn.gd")
+const Machine=preload("res://machine_study.gd")
+var machine: Node3D
+var inspection=false
+var inspection_camera: Camera3D
+var work_button: Button
+var readout: Label
+var world_hud: Control
 const Walk=preload("res://walking.gd")
 const GROUND_Y=-.075
 const ROAD_Y=-.04
@@ -45,6 +52,7 @@ func _ready():
  architecture()
  property()
  props()
+ make_machine()
  controller()
  make_lawn()
  if not smoke:make_hud()
@@ -67,10 +75,37 @@ func tex(slug: String,key: String)->Texture2D:
   var path="res://assets/generated/"+slug+"/"+key+"."+ext
   if ResourceLoader.exists(path):return load(path)
  error_count+=1;push_error("Missing material "+slug+"/"+key);return null
+# Environmental materials are intentionally matte and color-led.
+# Only broad wood/siding/roof patterns survive; no photo-normal maps.
 func surface(slug: String,tint: Color,tile: float)->StandardMaterial3D:
- var m=paint(tint);m.albedo_texture=tex(slug,"color");m.normal_enabled=true;m.normal_texture=tex(slug,"normal");m.normal_scale=.25
- m.roughness_texture=tex(slug,"rough");m.roughness_texture_channel=BaseMaterial3D.TEXTURE_CHANNEL_RED
- m.uv1_triplanar=true;m.uv1_scale=Vector3.ONE*tile;return m
+ var palette={
+  "concrete_floor":Color("#a9adb1"),"painted_plaster_wall":Color("#dfd6c5"),
+  "asphalt_floor":Color("#515963"),"grass_path_3":Color("#6d944e"),
+  "wood_table":Color("#a37d51"),"white_planks_clean":Color("#a9c0af"),
+  "roof_slates_03":Color("#444e58")}
+ var m=paint(palette.get(slug,tint),.88)
+ if slug in ["wood_table","white_planks_clean","roof_slates_03"]:
+  m.albedo_texture=tex(slug,"color");m.uv1_triplanar=true;m.uv1_scale=Vector3.ONE*tile
+  m.albedo_color=Color("#dfdcd0") if slug!="roof_slates_03" else Color("#b2bfca")
+ return m
+# Imported models retain their authored geometry, atlas and material slots.
+# The matte world pass removes photo-normal/metallic response without losing windows.
+func stylize_import(root:Node3D,world:bool):
+ var shared={}
+ for node in root.find_children("*","MeshInstance3D",true,false):
+  if node.mesh==null:continue
+  for k in range(node.mesh.get_surface_count()):
+   var original=node.get_active_material(k)
+   if not original is StandardMaterial3D:continue
+   if not shared.has(original):
+    var m=original.duplicate() as StandardMaterial3D
+    m.normal_enabled=false;m.roughness_texture=null;m.metallic_texture=null
+    if m.transparency==BaseMaterial3D.TRANSPARENCY_DISABLED:
+     m.roughness=.83 if world else .56
+     m.metallic=0.0 if world else minf(m.metallic,.55)
+     m.albedo_color=m.albedo_color.lerp(Color.WHITE,.06)
+    shared[original]=m
+   node.set_surface_override_material(k,shared[original])
 func box_part(name_: String,p: Vector3,s: Vector3,m: Material,solid: bool=false)->MeshInstance3D:
  var n=MeshInstance3D.new();n.name=name_;var mesh=BoxMesh.new();mesh.size=s;n.mesh=mesh;n.material_override=m;add_child(n);n.position=p
  if solid:
@@ -81,25 +116,25 @@ func lighting():
  var sky=Sky.new();sky_mat=ProceduralSkyMaterial.new();sky.sky_material=sky_mat;env.sky=sky
  env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
  env.tonemap_mode=Environment.TONE_MAPPER_FILMIC
- env.tonemap_exposure=1.0;env.tonemap_white=3.8
+ env.tonemap_exposure=1.0;env.tonemap_white=3.0
  # Atmospheric perspective softens the horizon without expensive volumetrics.
  env.fog_enabled=true;env.fog_density=.008;env.fog_sky_affect=.45
- env.adjustment_enabled=true;env.adjustment_saturation=1.08;env.adjustment_contrast=1.07
+ env.adjustment_enabled=true;env.adjustment_saturation=1.16;env.adjustment_contrast=1.04
  var we=WorldEnvironment.new();we.environment=env;add_child(we)
- sun=DirectionalLight3D.new();sun.rotation_degrees=Vector3(-23,42,0);sun.shadow_enabled=true;sun.shadow_blur=2.0;sun.directional_shadow_max_distance=65.0;add_child(sun)
+ sun=DirectionalLight3D.new();sun.rotation_degrees=Vector3(-36,32,0);sun.shadow_enabled=true;sun.shadow_blur=2.0;sun.directional_shadow_max_distance=65.0;add_child(sun)
  var probe=ReflectionProbe.new();probe.size=Vector3(W+.5,H+.5,D+.5);probe.position=Vector3(0,H/2,0);probe.interior=true;probe.box_projection=true;add_child(probe)
 func set_night(on: bool):
  night=on
- sky_mat.sky_top_color=Color("#111b30") if on else Color("#5389ba")
- sky_mat.sky_horizon_color=Color("#33465b") if on else Color("#eadbc5")
+ sky_mat.sky_top_color=Color("#172a49") if on else Color("#6da7d6")
+ sky_mat.sky_horizon_color=Color("#34466b") if on else Color("#d5e5e9")
  sky_mat.ground_bottom_color=Color("#141a22") if on else Color("#777d6a")
  sky_mat.ground_horizon_color=Color("#33465b") if on else Color("#d4d0b5")
  env.fog_light_color=Color("#33465b") if on else Color("#d8d8c5")
  env.fog_density=.009 if on else .006
  env.ambient_light_color=Color("#a7b6d3") if on else Color("#c4d8ed")
- env.ambient_light_energy=.23 if on else .43
+ env.ambient_light_energy=.29 if on else .53
  sun.light_color=Color("#9db6eb") if on else Color("#ffe1b5")
- sun.light_energy=.035 if on else 1.42
+ sun.light_energy=.055 if on else 1.25
  for l in bulbs:l.light_energy=1.2 if on else .18
  window_fill.light_energy=.035 if on else .55
  work_light.light_energy=1.08 if on else .36
@@ -228,6 +263,7 @@ func place_scene(asset: String,p: Vector3,angle: float,collision: bool)->Node3D:
  if scene==null:error_count+=1;return null
  var pivot=Node3D.new();pivot.name=asset;property_root.add_child(pivot)
  var model=scene.instantiate() as Node3D;pivot.add_child(model)
+ stylize_import(model,true)
  var b=mesh_bounds(model,pivot)
  if b.size.x<1.0 or b.size.z<1.0 or b.size.y<1.0:error_count+=1;push_error("Invalid setting bounds "+asset);return null
  model.position-=Vector3(b.get_center().x,b.position.y,b.get_center().z)
@@ -295,6 +331,7 @@ func imported_prop(slug: String,p: Vector3,height: float,angle: float,solid: boo
  if packed==null:error_count+=1;return null
  var pivot=Node3D.new();pivot.name=slug;add_child(pivot)
  var model=packed.instantiate() as Node3D;pivot.add_child(model)
+ stylize_import(model,false)
  var b=mesh_bounds(model,pivot)
  if b.size.y<.00001:error_count+=1;push_error("Invalid bounds "+slug);return null
  var scale_factor=height/b.size.y
@@ -317,12 +354,32 @@ func props():
  imported_prop("bench_vice_01",bench.position+Vector3(-span,top,.08),U.inch(7.5),0,true)
  imported_prop("metal_tool_chest",bench.position+Vector3(span,top,-.08),U.inch(24),0,true)
  imported_prop("ratchet_wrench",bench.position+Vector3(0,top,.17),U.inch(1.0),20,false)
- imported_prop("tool_cart",Vector3(2.65,0,-.50),U.inch(35),-90,true)
+ imported_prop("tool_cart",Vector3(2.65,0,1.8),U.inch(35),-90,true)
  imported_prop("steel_frame_shelves_02",Vector3(-W/2+.50,0,.60),U.inch(76),90,true)
+func make_machine():
+ machine=Machine.new();machine.name="MachiningStudy";add_child(machine)
+ machine.position=Vector3(1.65,0,-D/2+.68)
+ machine.build()
+ # Simple static collider independent of the detailed visual mesh.
+ var body=StaticBody3D.new();machine.add_child(body)
+ var c=CollisionShape3D.new();var s=BoxShape3D.new();s.size=Vector3(2.35,1.55,.82);c.shape=s;c.position=Vector3(0,.775,0);body.add_child(c)
+func set_inspection(on:bool):
+ inspection=on;stick=Vector2.ZERO;move_id=-1;look_id=-1
+ if on:
+  inspection_camera.global_position=machine.global_position+Vector3(.28,1.82,1.68)
+  inspection_camera.look_at(machine.global_position+Vector3(-.12,1.16,0),Vector3.UP)
+  inspection_camera.make_current()
+ else:camera.make_current()
+ machine.set_preview(false)
+ if is_instance_valid(work_button):work_button.text="Leave work view" if on else "Inspect lathe"
+ if is_instance_valid(readout):
+  readout.visible=on
+  readout.text="LATHE / VISUAL STUDY    •    4.000 in stock bore"
 func controller():
  player=CharacterBody3D.new();player.floor_snap_length=U.inch(9);player.floor_constant_speed=true;player.safe_margin=.001;add_child(player);player.position=Vector3(1.5,.02,9.5)
  var col=CollisionShape3D.new();var shape=CapsuleShape3D.new();shape.radius=.24;shape.height=1.76;col.shape=shape;col.position.y=.88;player.add_child(col)
  camera=Camera3D.new();player.add_child(camera);camera.position.y=EYE;camera.fov=60;camera.near=.045;camera.far=120;camera.current=true
+ inspection_camera=Camera3D.new();add_child(inspection_camera);inspection_camera.fov=43;inspection_camera.near=.025
 func ui_style(c: Color,edge: Color=Color.TRANSPARENT)->StyleBoxFlat:
  var style=StyleBoxFlat.new();style.bg_color=c;style.set_corner_radius_all(9);style.set_border_width_all(1);style.border_color=edge
  style.content_margin_left=14;style.content_margin_right=14;style.content_margin_top=8;style.content_margin_bottom=8
@@ -340,9 +397,19 @@ func make_hud():
  credits.add_theme_stylebox_override("normal",ui_style(Color("#17201ede")));credits.add_theme_font_size_override("font_size",13)
  var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Ranch House and Suburban House Row by vinish.dev\nhttps://vinish.dev/free-3d-models/\nCC BY 4.0 — https://creativecommons.org/licenses/by/4.0/\nAdapted placement; tree instances reused.\nWorkshop models and textures: Poly Haven (CC0).";root.add_child(dialog)
  credits.pressed.connect(func():dialog.popup_centered(Vector2i(670,260)))
+ work_button=Button.new();root.add_child(work_button);work_button.text="Inspect lathe";work_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);work_button.offset_left=32;work_button.offset_right=222;work_button.offset_top=-66;work_button.offset_bottom=-20
+ work_button.add_theme_stylebox_override("normal",ui_style(Color("#243c37")));work_button.focus_mode=Control.FOCUS_NONE
+ work_button.pressed.connect(func():set_inspection(not inspection))
+ var preview=Button.new();root.add_child(preview);preview.text="Compare +.030 in";preview.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);preview.offset_left=240;preview.offset_right=425;preview.offset_top=-66;preview.offset_bottom=-20
+ preview.add_theme_stylebox_override("normal",ui_style(Color("#243c37")));preview.focus_mode=Control.FOCUS_NONE
+ preview.pressed.connect(func():
+  if not inspection:set_inspection(true)
+  machine.set_preview(not machine.overbore)
+  readout.text="BORE PREVIEW  /  4.030 in   •   .015 in per side" if machine.overbore else "BORE PREVIEW  /  4.000 in stock")
+ readout=Label.new();root.add_child(readout);readout.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE);readout.offset_left=300;readout.offset_right=-205;readout.offset_top=35;readout.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;readout.add_theme_font_size_override("font_size",17);readout.visible=false;readout.mouse_filter=Control.MOUSE_FILTER_IGNORE
  var aim=Label.new();root.add_child(aim);aim.text="·";aim.add_theme_font_size_override("font_size",24);aim.set_anchors_and_offsets_preset(Control.PRESET_CENTER);aim.offset_left=-4;aim.offset_top=-16;aim.modulate=Color(1,1,1,.72);aim.mouse_filter=Control.MOUSE_FILTER_IGNORE
 func _unhandled_input(e):
- if visual or smoke:return
+ if visual or smoke or inspection:return
  if e is InputEventKey and e.pressed and e.keycode==KEY_N:set_night(not night)
  if e is InputEventScreenTouch:
   if e.pressed:
@@ -374,6 +441,8 @@ func world_smoke():
  # Let Jolt register collision objects; verify the actual step controller.
  await get_tree().physics_frame
  await get_tree().physics_frame
+ if not machine.validate():
+  push_error("WORLD REGRESSION FAIL: machine study");get_tree().quit(1);return
  var result=await Walk.regression(self)
  if not result:
   push_error("WORLD REGRESSION FAIL: step controller");get_tree().quit(1);return
@@ -390,7 +459,7 @@ func world_smoke():
  print("SELF MADE SMOKE PASS: six imported props, two residential scenes, walkable grade, step and grass tests")
  get_tree().quit()
 func _physics_process(dt):
- if visual or smoke:return
+ if visual or smoke or inspection:return
  var v=stick+Vector2(float(Input.is_physical_key_pressed(KEY_D))-float(Input.is_physical_key_pressed(KEY_A)),float(Input.is_physical_key_pressed(KEY_S))-float(Input.is_physical_key_pressed(KEY_W)))
  var dir=Vector3(v.x,0,v.y).limit_length().rotated(Vector3.UP,yaw)
  player.velocity.x=move_toward(player.velocity.x,dir.x*2.4,dt*15);player.velocity.z=move_toward(player.velocity.z,dir.z*2.4,dt*15)
@@ -417,11 +486,14 @@ func capture(folder: String):
   push_error("WORLD REGRESSION FAIL: rendered grass");get_tree().quit(1);return
  for mode in [false,true]:
   set_night(mode)
-  for shot in [0,1,2,3,4,5]:
-   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0)]
-   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4)]
+  for shot in [0,1,2,3,4,5,6,7]:
+   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0),Vector3(1.9,.10,-.35),Vector3(1.9,.10,-.35)]
+   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4),Vector3(1.5,1.18,-2.67),Vector3(1.5,1.18,-2.67)]
    player.position=positions[shot];player.rotation=Vector3.ZERO;camera.rotation=Vector3.ZERO
    camera.look_at(targets[shot],Vector3.UP)
+   set_inspection(shot>=6)
+   if shot==7:
+    machine.set_preview(true);readout.text="BORE PREVIEW / 4.030 in • .015 in per side"
    lawn.refresh(player.position,true)
    if is_instance_valid(location_label):location_label.text="HOME  /  GARAGE" if shot<2 else "HOME  /  PROPERTY"
    for i in range(16):await get_tree().process_frame
