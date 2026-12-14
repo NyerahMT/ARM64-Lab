@@ -47,8 +47,6 @@ var optical_pair:PackedFloat32Array
 var optical_dirty:Rect2i=Rect2i()
 var optical_last:Rect2i=Rect2i()
 var optical_raw:PackedFloat32Array
-var optical_column:PackedFloat32Array
-var optical_cap:PackedFloat32Array
 func _init():
  reset()
 func reset():
@@ -60,7 +58,6 @@ func reset():
  optical_pair.resize(N*2);optical_pair.fill(0.0)
  optical_dirty=Rect2i(0,0,NX,NZ);optical_last=Rect2i()
  optical_raw.resize(N);optical_raw.fill(0.0)
- optical_column.resize(NZ);optical_cap.resize(NZ)
 func idx(x:int,z:int)->int:return z*NX+x
 func coarse_sample(data:PackedFloat32Array,x:int,z:int)->float:
  var u=float(x)/REFINE;var v=float(z)/REFINE
@@ -241,70 +238,19 @@ func surface_range()->Vector2:
  for q in height:
   low=minf(low,q);high=maxf(high,q)
  return Vector2(low,high)
-# Optical reconstruction is independent of physical height and collision.
-# First apply a unit-sum 2D filter to remove grid-scale corners. Then
-# fit a shallow capillary-equilibrium cross-section using the *measured*
-# positive area and first/second moments, not an invented bead width.
-# A partial blend keeps actual deposition, weave and start/end history.
+# Local, linear optical filtering. No cross-section fit: connected beads
+# are not one cap. Changing one pass must not reshape an entire column.
+# Kernel support is two samples in travel and one transverse sample.
 func mark_optical_dirty(changed:Rect2i):
  if not changed.has_area():return
- # The whole transverse profile is coupled, so dirty columns are full width.
- var left=maxi(0,changed.position.x-2)
- var right=mini(NX,changed.end.x+2)
- var padded=Rect2i(left,0,right-left,NZ)
+ var padded=Rect2i(changed.position-Vector2i(2,1),changed.size+Vector2i(4,2)).intersection(Rect2i(0,0,NX,NZ))
  optical_dirty=optical_dirty.merge(padded) if optical_dirty.has_area() else padded
 func optical_pending()->bool:
  return optical_dirty.has_area() or optical_last.has_area()
 func optical_prefilter(x:int,z:int)->float:
- # Separable 5-tap binomial along travel, gentle 3-tap across the bead.
- # Positive weights eliminate cell-scale ringing and round the front.
  var a=z*NX
  var x0=maxi(0,x-2);var x1=maxi(0,x-1);var x3=mini(NX-1,x+1);var x4=mini(NX-1,x+2)
  return (height[a+x0]+4.0*height[a+x1]+6.0*height[a+x]+4.0*height[a+x3]+height[a+x4])/16.0
-func reconstruct_optical_column(x:int):
- var area:float=0.0
- var moment:float=0.0
- var moment2:float=0.0
- var peak_value:float=0.0
- var runs:int=0
- var inside:bool=false
- # The column uses a separate scratch buffer; no sequential blur feedback.
- for z in range(NZ):
-  var h=.125*optical_raw[maxi(0,z-1)*NX+x]+.75*optical_raw[z*NX+x]+.125*optical_raw[mini(NZ-1,z+1)*NX+x]
-  optical_column[z]=h
-  var v=maxf(0.0,h)
-  area+=v;moment+=v*float(z);moment2+=v*float(z*z)
-  peak_value=maxf(peak_value,v)
-  var wet=v>.012
-  if wet and not inside:runs+=1
-  inside=wet
- # Do not fit two separate tracks, an autogenous crater, or noise.
- if area<.03 or runs!=1 or peak_value<.025:
-  for z in range(NZ):optical_height[z*NX+x]=optical_column[z]
-  return
- var center=moment/area
- var variance=maxf(0.0,moment2/area-center*center)
- # Parabolic shallow cap: variance = half_width^2 / 5.
- var radius=sqrt(5.0*variance)
- if radius<1.5 or center-radius<1.0 or center+radius>NZ-2:
-  for z in range(NZ):optical_height[z*NX+x]=optical_column[z]
-  return
- var cap_sum:float=0.0
- for z in range(NZ):
-  var q=(float(z)-center)/radius
-  optical_cap[z]=maxf(0.0,1.0-q*q)
-  cap_sum+=optical_cap[z]
- if cap_sum<.0001:
-  for z in range(NZ):optical_height[z*NX+x]=optical_column[z]
-  return
- # Both profiles have the same positive area. Retain every negative
- # displacement (undercut/crater) as a separate signed contribution.
- # More blending in the crown, smoothly reduced at very small deposits.
- var mix_factor=.55*smoothstep(.025,.15,peak_value)
- var scale=area/cap_sum
- for z in range(NZ):
-  var h=optical_column[z]
-  optical_height[z*NX+x]=minf(h,0.0)+lerpf(maxf(0.0,h),optical_cap[z]*scale,mix_factor)
 func optical_image(snap:bool=false)->Image:
  var changed=optical_dirty
  if snap:changed=Rect2i(0,0,NX,NZ)
@@ -316,11 +262,13 @@ func optical_image(snap:bool=false)->Image:
   for x in range(work.position.x,work.end.x):
    var i=z*NX+x
    optical_pair[i*2]=optical_height[i]
- for z in range(changed.position.y,changed.end.y):
+ # Include transverse filter inputs outside the dirty rect.
+ for z in range(maxi(0,changed.position.y-1),mini(NZ,changed.end.y+1)):
   for x in range(changed.position.x,changed.end.x):
    optical_raw[z*NX+x]=optical_prefilter(x,z)
- for x in range(changed.position.x,changed.end.x):
-  reconstruct_optical_column(x)
+ for z in range(changed.position.y,changed.end.y):
+  for x in range(changed.position.x,changed.end.x):
+   optical_height[z*NX+x]=.125*optical_raw[maxi(0,z-1)*NX+x]+.75*optical_raw[z*NX+x]+.125*optical_raw[mini(NZ-1,z+1)*NX+x]
  for z in range(work.position.y,work.end.y):
   for x in range(work.position.x,work.end.x):
    var i=z*NX+x
@@ -333,44 +281,46 @@ func optical_image(snap:bool=false)->Image:
  return im
 func validate_optical()->bool:
  var test=get_script().new()
- # Broad linear plane with a deliberately imposed alternating grid error.
  for z in range(10,59):
   for x in range(20,61):
    test.height[z*NX+x]=.2+.003*float(x-40)+.001*float(z-34)+(.025 if x%2==0 else -.025)
- var original:PackedFloat32Array=test.height.duplicate()
  for x in range(23,58):
-  var target=.2+.003*float(x-40)
-  if absf(test.optical_prefilter(x,34)-target)>.000001:return false
- # A separate flat-topped single bead has a known area and centroid.
+  if absf(test.optical_prefilter(x,34)-(.2+.003*float(x-40)))>.000001:return false
  test.reset()
- for z in range(29,40):
-  for x in range(20,61):
-   test.height[z*NX+x]=.40
- original=test.height.duplicate()
+ # Two connected beads with a saddle. Butter the left crown only.
+ # The old whole-column fit reshaped the untouched right crown.
+ for x in range(20,61):
+  for z in range(22,47):
+   var a=maxf(0.0,1.0-pow((float(z)-28.0)/7.0,2.0))*.55
+   var b=maxf(0.0,1.0-pow((float(z)-39.0)/8.0,2.0))*.80
+   test.height[z*NX+x]=a+b
+ var original:PackedFloat32Array=test.height.duplicate()
  var first:Image=test.optical_image(true)
  if first.get_format()!=Image.FORMAT_RGH or first.get_size()!=Vector2i(NX,NZ):return false
- var area_before:float=0.0
- var area_after:float=0.0
- var centroid:float=0.0
+ var raw_sum:float=0.0;var optical_sum:float=0.0
  for z in range(NZ):
-  area_before+=test.height[z*NX+40]
-  var px=first.get_pixel(40,z)
-  area_after+=px.g;centroid+=px.g*float(z)
-  if absf(px.r-px.g)>.001:return false
- if absf(area_before-area_after)>.006 or absf(centroid/area_after-34.0)>.005:return false
- if first.get_pixel(40,34).g<=first.get_pixel(40,30).g+.04:return false
- var before:float=first.get_pixel(40,34).g
- var neighbor_before:float=first.get_pixel(42,34).g
- test.height[34*NX+40]+=.08
- test.mark_optical_dirty(Rect2i(40,34,1,1))
+  raw_sum+=test.height[z*NX+40];optical_sum+=first.get_pixel(40,z).g
+ if absf(raw_sum-optical_sum)>.006:return false
+ for x in range(35,46):
+  for z in range(26,31):
+   test.height[z*NX+x]+=.30
+   original[z*NX+x]+=.30
+ test.mark_optical_dirty(Rect2i(35,26,11,5))
  var second:Image=test.optical_image()
- if absf(second.get_pixel(40,34).r-before)>.001 or second.get_pixel(40,34).g<=before:return false
- if absf(second.get_pixel(42,34).r-neighbor_before)>.001 or absf(second.get_pixel(42,34).g-neighbor_before)<.0005:return false
+ if second.get_pixel(40,28).g<=first.get_pixel(40,28).g+.25:return false
+ for x in range(20,61):
+  for z in range(32,NZ):
+   if first.get_pixel(x,z).g!=second.get_pixel(x,z).g:return false
+ if absf(second.get_pixel(40,28).r-first.get_pixel(40,28).g)>.001:return false
  var third:Image=test.optical_image()
- if absf(third.get_pixel(40,34).r-third.get_pixel(40,34).g)>.001:return false
- original[34*NX+40]+=.08
+ if third.get_pixel(40,28).r!=third.get_pixel(40,28).g:return false
  if original!=test.height:return false
- print("WELD OPTICAL PASS 2D anti-grid filter, volume-matched crown, centroid, dirty halo, temporal pairs and unchanged physics")
+ # Full reconstruction must also leave the untouched connected bead alone.
+ var rebuilt:Image=test.optical_image(true)
+ for z in range(32,NZ):
+  if rebuilt.get_pixel(40,z).g!=first.get_pixel(40,z).g:return false
+ print("WELD OPTICAL PASS local anti-grid filter, signed area, temporal pairs and unchanged physics")
+ print("WELD BUTTER PASS connected neighboring crown unchanged after local deposition and full rebuild")
  return true
 func image()->Image:
  # Native conversion/upload avoids per-texel scripting; signed mm values.

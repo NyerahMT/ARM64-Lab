@@ -51,6 +51,15 @@ var review:Control
 var editor:Dictionary={}
 var overrides:Dictionary={}
 var meters:Dictionary={}
+var program_meters:Dictionary={}
+var live_values:Dictionary={}
+var live_detail_base:Label
+var live_status:Label
+var travel_controls:Array[Button]=[]
+var edit_button:Button
+var setup_button:Button
+var weld_button:Button
+var home_button:Button
 var settings:Dictionary={}
 var saved:Dictionary={}
 var program_name:LineEdit
@@ -260,10 +269,10 @@ func build_home():
  txt(v,"MECHANIZED GTAW",21,Color("#c8cbca"))
  txt(v,"Select an operating mode. The arc remains off until START.",17)
  var r=row(v)
- key(r,"WELD SETUP",func():open_setup(),Color("#44484a"),42)
- key(r,"PROGRAMS",func():open_setup(),Color("#44484a"),42)
+ key(r,"WELD",func():arm_program(),Color("#44484a"),42)
+ key(r,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),42)
  r=row(v)
- key(r,"MANUAL CONTROL",func():enter_manual(),Color("#44484a"),42)
+ key(r,"SETUP / JOG",func():enter_manual(),Color("#44484a"),42)
  key(r,"LAST RESULT",func():show_review(),Color("#44484a"),42)
  txt(v,"304L stainless  •  Bead on plate  •  0.035 in filler",17)
  txt(v,"Program setup, live control and review use the same physical simulation.",14,Color("#a5b6c6"))
@@ -380,17 +389,19 @@ func build_setup():
  setup_notice=txt(v,"0.035 in (0.889 mm) filler • units shown explicitly",14,Color("#afc1d0"))
  r=row(v)
  key(r,"LOAD TO CONTROLLER",func():arm_program(),Color("#44484a"),42)
- key(r,"CANCEL",func():go_home())
+ key(r,"CANCEL",func():show_page("LIVE"))
  refresh_program_picker()
 
 func build_live():
  live=page()
- var top=stack(region(live,0,0,1,.15))
+ var top=stack(region(live,0,0,1,.19))
  var h=row(top)
  txt(h,"SELF MADE  /  OPERATOR",14,Color("#c8cbca"))
  machine_state=txt(h,"READY",14,Color("#d9e5ef"));machine_state.size_flags_horizontal=Control.SIZE_EXPAND_FILL
- key(h,"HOME",func():go_home(),Color("#44484a"),28)
- key(h,"PROGRAM",func():open_setup(),Color("#44484a"),24)
+ home_button=key(h,"HOME",func():go_home(),Color("#44484a"),24)
+ weld_button=key(h,"WELD",func():arm_program(),Color("#44484a"),24)
+ edit_button=key(h,"EDIT",func():open_setup(),Color("#44484a"),24)
+ setup_button=key(h,"SETUP",func():enter_manual(),Color("#44484a"),24)
  key(h,"METERS",func():monitor_panel.visible=not monitor_panel.visible,Color("#44484a"),24)
  var strip=row(top)
  for c in CHANNELS:
@@ -398,13 +409,17 @@ func build_live():
   p.add_theme_stylebox_override("panel",style(Color("#34383a"),Color("#777b7d"),2))
   var v=stack(p);v.add_theme_constant_override("separation",1)
   var channel:String=c[0]
-  key(v,c[1]+" "+c[2],func():open_override(channel),Color("#44484a"),20)
-  meters[c[0]]=txt(v,"—",12)
+  key(v,c[1]+"  "+c[2],func():open_override(channel),Color("#44484a"),20)
+  var read=PanelContainer.new();v.add_child(read)
+  read.add_theme_stylebox_override("panel",style(Color("#e0e3de"),Color("#777b7d"),2))
+  meters[c[0]]=txt(read,"—",18,Color("#202623"))
+  meters[c[0]].horizontal_alignment=HORIZONTAL_ALIGNMENT_RIGHT
+  program_meters[c[0]]=txt(v,"PGM —  OVR —",10,Color("#d2d6d3"))
   # Keep actual setpoint editors in a single on-demand panel.
   overrides[c[0]]=number(v,c[3],c[4],c[5],settings[c[0]])
   overrides[c[0]].visible=false
   overrides[c[0]].value_changed.connect(func(value:float):set_parameter(channel,value))
- var left=stack(region(live,0,.155,.15,.74))
+ var left=stack(region(live,0,.195,.14,.70))
  txt(left,"WELD SEQUENCE",14,Color("#c8cbca"))
  var r=row(left)
  start_button=key(r,"START",func():start_run(),Color("#31583e"),32)
@@ -414,8 +429,13 @@ func build_live():
  avc_button=key(left,"AVC",func():toggle_avc())
  osc_button=key(left,"OSCILLATION",func():toggle_osc())
  filler_button=key(left,"FILLER",func():toggle_filler())
- txt(left,"MANUAL POSITION",13,Color("#c8cbca"))
- var sticks=row(left)
+ txt(left,"SEQUENCE / STATUS",11,Color("#c8cbca"))
+ live_status=txt(left,"READY",13);live_status.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+ key(left,"RETURN TRAVEL",func():return_start(),Color("#44484a"),24)
+ key(left,"NEW PLATE",func():request_new_plate(),Color("#44484a"),24)
+ var pendant=stack(region(live,.82,.195,.18,.70))
+ txt(pendant,"POSITION CONTROL",12,Color("#c8cbca"))
+ var sticks=row(pendant)
  var torch_group=stack(sticks);torch_group.size_flags_horizontal=Control.SIZE_EXPAND_FILL
  txt(torch_group,"TORCH X/Y",11)
  torch_knob=AxisKnob.new();torch_group.add_child(torch_knob)
@@ -424,28 +444,28 @@ func build_live():
  txt(wire_group,"WIRE X/Y",11)
  wire_knob=AxisKnob.new();wire_group.add_child(wire_knob)
  wire_position_label=txt(wire_group,"X 0.0  Y 0.0",10)
- r=row(left)
- key(r,"TRAVEL −",func():manual_axis="TRAVEL";jog_axis(-1),Color("#44484a"),24)
- key(r,"TRAVEL +",func():manual_axis="TRAVEL";jog_axis(1),Color("#44484a"),24)
- r=row(left)
- key(r,"WIRE IN",func():manual_axis="FILLER FEED";jog_axis(1),Color("#44484a"),24)
- key(r,"WIRE OUT",func():manual_axis="FILLER FEED";jog_axis(-1),Color("#44484a"),24)
- key(left,"RETURN X",func():return_start())
- key(left,"NEW PLATE",func():request_new_plate())
- monitor_panel=region(live,.805,.155,.195,.74)
+ txt(pendant,"TRAVEL",11)
+ r=row(pendant)
+ travel_controls.append(key(r,"−",func():manual_axis="TRAVEL";jog_axis(-1),Color("#44484a"),28))
+ travel_controls.append(key(r,"+",func():manual_axis="TRAVEL";jog_axis(1),Color("#44484a"),28))
+ txt(pendant,"WIRE MOTOR",11)
+ r=row(pendant)
+ key(r,"IN",func():manual_axis="FILLER FEED";jog_axis(1),Color("#44484a"),28)
+ key(r,"OUT",func():manual_axis="FILLER FEED";jog_axis(-1),Color("#44484a"),28)
+ r=row(pendant)
+ key(r,"VIEW",func():cycle_view(),Color("#44484a"),24)
+ key(r,"THERMAL",func():toggle_thermal(),Color("#44484a"),24)
+ r=row(pendant);txt(r,"SHADE",11);shade=number(r,0,6,1,0)
+ shade.value_changed.connect(func(v:float):lab.shade_level=int(v))
+ key(pendant,"QUALITY / ECO",func():
+  if not test_mode:lab.set_eco(not lab.eco_mode),Color("#44484a"),24)
+ monitor_panel=region(live,.59,.195,.23,.70)
  var right=stack(monitor_panel)
  monitor_panel.visible=false
  txt(right,"PROCESS MONITOR",14,Color("#c8cbca"))
  readout=txt(right,"",14);readout.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
  txt(right,"TREND  A / V / IPM",13)
  graph=Trend.new();right.add_child(graph);graph.custom_minimum_size.y=70;graph.size_flags_vertical=Control.SIZE_EXPAND_FILL
- r=row(right)
- key(r,"VIEW",func():cycle_view())
- key(r,"THERMAL",func():toggle_thermal())
- key(right,"QUALITY / ECO",func():
-  if not test_mode:lab.set_eco(not lab.eco_mode))
- r=row(right);txt(r,"SHADE",13);shade=number(r,0,6,1,0)
- shade.value_changed.connect(func(v:float):lab.shade_level=int(v))
  var bottom=stack(region(live,0,.90,1,.10))
  r=row(bottom)
  txt(r,"EVENT LOG",13,Color("#c8cbca"))
@@ -453,25 +473,41 @@ func build_live():
  key(r,"SOUND",func():lab.audio_muted=not lab.audio_muted,Color("#44484a"),26)
  key(r,"REVIEW",func():show_review(),Color("#44484a"),26)
  log_view=txt(bottom,"",11,Color("#b9c9d7"))
- live_details=region(live,.68,.155,.32,.22)
+ live_details=region(live,.46,.195,.35,.32)
  var detail=stack(live_details)
  var dh=row(detail)
  live_detail_title=txt(dh,"OVERRIDE",14);live_detail_title.size_flags_horizontal=Control.SIZE_EXPAND_FILL
  key(dh,"CLOSE",func():live_details.visible=false)
- live_detail_spin=number(detail,0,250,.1,0)
+ live_detail_base=txt(detail,"PROGRAM —  /  OVERRIDE —",13)
+ var adjust=row(detail)
+ key(adjust,"−",func():
+  if not live_channel.is_empty():live_detail_spin.value-=live_detail_spin.step)
+ live_detail_spin=number(adjust,0,250,.1,0)
+ key(adjust,"+",func():
+  if not live_channel.is_empty():live_detail_spin.value+=live_detail_spin.step)
+ key(detail,"RESET TO PROGRAM",func():
+  if not live_channel.is_empty():live_detail_spin.value=float(settings[live_channel]))
  live_detail_spin.value_changed.connect(func(value:float):
   if live_channel.is_empty():return
   overrides[live_channel].set_value_no_signal(value)
-  set_parameter(live_channel,value))
+  set_parameter(live_channel,value)
+  refresh_override_label())
  live_details.visible=false
+
+func refresh_override_label():
+ if live_channel.is_empty():return
+ var base_value:float=float(settings[live_channel])
+ var value:float=float(live_values.get(live_channel,base_value))
+ live_detail_base.text="PROGRAM %.2f   /   OVERRIDE %+.2f"%[base_value,value-base_value]
 
 func open_override(channel:String):
  live_channel=""
  var c=spec(channel)
  live_detail_title.text=str(c[0])+"  ("+str(c[1])+")"
  live_detail_spin.min_value=c[2];live_detail_spin.max_value=c[3];live_detail_spin.step=c[4]
- live_detail_spin.set_value_no_signal(settings[channel])
+ live_detail_spin.set_value_no_signal(live_values.get(channel,settings[channel]))
  live_channel=channel
+ refresh_override_label()
  live_details.visible=true
 
 func build_review():
@@ -521,11 +557,13 @@ func halt():
  lab.solver.wire_actual_feed=0.0;lab.jog_direction=0
 
 func go_home():
+ if lab.solver.heat_on:event_log("STOP weld before leaving WELD mode");return
  halt();lab.paused=true
  if stage=="WELD" or stage=="PREHEAT" or stage=="HOLD":stage="STOPPED"
  show_page("HOME")
 
 func open_setup():
+ if lab.solver.heat_on:event_log("STOP weld before entering EDIT");return
  halt();lab.paused=true
  if stage=="WELD" or stage=="PREHEAT" or stage=="HOLD":stage="STOPPED"
  for k in editor:
@@ -543,6 +581,7 @@ func read_editor():
  if active_program.is_empty():active_program="Untitled weld"
 
 func apply_program():
+ live_values.clear()
  for c in CHANNELS:
   var k:String=c[0]
   set_parameter(k,float(settings[k]))
@@ -553,6 +592,7 @@ func apply_program():
  lab.solver.filler_supply_mm=settings["supply"]
 
 func arm_program():
+ if lab.solver.heat_on:return
  if mode=="SETUP":read_editor()
  halt();apply_program()
  lab.paused=true;lab.accum=0.0;lab.state_dirty=true
@@ -561,12 +601,13 @@ func arm_program():
  show_page("LIVE");event_log("Program loaded: "+active_program)
 
 func enter_manual():
+ if lab.solver.heat_on:return
  halt();lab.paused=false;stage="E-STOP" if emergency else "MANUAL"
  show_page("LIVE");event_log("Manual control / arc disabled")
 
 func start_run():
- if emergency or stage=="WELD" or stage=="PREHEAT" or stage=="HOLD":return
- apply_program()
+ if emergency or stage=="WELD" or stage=="PREHEAT" or stage=="HOLD" or stage=="COOLING" or stage=="MANUAL":return
+ if live_values.is_empty():apply_program()
  if not lab.solver.begin_pass(float(settings["length"])):
   event_log("Reposition travel before START");return
  lab.paused=false;lab.accum=0.0;lab.state_dirty=true
@@ -611,13 +652,13 @@ func toggle_hold():
 
 func toggle_avc():
  lab.solver.avc_enabled=not lab.solver.avc_enabled;lab.solver.avc_velocity=0.0
- settings["avc"]=lab.solver.avc_enabled;event_log("AVC "+("on" if settings["avc"] else "off"))
+ event_log("AVC "+("on" if lab.solver.avc_enabled else "off"))
 func toggle_osc():
- lab.solver.weave_enabled=not lab.solver.weave_enabled;settings["osc"]=lab.solver.weave_enabled
- event_log("Oscillation "+("on" if settings["osc"] else "off"))
+ lab.solver.weave_enabled=not lab.solver.weave_enabled
+ event_log("Oscillation "+("on" if lab.solver.weave_enabled else "off"))
 func toggle_filler():
- lab.solver.filler=not lab.solver.filler;settings["filler"]=lab.solver.filler
- event_log("Filler "+("on" if settings["filler"] else "off"))
+ lab.solver.filler=not lab.solver.filler
+ event_log("Filler "+("on" if lab.solver.filler else "off"))
 
 func jog_axis(direction:int):
  if emergency:return
@@ -644,7 +685,7 @@ func jog_axis(direction:int):
   lab.state_dirty=true
 
 func set_parameter(channel:String,value:float):
- settings[channel]=value
+ live_values[channel]=value
  var s=lab.solver
  match channel:
   "current":s.current=value
@@ -664,7 +705,7 @@ func toggle_thermal():
  if lab.surface_mat!=null:lab.surface_mat.set_shader_parameter("thermal_view",lab.thermal)
 
 func show_review():
- if stage in ["PREHEAT","WELD","HOLD"]:stop_run()
+ if lab.solver.heat_on:event_log("STOP weld before review");return
  halt();lab.paused=true
  var s=lab.solver
  review_text.text="Program: %s\nTravel: %.2f in   |   Filler deposited: %.2f mm³\nPeak currently: %.0f K   |   Spilled filler: %.2f mm³\nVolume balance: %.4f mm³\nResult is simulated, not a weld qualification."%[active_program,(s.torch_x-Solver.START)/25.4,s.deposited,s.max_temp,s.rod_spilled,absf(s.volume()-s.deposited)]
@@ -680,21 +721,30 @@ func tick(dt:float):
   stock_alarm=true;event_log("FILLER STOCK EMPTY / supply exhausted")
  meter_clock+=dt
  if meter_clock<.15:return
+ var meter_dt=meter_clock
  meter_clock=0.0
  machine_state.text=stage+"  |  P"+str(s.pass_count)+"  |  "+active_program+("  |  FILLER EMPTY" if stock_alarm else "")
- meters["current"].text="Actual %.0f"%(s.current if s.heat_on else 0.0)
- meters["voltage"].text="Actual %.1f"%(s.voltage if s.heat_on else 0.0)
- meters["travel"].text="Actual %.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.pass_time()>s.preheat_seconds else 0.0)
- meters["feed"].text="%.1f / %.1f"%[s.wire_actual_feed*60.0/25.4,s.wire_feed*60.0/25.4]
+ meters["current"].text="%.0f"%(s.current if s.heat_on else 0.0)
+ meters["voltage"].text="%.1f"%(s.voltage if s.heat_on else 0.0)
+ meters["travel"].text="%.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.pass_time()>s.preheat_seconds else 0.0)
+ meters["feed"].text="%.1f"%(s.wire_actual_feed*60.0/25.4)
  if stage in ["WELD","HOLD"] and s.filler and s.wire_feed>0.0 and s.wire_actual_feed<.1:
-  feed_stall_time+=dt
+  feed_stall_time+=meter_dt
   if feed_stall_time>=1.0 and not feed_stall_logged:
    feed_stall_logged=true;event_log("FILLER STALLED / "+s.rod_state)
  else:
   feed_stall_time=0.0
   if feed_stall_logged:event_log("Filler movement restored");feed_stall_logged=false
- meters["width"].text="Set %.1f"%s.weave_width
- meters["osc_speed"].text="Set %.1f"%s.weave_speed
+ meters["width"].text="CMD %.1f"%s.weave_width
+ meters["osc_speed"].text="CMD %.1f"%s.weave_speed
+ for c in CHANNELS:
+  var k:String=c[0]
+  var base_value:float=float(settings[k])
+  var override_value:float=float(live_values.get(k,base_value))-base_value
+  program_meters[k].text="PGM %.1f  OVR %+.1f"%[base_value,override_value]
+ live_status.text=stage+"\n"+("ARC ON" if s.heat_on else "ARC OFF")+"  /  "+("AVC OVERRIDE" if s.avc_manual_override else ("AVC AUTO" if s.avc_enabled else "AVC OFF"))
+ live_status.add_theme_color_override("font_color",Color("#ef9a94") if emergency else (Color("#a5d7b1") if s.heat_on else Color("#d2d6d3")))
+ home_button.disabled=s.heat_on;edit_button.disabled=s.heat_on;setup_button.disabled=s.heat_on;weld_button.disabled=s.heat_on
  avc_button.text="AVC: MANUAL Y" if s.avc_manual_override else ("AVC: "+("ON" if s.avc_enabled else "OFF"))
  torch_position_label.text="%+.1f / %+.1f"%[s.cross_center,s.avc_offset]
  wire_position_label.text="%+.1f / %+.1f"%[s.rod_x,s.rod_height]
@@ -702,10 +752,10 @@ func tick(dt:float):
  filler_button.text="FILLER: "+("ON" if s.filler else "OFF")
  hold_button.text="RESUME TRAVEL" if s.travel_hold else "TRAVEL HOLD"
  estop_button.text="RESET E-STOP" if emergency else "E-STOP"
- start_button.disabled=emergency or stage in ["PREHEAT","WELD","HOLD","COOLING"]
+ start_button.disabled=emergency or stage in ["PREHEAT","WELD","HOLD","COOLING","MANUAL"]
  stop_button.disabled=emergency or stage not in ["PREHEAT","WELD","HOLD"]
  readout.text="Gap %.2f mm  |  Z %+.2f\nTravel %.2f in  |  %.0f Hz\nPool %.2f mm  |  %.0f K\nFiller .035 in  |  %s\nNozzle X %+.1f  Z %+.1f\nDeposit %.2f mm³\nStock %.0f mm\nFed %.1f mm / %.2f mm³/s\nCross %+.1f mm"%[s.arc_gap,s.avc_offset,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width,s.max_temp,s.rod_state,s.rod_x,s.rod_height,s.deposited,s.rod_supply_available(),s.wire_motor_mm,s.wire_transfer_rate,s.cross_center]
- trace_clock+=dt
+ trace_clock+=meter_dt
  if trace_clock>=.20:
   trace_clock=0.0
   graph.add_sample(Vector3(s.current/250.0 if s.heat_on else 0.0,s.voltage/16.0 if s.heat_on else 0.0,s.speed_ipm()/20.0 if stage=="WELD" else 0.0))
@@ -765,7 +815,10 @@ func validate_controls()->bool:
  start_run()
  if stage!="PREHEAT" or not lab.solver.heat_on or absf(lab.solver.preheat_seconds-.8)>.001:return false
  set_parameter("current",155.0)
- if lab.solver.current!=155.0:return false
+ if lab.solver.current!=155.0 or settings["current"]!=145.0 or live_values["current"]!=155.0:return false
+ open_setup()
+ if mode!="LIVE" or not lab.solver.heat_on:return false
+ print("WELD CONTROLLER PASS program values isolated from live overrides; edit cannot interrupt an active weld")
  toggle_emergency();start_run()
  if not emergency or lab.solver.heat_on:return false
  toggle_emergency();enter_manual();manual_axis="FILLER X";jog_axis(1)
