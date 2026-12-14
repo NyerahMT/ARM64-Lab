@@ -34,6 +34,8 @@ var imported=0
 var solver=Solver.new()
 var field:ImageTexture
 var height_field:ImageTexture
+var freeze_field:ImageTexture
+var freeze_uploaded:int=-1
 var balance_timer:float=0.0
 var measured_balance:float=0.0
 var surface_mat:ShaderMaterial
@@ -184,6 +186,23 @@ func make_thermal_lut()->ImageTexture:
   im.set_pixel(i,0,Color(maxf(rgb.x,0.0),maxf(rgb.y,0.0),maxf(rgb.z,0.0),1.0))
  im.convert(Image.FORMAT_RGBAH)
  return ImageTexture.create_from_image(im)
+# Bake a tile of anisotropic cellular-scale optical relief once, with
+# wrapped finite differences and mipmaps. This does not displace the mesh.
+# It is a nominal finish model, not a measured 304L metallograph.
+func make_weld_grain()->ImageTexture:
+ var noise=FastNoiseLite.new()
+ noise.seed=304;noise.noise_type=FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+ noise.frequency=.075;noise.fractal_octaves=3
+ var src=noise.get_seamless_image(128,128)
+ var im=Image.create_empty(128,128,false,Image.FORMAT_RGBA8)
+ for y in range(128):
+  for x in range(128):
+   var h=src.get_pixel(x,y).r
+   var dx=(src.get_pixel((x+1)%128,y).r-src.get_pixel((x+127)%128,y).r)*2.0
+   var dy=(src.get_pixel(x,(y+1)%128).r-src.get_pixel(x,(y+127)%128).r)*2.0
+   im.set_pixel(x,y,Color(clampf(.5+dx*.5,0.0,1.0),clampf(.5+dy*.5,0.0,1.0),h,1.0))
+ im.generate_mipmaps()
+ return ImageTexture.create_from_image(im)
 func build_plate():
  var steel=paint(Color("#666c70"),.38,.72)
  var width=.3048;var depth=.2032;var thickness=.0254
@@ -211,8 +230,12 @@ func build_plate():
  var n=MeshInstance3D.new();n.name="Continuous plate and weld surface";n.mesh=mesh;add_child(n);n.position=ORIGIN
  field=ImageTexture.create_from_image(solver.image())
  height_field=ImageTexture.create_from_image(solver.surface.image())
+ freeze_field=ImageTexture.create_from_image(solver.freeze_image())
+ freeze_uploaded=solver.freeze_revision
  surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);surface_mat.set_shader_parameter("grid_size",Vector2(Solver.NX,Solver.NZ));surface_mat.set_shader_parameter("physical_size",Vector2(length,strip));n.material_override=surface_mat
  surface_mat.set_shader_parameter("surface_height",height_field)
+ surface_mat.set_shader_parameter("freeze_field",freeze_field)
+ surface_mat.set_shader_parameter("weld_grain",make_weld_grain())
  var thermal_texture=make_thermal_lut()
  rod_lut=thermal_texture.get_image()
  surface_mat.set_shader_parameter("thermal_lut",thermal_texture)
@@ -415,6 +438,9 @@ func update_visuals():
  if state_dirty or visual:
   field.update(solver.image())
   height_field.update(solver.surface.image())
+  if freeze_uploaded!=solver.freeze_revision:
+   freeze_field.update(solver.freeze_image())
+   freeze_uploaded=solver.freeze_revision
   state_dirty=false
  var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,solver.avc_offset*.001,solver.torch_z*.001)
  torch.position=p

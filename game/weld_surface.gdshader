@@ -2,6 +2,8 @@ shader_type spatial;
 render_mode cull_disabled;
 uniform sampler2D field : filter_linear, repeat_disable;
 uniform sampler2D surface_height : filter_linear, repeat_disable;
+uniform sampler2D freeze_field : filter_linear, repeat_disable;
+uniform sampler2D weld_grain : filter_linear_mipmap_anisotropic, repeat_enable;
 uniform vec2 fine_grid_size=vec2(401.0,69.0);
 uniform sampler2D thermal_lut : filter_linear, repeat_disable;
 uniform vec2 grid_size = vec2(201.0,35.0);
@@ -87,14 +89,38 @@ void fragment(){
  float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),frozen_finish,bead);
  ROUGHNESS=mix(solid_rough,.11,melt)+front*.025;
  SPECULAR=.5;
- // Apply authored normal only to the solid plate; never bake ripple shapes.
+ // The frozen material has its own optical relief; do not reuse the
+ // brushed plate normal on the bead. Freeze-time contours determine the
+ // local front direction. The microstructure is a nominal texture,
+ // not a resolved metallurgical simulation or stamped weld geometry.
  vec3 detail=texture(steel_normal,material_uv).rgb*2.0-1.0;
  vec3 tangent=normalize((VIEW_MATRIX*vec4(1.0,0.0,0.0,0.0)).xyz);
  vec3 bitangent=normalize((VIEW_MATRIX*vec4(0.0,0.0,1.0,0.0)).xyz);
  if(!thermal_view){
-  // Mipmapped microtexture, not a stamped ripple or displaced crown.
-  vec3 weld_detail=texture(steel_normal,plate_pos/.018).rgb*2.0-1.0;
-  vec2 micro=mix(detail.xy*.18,weld_detail.xy*mix(.025,.10,state.r),bead);
+  vec2 micro=detail.xy*.18*(1.0-bead);
+  float frozen_mask=bead*(1.0-melt)*melted;
+  if(frozen_mask>.015){
+   vec2 step_uv=1.0/grid_size;
+   vec2 fuv=clamp(field_uv,vec2(0.0),vec2(1.0));
+   float fc=texture(freeze_field,fuv).r;
+   float fx0=texture(freeze_field,fuv-vec2(step_uv.x,0.0)).r;
+   float fx1=texture(freeze_field,fuv+vec2(step_uv.x,0.0)).r;
+   float fz0=texture(freeze_field,fuv-vec2(0.0,step_uv.y)).r;
+   float fz1=texture(freeze_field,fuv+vec2(0.0,step_uv.y)).r;
+   if(fx0<=0.0){fx0=fc;} if(fx1<=0.0){fx1=fc;}
+   if(fz0<=0.0){fz0=fc;} if(fz1<=0.0){fz1=fc;}
+   vec2 grad=vec2(fx1-fx0,fz1-fz0);
+   vec2 growth=length(grad)>.005?normalize(grad):vec2(1.0,0.0);
+   vec2 across=vec2(-growth.y,growth.x);
+   // Elongation along the heat-flow/solidification direction.
+   vec2 grain_uv=vec2(dot(plate_pos,growth)/.0032,dot(plate_pos,across)/.0015);
+   vec3 grain=texture(weld_grain,grain_uv).rgb;
+   vec2 relief=(grain.rg*2.0-1.0);
+   micro+=(growth*relief.x*.16+across*relief.y*.32)*frozen_mask;
+   float variation=(grain.b-.5)*2.0;
+   ROUGHNESS=clamp(ROUGHNESS+variation*.14*frozen_mask,.12,.65);
+   ALBEDO*=1.0+variation*.085*frozen_mask;
+  }
   NORMAL=normalize(NORMAL+(tangent*micro.x+bitangent*micro.y)*(1.0-melt));
  }
  // Restrained thermal radiance; no opaque brown/orange liquid paint.

@@ -44,6 +44,8 @@ var temp:PackedFloat32Array
 var liquid:PackedFloat32Array
 var peak:PackedFloat32Array
 var freeze_rate:PackedFloat32Array
+var freeze_time:PackedFloat32Array
+var freeze_revision:int=0
 var surface=Fine.new()
 var elapsed:float=0
 var torch_x:float=START
@@ -71,7 +73,9 @@ var wire_net_fed:float=0.0
 var wire_in_contact:bool=false
 var wire_actual_feed:float=0.0
 # Finite straight filler stock; axial extension is independent of its holder.
-const ROD_STOCK_MM:float=330.0
+const ROD_STOCK_MM:float=330.0 # available as straight-rod program setting
+const DEFAULT_SUPPLY_MM:float=10000.0 # mechanized feeder reserve, finite
+var filler_supply_mm:float=DEFAULT_SUPPLY_MM
 const ROD_K:float=25.0 # nominal hot stainless thermal conductivity W/m/K
 const ROD_HEAT_LENGTH_MM:float=1.0
 var rod_height:float=0.0
@@ -129,8 +133,8 @@ func column_cold(x:int)->bool:
 func _init():
  reset()
 func reset():
- surface.reset()
- for a in ["enthalpy","temp","liquid","peak","freeze_rate"]:
+ surface.reset();freeze_revision+=1
+ for a in ["enthalpy","temp","liquid","peak","freeze_rate","freeze_time"]:
   var arr=PackedFloat32Array();arr.resize(N)
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
@@ -184,7 +188,9 @@ func rod_axis_clearance(length_mm:float)->float:
  var rim_x=tip.x+wire_diameter*.5*Fine.WIRE_SIN
  return tip.y+avc_offset-rod_rim_height()-surface.sample(torch_x+rim_x,torch_z)
 func rod_remaining_mm()->float:
- return maxf(0.0,ROD_STOCK_MM-(deposited+rod_attached+rod_falling+rod_spilled)/wire_area())
+ return maxf(0.0,filler_supply_mm-(deposited+rod_attached+rod_falling+rod_spilled)/wire_area())
+func rod_supply_available()->float:
+ return maxf(0.0,rod_remaining_mm()-wire_length)
 func rod_radius_mm(volume_mm3:float)->float:
  return pow(maxf(0.0,volume_mm3)*3.0/(4.0*PI),1.0/3.0)
 func rod_clearance()->float:
@@ -275,6 +281,7 @@ func wire_specific_energy()->float:
 func advance_wire(commanded:float)->float:
  # Nozzle position and axis define the tip. A collision stalls feed or
  # pushes stock back through the compliant guide, never pivots the rod.
+ var supply_before=rod_supply_available()
  var candidate=minf(rod_remaining_mm(),wire_length+commanded/wire_area())
  var collision_length=rod_contact_limit(candidate)
  var blocked_length=maxf(0.0,candidate-collision_length)
@@ -282,6 +289,9 @@ func advance_wire(commanded:float)->float:
  rod_tip_cached=rod_free_tip()
  rod_deflection=rod_axis_mm()*(-blocked_length)
  wire_in_contact=rod_clearance()<=.015
+ if commanded>0.0 and supply_before<.0001 and blocked_length<.0001:
+  rod_force=0.0;rod_state="STOCK EMPTY"
+  return 0.0
  var wet=wire_in_contact and rod_wet_fraction()>Fine.LIQ
  rod_force=blocked_length*1.5 if wire_in_contact and not wet else minf(blocked_length*.35,TAU*wire_diameter*.0005*Fine.GAMMA_L)
  if not wire_in_contact:
@@ -379,8 +389,12 @@ func advance():
    liquid[i]=phase(enthalpy[i])
    if old_phase>=Fine.LIQ and liquid[i]<Fine.LIQ:
     freeze_rate[i]=maxf(0.0,(old_t-t)/DT)
+    freeze_time[i]=elapsed
+    freeze_revision+=1
    elif liquid[i]>.50:
     freeze_rate[i]=0.0
+    if freeze_time[i]>0.0:
+     freeze_time[i]=0.0;freeze_revision+=1
    max_temp=maxf(max_temp,t)
    if liquid[i]>Fine.LIQ:
     fine_min_x=mini(fine_min_x,x);fine_max_x=maxi(fine_max_x,x)
@@ -486,6 +500,11 @@ func advance():
    temp[wi]=kelvin(enthalpy[wi]);liquid[wi]=phase(enthalpy[wi])
 func volume()->float:return surface.volume()
 func surface_range()->Vector2:return surface.surface_range()
+func freeze_image()->Image:
+ # Time in seconds, retained on cooling; no synthetic periodic ripple field.
+ var im=Image.create_from_data(NX,NZ,false,Image.FORMAT_RF,freeze_time.to_byte_array())
+ im.convert(Image.FORMAT_RH)
+ return im
 func image()->Image:
  # Half-float state eliminates visible 8-bit height quantization (~20 microns).
  # Normalize channels exactly as before; conversion is native engine code.
@@ -522,7 +541,13 @@ func validate()->bool:
   if rate>0.0:frozen_rates+=1
  if frozen_rates==0:
   print("WELD SOLIDIFICATION FAIL no recorded cooling fronts");return false
+ var front_image:Image=t.freeze_image()
+ var timestamp_count:int=0
+ for stamp in t.freeze_time:
+  if stamp>0.0:timestamp_count+=1
+ if timestamp_count==0 or front_image.get_format()!=Image.FORMAT_RH or front_image.get_width()!=NX:return false
  print("WELD SOLIDIFICATION PASS frozen surface remains; volume=",t.volume()," mm3; cooling front samples=",frozen_rates)
+ print("WELD FREEZE HISTORY PASS timestamp cells=",timestamp_count," image=",front_image.get_size())
  var auto=get_script().new();auto.filler=false
  for n in range(200):auto.advance()
  if auto.pool_cells<4 or absf(auto.volume())>.02 or auto.deposited!=0:return false
@@ -670,5 +695,35 @@ func validate()->bool:
  if airborne_melt<=.01:
   print("WELD ROD HEAT FAIL airborne volume=",airborne_melt," tip K=",raised.rod_temperature);return false
  print("WELD ROD HEAT PASS arc-driven airborne burnoff=",airborne_melt," mm3")
+ # Full-length default program. Prior 330 mm reserve runs out before
+ # this 120 mm weld; enforce continuing transfer in every segment.
+ var long_run=get_script().new()
+ long_run.set_speed_ipm(7.1);long_run.wire_feed=23.6*25.4/60.0
+ long_run.program_end=START+120.0
+ var mark:float=25.0
+ var prior_dep:float=0.0
+ var prior_command:float=0.0
+ var min_capture:float=1.0
+ var nsteps:int=0
+ while long_run.heat_on and nsteps<4000:
+  long_run.advance();nsteps+=1
+  var distance:float=long_run.torch_x-START
+  if distance>=mark or not long_run.heat_on:
+   var dc:float=long_run.wire_commanded-prior_command
+   var dd:float=long_run.deposited-prior_dep
+   var capture_segment:float=dd/maxf(dc,.00001)
+   min_capture=minf(min_capture,capture_segment)
+   print("WELD LONG FEED distance=",distance," segment capture=",capture_segment," reserve=",long_run.rod_supply_available()," state=",long_run.rod_state," tip=",long_run.wire_tip_mm()," wet=",long_run.rod_wet_fraction())
+   prior_dep=long_run.deposited;prior_command=long_run.wire_commanded;mark+=25.0
+ if long_run.torch_x<START+119.99 or min_capture<.65 or long_run.rod_remaining_mm()>=DEFAULT_SUPPLY_MM-ROD_STOCK_MM or absf(long_run.volume()-long_run.deposited)>.05:
+  print("WELD LONG FEED FAIL capture=",min_capture," distance=",long_run.torch_x-START," remaining=",long_run.rod_remaining_mm());return false
+ print("WELD LONG FEED PASS 120 mm, minimum segment capture=",min_capture," retained=",long_run.deposited)
+ var empty=get_script().new()
+ empty.filler_supply_mm=ROD_STOCK_MM
+ empty.deposited=(ROD_STOCK_MM-empty.wire_length)*empty.wire_area()
+ empty.rod_height=4.0
+ var offered_empty:float=empty.advance_wire(empty.wire_area()*.2)
+ if offered_empty!=0.0 or empty.rod_state!="STOCK EMPTY" or empty.rod_supply_available()>.001:return false
+ print("WELD STOCK PASS finite stock exhaustion reported, no invented feed")
  print("WELD FINE SURFACE PASS ",Fine.NX,"x",Fine.NZ," spacing=",Fine.DX," mm; persistent frozen height")
  return true

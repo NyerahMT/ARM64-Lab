@@ -14,12 +14,13 @@ const MODULES=[
  ["POWER SUPPLY",["current"]],
  ["AVC / HEIGHT",["voltage","avc"]],
  ["TRAVEL AXIS",["travel","length"]],
- ["FILLER FEED",["feed","filler"]],
+ ["FILLER FEED",["feed","supply","filler"]],
  ["OSCILLATION",["width","osc_speed","left_hold","right_hold","osc"]],
  ["SEQUENCE",["preheat"]]
 ]
 const EXTRA={
  "preheat":["PREHEAT","s",.2,5.0,.1],
+ "supply":["FILLER STOCK","mm",100.0,100000.0,10.0],
  "length":["WELD LENGTH","mm",10.0,152.0,1.0],
  "left_hold":["LEFT HOLD","s",0.0,2.0,.05],
  "right_hold":["RIGHT HOLD","s",0.0,2.0,.05],
@@ -74,6 +75,7 @@ var test_mode:bool=false
 var active_program:String="Bead on plate"
 var shade:SpinBox
 var manual_axis:String="TRAVEL"
+var stock_alarm:bool=false
 
 class Profile extends Control:
  var points:PackedVector2Array=PackedVector2Array()
@@ -132,6 +134,7 @@ func initialize(owner_lab,testing:bool=false):
  settings["avc"]=true;settings["osc"]=false;settings["filler"]=true
  settings["preheat"]=Solver.PREHEAT
  settings["length"]=120.0
+ settings["supply"]=Solver.DEFAULT_SUPPLY_MM
  settings["left_hold"]=0.0;settings["right_hold"]=0.0
  if not test_mode:load_programs()
  build_home();build_setup();build_live();build_review()
@@ -235,6 +238,14 @@ func refresh_profile():
    points.append(Vector2(t,Solver.oscillation_position(t,width,speed,left,right)))
   profile.update_profile(points,"Time (s)","Cross position (mm)",lo,hi,duration)
   detail_info.text="Cycle %.2f s   |   Traverse %.2f s   |   L %.2f s / R %.2f s   |   %s"%[duration*.5,width/maxf(.01,speed),left,right,"Enabled" if editor_value("osc")>0.0 else "Preview / disabled"]
+  return
+ if k=="supply":
+  hi=maxf(1.0,value*1.1)
+  var exposed=Solver.WIRE_NOMINAL_LENGTH
+  var consumed=maxf(0.0,duration-pre)*editor_value("feed")*25.4/60.0 if editor_value("filler")>0.0 else 0.0
+  points=PackedVector2Array([Vector2(0,maxf(0.0,value-exposed)),Vector2(pre,maxf(0.0,value-exposed)),Vector2(duration,maxf(0.0,value-exposed-consumed))])
+  profile.update_profile(points,"Time (s)","Stock reserve (mm)",0.0,hi,duration)
+  detail_info.text="Estimated reserve at program end: %.0f mm   |   Straight rod: set 330 mm"%maxf(0.0,value-exposed-consumed)
   return
  if k=="length":
   hi=maxf(1.0,value*1.1)
@@ -444,6 +455,7 @@ func apply_program():
  lab.solver.preheat_seconds=settings["preheat"];lab.solver.program_end=Solver.START+settings["length"]
  lab.solver.avc_enabled=settings["avc"];lab.solver.weave_enabled=settings["osc"];lab.solver.filler=settings["filler"]
  lab.solver.weave_left_hold=settings["left_hold"];lab.solver.weave_right_hold=settings["right_hold"]
+ lab.solver.filler_supply_mm=settings["supply"]
 
 func arm_program():
  if mode=="SETUP":read_editor()
@@ -462,6 +474,7 @@ func start_run():
  lab.solver.reset();apply_program()
  lab.solver.heat_on=true;lab.solver.stopped=false;lab.solver.resume_travel()
  lab.paused=false;lab.accum=0.0;lab.state_dirty=true
+ stock_alarm=false
  stage="PREHEAT";graph.samples.clear();graph.queue_redraw();event_log("START / preheat")
 
 func stop_run():
@@ -538,7 +551,9 @@ func tick(dt:float):
  if stage=="PREHEAT" and s.elapsed>=s.preheat_seconds and s.heat_on:stage="WELD";event_log("Preheat complete / travel enabled")
  if stage in ["WELD","PREHEAT","HOLD"] and not s.heat_on:stage="COOLING";halt();event_log("Arc ended / cooling")
  if stage=="COOLING" and s.pool_cells==0:stage="COMPLETE";lab.paused=true;event_log("Cooling complete")
- machine_state.text=stage+"  |  "+active_program
+ if s.rod_state=="STOCK EMPTY" and not stock_alarm:
+  stock_alarm=true;event_log("FILLER STOCK EMPTY / supply exhausted")
+ machine_state.text=stage+"  |  "+active_program+("  |  FILLER EMPTY" if stock_alarm else "")
  meters["current"].text="Actual %.0f"%(s.current if s.heat_on else 0.0)
  meters["voltage"].text="Actual %.1f"%(s.voltage if s.heat_on else 0.0)
  meters["travel"].text="Actual %.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.elapsed>s.preheat_seconds else 0.0)
@@ -552,7 +567,7 @@ func tick(dt:float):
  estop_button.text="RESET E-STOP" if emergency else "E-STOP"
  start_button.disabled=emergency or stage in ["PREHEAT","WELD","HOLD","COOLING"]
  stop_button.disabled=emergency or stage not in ["PREHEAT","WELD","HOLD"]
- readout.text="Gap %.2f mm  |  Z %+.2f\nTravel %.2f in  |  %.0f Hz\nPool %.2f mm  |  %.0f K\nFiller .035 in  |  %s\nNozzle X %+.1f  Z %+.1f\nDeposit %.2f mm³"%[s.arc_gap,s.avc_offset,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width,s.max_temp,s.rod_state,s.rod_x,s.rod_height,s.deposited]
+ readout.text="Gap %.2f mm  |  Z %+.2f\nTravel %.2f in  |  %.0f Hz\nPool %.2f mm  |  %.0f K\nFiller .035 in  |  %s\nNozzle X %+.1f  Z %+.1f\nDeposit %.2f mm³\nStock %.0f mm"%[s.arc_gap,s.avc_offset,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width,s.max_temp,s.rod_state,s.rod_x,s.rod_height,s.deposited,s.rod_supply_available()]
  trace_clock+=dt
  if trace_clock>=.20:
   trace_clock=0.0
@@ -578,7 +593,7 @@ func select_program(i:int):
   if values.has(c[0]) and (values[c[0]] is float or values[c[0]] is int):editor[c[0]].value=clampf(float(values[c[0]]),c[3],c[4])
  if not values.has("osc_speed") and values.has("frequency"):
   editor["osc_speed"].value=2.0*editor["width"].value*float(values["frequency"])
- for k in ["preheat","length","left_hold","right_hold"]:
+ for k in ["preheat","length","left_hold","right_hold","supply"]:
   if values.has(k) and (values[k] is float or values[k] is int):editor[k].value=float(values[k])
  for k in ["avc","osc","filler"]:
   if values.has(k) and values[k] is bool:editor[k].button_pressed=values[k]
@@ -596,7 +611,7 @@ func validate_controls()->bool:
  if mode!="HOME" or lab.solver.heat_on:return false
  open_setup()
  editor["current"].value=145.0;editor["voltage"].value=13.0;editor["travel"].value=6.0;editor["feed"].value=18.0
- editor["length"].value=50.0;editor["preheat"].value=.8
+ editor["length"].value=50.0;editor["preheat"].value=.8;editor["supply"].value=10000.0
  choose_module(4);choose_parameter("left_hold")
  editor["width"].value=4.0;editor["osc_speed"].value=5.0
  editor["left_hold"].value=.3;editor["right_hold"].value=.5;editor["osc"].button_pressed=true
@@ -607,6 +622,7 @@ func validate_controls()->bool:
  if editor["current"].value!=145.0:return false
  arm_program()
  if stage!="READY" or lab.solver.heat_on or absf(lab.solver.current-145.0)>.001 or absf(lab.solver.wire_feed-7.62)>.001:return false
+ if absf(lab.solver.filler_supply_mm-10000.0)>.001:return false
  if absf(lab.solver.weave_speed-5.0)>.001 or absf(lab.solver.weave_left_hold-.3)>.001 or absf(lab.solver.weave_right_hold-.5)>.001:return false
  print("WELD PROFILE PASS module navigation, shared oscillator graph, dwell and program persistence")
  start_run()
