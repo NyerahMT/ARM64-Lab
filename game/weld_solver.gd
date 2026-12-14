@@ -181,12 +181,28 @@ func advance():
  # effective thermal layer at the actual contact, conserving sink energy.
  var required=surface.last_retained*1e-9*WIRE_RHO*(WIRE_CP*(TL-AMBIENT)+WIRE_FUSION)
  if required>0.0:
+  # Integrate the filler enthalpy sink over the physical projected
+  # melt footprint, not one coarse thermal cell. Weight by local melt.
+  var nodes:Array[int]=[]
+  var fractions:Array[float]=[]
+  var total:float=0.0
   var wx=clampi(roundi((torch_x+contact)/DX),1,NX-2)
   var wz=floori(float(NZ)*.5)
-  var wi=index(wx,wz)
-  var removed=minf(enthalpy[wi],required/(DX*DX))
-  enthalpy[wi]-=removed;wire_energy+=removed*DX*DX
-  temp[wi]=kelvin(enthalpy[wi]);liquid[wi]=phase(enthalpy[wi])
+  for z in range(maxi(1,wz-2),mini(NZ-2,wz+2)+1):
+   for x in range(maxi(1,wx-3),mini(NX-2,wx+3)+1):
+    var wi=index(x,z)
+    var px=(float(x)*DX-torch_x-contact)*.592
+    var pz=float(z-wz)*DX
+    var r2=px*px+pz*pz
+    if r2>=2.25 or liquid[wi]<Fine.LIQ:continue
+    var w=liquid[wi]*pow(1.0-r2/2.25,2.0)
+    nodes.append(wi);fractions.append(w);total+=w
+  if total>0.0:
+   for k in range(nodes.size()):
+    var wi=nodes[k]
+    var removed=minf(enthalpy[wi],required*fractions[k]/(total*DX*DX))
+    enthalpy[wi]-=removed;wire_energy+=removed*DX*DX
+    temp[wi]=kelvin(enthalpy[wi]);liquid[wi]=phase(enthalpy[wi])
 func volume()->float:return surface.volume()
 func surface_range()->Vector2:return surface.surface_range()
 func image()->Image:
@@ -273,6 +289,10 @@ func validate()->bool:
  var slope:float=steady.surface.max_slope()
  if not is_finite(slope) or ext.y>3.0 or slope>3.5 or absf(steady.volume()-steady.deposited)>.05 or steady.wire_energy<=0.0:
   print("WELD SHAPE FAIL range=",ext," slope=",slope," wire J=",steady.wire_energy);return false
- print("WELD SHAPE PASS range=",ext," max slope=",slope," wire heating J=",steady.wire_energy)
+ var requested:float=steady.deposited+steady.rejected
+ var capture:float=steady.deposited/maxf(requested,.000001)
+ if capture<.65:
+  print("WELD SHAPE FAIL filler capture=",capture," deposited=",steady.deposited," rejected=",steady.rejected);return false
+ print("WELD SHAPE PASS range=",ext," max slope=",slope," wire heating J=",steady.wire_energy," capture=",capture)
  print("WELD FINE SURFACE PASS ",Fine.NX,"x",Fine.NZ," spacing=",Fine.DX," mm; persistent frozen height")
  return true

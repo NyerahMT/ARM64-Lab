@@ -368,7 +368,8 @@ func update_visuals():
  wire_tip=Vector3(contact.x*.001,contact.y*.001,0)
  var wire_neck=wire_tip+(wire_base-wire_tip).normalized()*.00055
  aim_segment(wire,wire_neck,wire_base);aim_segment(wire_end,wire_tip,wire_neck)
- wire.visible=solver.filler;wire_end.visible=solver.filler
+ wire.visible=solver.filler
+ wire_end.visible=solver.filler and solver.heat_on and solver.surface.last_retained>0.0
  var foot=Vector3(0,sample_height(solver.torch_x,0.0)+.00006,0)
  var tip=Vector3(0,ELECTRODE_TIP,0)
  var gap=maxf(tip.y-foot.y,.0003)

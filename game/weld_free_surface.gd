@@ -27,6 +27,8 @@ const SUBSTEPS:int=3
 var gamma_slope:float=DGAMMA_DT
 var arc_peak_pa:float=0.0
 var arc_center_mm:float=0.0
+var arc_pressure:PackedFloat32Array
+var surface_tension:PackedFloat32Array
 var height:PackedFloat32Array
 var phase:PackedFloat32Array
 var thermal:PackedFloat32Array
@@ -40,7 +42,7 @@ var last_rejected:float=0.0
 func _init():
  reset()
 func reset():
- for key in ["height","phase","thermal","potential","flux_x","flux_z","weights"]:
+ for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension"]:
   var data=PackedFloat32Array()
   data.resize(N);data.fill(0.0);set(key,data)
  previous=Rect2i();last_retained=0.0;last_rejected=0.0
@@ -75,6 +77,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  arc_peak_pa=MU0*current*current/(8.0*PI*PI*ARC_SIGMA_M*ARC_SIGMA_M) if heat_on else 0.0
  arc_center_mm=torch_x
  var weight_sum:float=0.0
+ var footprint_sum:float=0.0
  for z in range(active.position.y,active.end.y):
   var pz=(float(z)-(NZ-1)*.5)*DX
   for x in range(active.position.x,active.end.x):
@@ -84,20 +87,29 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
    weights[i]=0.0
    if phase[i]<LIQ:
     flux_x[i]=0.0;flux_z[i]=0.0
-   if feed_volume>0.0 and phase[i]>.55:
+   surface_tension[i]=maxf(.6,GAMMA_L+gamma_slope*(thermal[i]-1723.0))
+   var ax=(float(x)*DX-torch_x)*.001
+   arc_pressure[i]=arc_peak_pa*exp(-(ax*ax+pz*pz*.000001)/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
+   if feed_volume>0.0:
     var px=float(x)*DX-wire_x
-    # Project a circular 1.2 mm wire onto the horizontal surface at its
-    # fixed guide angle (sin(theta)=10/sqrt(13.6^2+10^2)).
-    # Integrate a smooth compact footprint rather than depositing at a vertex.
+    # The projected wire and its short melt meniscus have finite area.
+    # A partially frozen contact cannot concentrate the entire feed volume
+    # into a single liquid cell: integrate actual liquid overlap.
     var r2=(px*.592)*(px*.592)+pz*pz
     if r2<1.44:
-     weights[i]=phase[i]*pow(maxf(0.0,1.0-r2/1.44),2.0);weight_sum+=weights[i]
- if weight_sum>0.00001:
+     var kernel=pow(maxf(0.0,1.0-r2/1.44),2.0)
+     footprint_sum+=kernel
+     weights[i]=kernel*smoothstep(LIQ,.85,phase[i])
+     weight_sum+=weights[i]
+ # Integral of (1-r^2/R^2)^2 over an ellipse is pi R^2/(3 sin(theta)).
+ # Use the full projected area, including portions outside active bounds.
+ var full_weight=maxf(footprint_sum,PI*1.44/(3.0*.592*AREA))
+ if weight_sum>0.00001 and full_weight>0.00001:
   for z in range(active.position.y,active.end.y):
    for x in range(active.position.x,active.end.x):
     var i=idx(x,z)
     if weights[i]<=0.0:continue
-    var dh=feed_volume*weights[i]/(weight_sum*AREA)
+    var dh=feed_volume*weights[i]/(full_weight*AREA)
     height[i]+=dh;last_retained+=dh*AREA
   last_rejected=maxf(0.0,feed_volume-last_retained)
  var sub_dt=dt/SUBSTEPS
@@ -118,7 +130,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
      if z<active.end.y-1:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
      if x<active.end.x-1:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
 func gamma_at(i:int)->float:
- return maxf(.6,GAMMA_L+gamma_slope*(thermal[i]-1723.0))
+ return surface_tension[i] if surface_tension[i]>.0 else maxf(.6,GAMMA_L+gamma_slope*(thermal[i]-1723.0))
 func slope_term(dh:float)->float:
  var slope=dh/DX
  return slope/sqrt(1.0+slope*slope)
@@ -127,10 +139,7 @@ func pressure(i:int)->float:
  # The discrete nonlinear area gradient remains bounded at steep slopes.
  var h=height[i]
  var cap=(slope_term(h-height[i-1])+slope_term(h-height[i+1])+slope_term(h-height[i-NX])+slope_term(h-height[i+NX]))*gamma_at(i)/DX_M
- var px=(float(i%NX)*DX-arc_center_mm)*.001
- var pz=(float(floori(float(i)/float(NX)))-float(NZ-1)*.5)*DX_M
- var arc=arc_peak_pa*exp(-(px*px+pz*pz)/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
- return RHO*G*h*.001+cap+arc
+ return RHO*G*h*.001+cap+arc_pressure[i]
 func move_edge(i:int,j:int,_old:float,dt:float)->float:
  var melt=minf(phase[i],phase[j])
  if melt<LIQ:return 0.0
@@ -142,14 +151,30 @@ func move_edge(i:int,j:int,_old:float,dt:float)->float:
  if conductance<.000000001:return 0.0
  var shear=1.5*(gamma_at(j)-gamma_at(i))/depth
  var drive=pressure(i)-pressure(j)+shear
- # Upper bound on pair stiffness (four incident faces per cell, shared
- # face counted twice); implicit proximal step avoids capillary CFL blowup.
- var stiffness=10.0*maxf(gamma_at(i),gamma_at(j))/(DX_M*DX)+2.0*RHO*G*.001
- var delta=drive/(stiffness+1.0/conductance)
- if delta>0.0:delta=minf(delta,maxf(0.0,height[i]+DEPTH))
- else:delta=-minf(-delta,maxf(0.0,height[j]+DEPTH))
- height[i]-=delta;height[j]+=delta
- return delta
+ # Pairwise backward-Euler residual. At large slopes the nonlinear
+ # curvature derivative is much smaller than its flat-surface bound.
+ # Use a safeguarded Newton step instead of the overly stiff fixed bound.
+ var hi=height[i];var hj=height[j]
+ var gi=gamma_at(i);var gj=gamma_at(j)
+ var si=local_stiffness(i);var sj=local_stiffness(j)
+ var shared=slope_derivative(hi-hj)
+ var stiffness=(gi*(si+shared)+gj*(sj+shared))/(DX_M*DX)+2.0*RHO*G*.001
+ var delta=clampf(drive/(maxf(stiffness,1.0)+1.0/conductance),-maxf(0.0,hj+DEPTH),maxf(0.0,hi+DEPTH))
+ # Accept only a transfer that reduces the implicit residual; backtrack
+ # without discarding mass or capping the receiving surface height.
+ for attempt in range(6):
+  height[i]=hi-delta;height[j]=hj+delta
+  var residual=pressure(i)-pressure(j)+shear-delta/conductance
+  if absf(residual)<=absf(drive)+.001:return delta
+  delta*=.5
+ height[i]=hi;height[j]=hj
+ return 0.0
+func slope_derivative(dh:float)->float:
+ var q=dh/DX
+ return 1.0/pow(1.0+q*q,1.5)
+func local_stiffness(i:int)->float:
+ var h=height[i]
+ return slope_derivative(h-height[i-1])+slope_derivative(h-height[i+1])+slope_derivative(h-height[i-NX])+slope_derivative(h-height[i+NX])
 func sample(x_mm:float,z_mm:float)->float:
  var u=clampf(x_mm/DX,0.0,float(NX-1))
  var v=clampf(z_mm/DX+float(NZ-1)*.5,0.0,float(NZ-1))

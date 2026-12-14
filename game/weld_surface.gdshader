@@ -80,7 +80,7 @@ float planck_relative(float nm,float t){
 vec3 thermal_radiance(float t){
  vec3 xyz=vec3(0.0);
  xyz+=planck_relative(400.0,t)*vec3(.01431,.000396,.06785);
- xyz+=planck_relative(440.0,t)*vec3(.34828,.023,.74706+1.0);
+ xyz+=planck_relative(440.0,t)*vec3(.34828,.023,1.74706);
  xyz+=planck_relative(480.0,t)*vec3(.09564,.13902,.81295);
  xyz+=planck_relative(520.0,t)*vec3(.06327,.710,.07825);
  xyz+=planck_relative(560.0,t)*vec3(.5945,.995,.0039);
@@ -142,12 +142,13 @@ void fragment(){
   // contribution along intersecting reflected rays; arc remains emissive.
   float hit=min(w,e);
   if(hit<100.0){
-   float amount=melt*fresnel*.80;
-   ALBEDO*=1.0-amount;
-   vec3 object_color=w<e?vec3(.54,.57,.60):vec3(.13,.15,.18);
-   EMISSION+=object_color*amount;
+   // Occluded environment reflection is darkened, not painted over
+   // with a white emissive silhouette of the filler.
+   float amount=melt*fresnel*.55;
+   vec3 reflected=w<e?vec3(.56,.57,.58):vec3(.15,.16,.17);
+   ALBEDO=mix(ALBEDO,ALBEDO*reflected,amount);
   }
-  if(a<100.0 && a<hit){EMISSION+=vec3(.67,.79,1.0)*melt*fresnel*1.6;}
+  if(a<100.0 && a<hit){EMISSION+=vec3(.67,.79,1.0)*melt*fresnel*.65;}
  }
  if(thermal_view){
   ALBEDO=mix(vec3(.015,.04,.13),mix(vec3(.98,.16,.02),vec3(1.0,1.0,.65),smoothstep(1450.0,2100.0,t)),smoothstep(293.0,1500.0,t));
