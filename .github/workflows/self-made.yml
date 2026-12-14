@@ -45,8 +45,11 @@ jobs:
           "$G" --headless --path game --editor --import --quit 2>&1 | tee "$RUNNER_TEMP/visual/import.log"
           "$G" --headless --path game --quit-after 300 -- --smoke 2>&1 | tee "$RUNNER_TEMP/visual/smoke.log"
           grep -F "SELF MADE SMOKE PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "ROAD DATUM PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "LAWN PASS" "$RUNNER_TEMP/visual/smoke.log"
           xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path game --rendering-method mobile --resolution 1280x590 --audio-driver Dummy -- --visual --visual-dir="$RUNNER_TEMP/visual" 2>&1 | tee "$RUNNER_TEMP/visual/render.log"
           grep -F "SELF MADE VISUAL CAPTURE PASS" "$RUNNER_TEMP/visual/render.log"
+          grep -F "LAWN RENDER PASS" "$RUNNER_TEMP/visual/render.log"
           if grep -E 'SCRIPT ERROR|Parse Error|Missing model|Missing material|Missing setting|Shader compilation failed|SHADER ERROR|WORLD REGRESSION FAIL' "$RUNNER_TEMP/visual/"*.log; then exit 1; fi
           /usr/bin/python3 - <<'PY'
           import pathlib,os,struct

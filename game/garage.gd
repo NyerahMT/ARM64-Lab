@@ -370,8 +370,10 @@ func world_smoke():
  await get_tree().physics_frame
  await get_tree().physics_frame
  var result=await Walk.regression(self)
- if not result or not lawn.validate():
-  push_error("WORLD REGRESSION FAIL");get_tree().quit(1);return
+ if not result:
+  push_error("WORLD REGRESSION FAIL: step controller");get_tree().quit(1);return
+ if not lawn.validate():
+  push_error("WORLD REGRESSION FAIL: lawn placement");get_tree().quit(1);return
  var space=get_world_3d().direct_space_state
  for pt in [Vector2(0,19.1),Vector2(5,19.1),Vector2(0,12.0),Vector2(5,15.5)]:
   var q=PhysicsRayQueryParameters3D.create(Vector3(pt.x,6,pt.y),Vector3(pt.x,-1,pt.y))
@@ -404,6 +406,10 @@ func _physics_process(dt):
 func capture(folder: String):
  if imported!=EXPECTED_PROPS or places!=EXPECTED_PLACES or error_count!=0 or folder.is_empty():get_tree().quit(1);return
  DirAccess.make_dir_recursive_absolute(folder)
+ await get_tree().process_frame
+ await RenderingServer.frame_post_draw
+ if not lawn.validate() or not lawn.validate_renderer():
+  push_error("WORLD REGRESSION FAIL: rendered grass");get_tree().quit(1);return
  for mode in [false,true]:
   set_night(mode)
   for shot in [0,1,2,3,4,5]:

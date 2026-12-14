@@ -6,6 +6,8 @@ const GRID=24
 const BLADES=5
 const TRIANGLES_PER_TUFT=15
 var chunks:Array[MultiMeshInstance3D]=[]
+# Authoritative placement data: headless RenderingServer has no GPU buffer readback.
+var roots:Array[PackedVector3Array]=[]
 var mask:Array[Rect2]=[]
 var area:Rect2
 var total_instances=0
@@ -59,12 +61,14 @@ func build(bounds:Rect2,exclusions:Array[Rect2],height:float):
     var r=rng.randi_range(0,k);var t=transforms[k];transforms[k]=transforms[r];transforms[r]=t
     var c=colors[k];colors[k]=colors[r];colors[r]=c
    var mm=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.use_colors=true;mm.mesh=mesh;mm.instance_count=transforms.size()
+   var positions=PackedVector3Array()
    for k in range(transforms.size()):
     mm.set_instance_transform(k,transforms[k]);mm.set_instance_color(k,colors[k])
+    positions.append(transforms[k].origin)
    var tile=MultiMeshInstance3D.new();tile.multimesh=mm;tile.material_override=mat;tile.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;add_child(tile)
    tile.position=Vector3(start.x,height,start.y)
    tile.custom_aabb=AABB(Vector3(-.15,-.02,-.15),Vector3(CHUNK+.30,.24,CHUNK+.30))
-   chunks.append(tile);total_instances+=mm.instance_count
+   chunks.append(tile);roots.append(positions);total_instances+=positions.size()
  print("LAWN GENERATED tiles=",chunks.size()," tufts=",total_instances," blades=",total_instances*BLADES)
 func refresh(at:Vector3,force:bool=false):
  if not force and Vector2(at.x-last.x,at.z-last.z).length()<.65:return
@@ -76,10 +80,40 @@ func refresh(at:Vector3,force:bool=false):
   var n=roundi(tile.multimesh.instance_count*ratio)
   tile.multimesh.visible_instance_count=n;tile.visible=n>0;active_instances+=n
 func validate()->bool:
- if chunks.size()<10 or total_instances<5000 or active_instances<100:return false
- for tile in chunks:
-  for i in range(tile.multimesh.instance_count):
-   var pt=tile.position+tile.multimesh.get_instance_transform(i).origin
-   if excluded(Vector2(pt.x,pt.z)):return false
- print("LAWN PASS ",chunks.size()," chunks; ",total_instances*BLADES," blade geometry; ",active_instances*TRIANGLES_PER_TUFT," active triangle budget at spawn")
+ if chunks.size()<10 or total_instances<5000 or active_instances<100 or roots.size()!=chunks.size():
+  print("LAWN FAIL counts tiles=",chunks.size()," roots=",roots.size()," total=",total_instances," active=",active_instances)
+  return false
+ var count=0
+ for k in range(chunks.size()):
+  var tile=chunks[k]
+  var positions=roots[k]
+  if positions.size()!=tile.multimesh.instance_count:
+   print("LAWN FAIL instance count tile=",k," CPU=",positions.size()," mesh=",tile.multimesh.instance_count);return false
+  for pos in positions:
+   var pt=tile.position+pos
+   if excluded(Vector2(pt.x,pt.z)) or not area.has_point(Vector2(pt.x,pt.z)):
+    print("LAWN FAIL placement tile=",k," point=",pt);return false
+  count+=positions.size()
+ if count!=total_instances:
+  print("LAWN FAIL total mismatch ",count," expected=",total_instances);return false
+ print("LAWN PASS ",chunks.size()," chunks; ",total_instances*BLADES," blade geometry; ",active_instances*TRIANGLES_PER_TUFT," active triangles at spawn")
+ return true
+func validate_renderer()->bool:
+ # Called only with the real Mobile renderer, never the dummy headless backend.
+ if DisplayServer.get_name()=="headless":
+  print("LAWN RENDER FAIL: dummy renderer");return false
+ var samples=0
+ for k in range(chunks.size()):
+  var tile=chunks[k]
+  if not tile.visible:continue
+  var positions=roots[k]
+  for i in [0,positions.size()/2,positions.size()-1]:
+   var index=int(i)
+   var actual=tile.multimesh.get_instance_transform(index).origin
+   if actual.distance_to(positions[index])>.002:
+    print("LAWN RENDER FAIL tile=",k," index=",index," expected=",positions[index]," actual=",actual);return false
+   samples+=1
+ if samples<3:
+  print("LAWN RENDER FAIL no visible instances");return false
+ print("LAWN RENDER PASS ",samples," GPU-backed instance transform samples")
  return true
