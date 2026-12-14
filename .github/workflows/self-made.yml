@@ -11,7 +11,7 @@ concurrency:
 jobs:
   visual-benchmark:
     runs-on: ubuntu-24.04
-    timeout-minutes: 22
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,8 +19,9 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: game/assets/generated
-          key: self-made-assets-v4
+          key: self-made-assets-v5
           restore-keys: |
+            self-made-assets-v4
             self-made-assets-v3
       - name: Download licensed assets
         run: |
@@ -28,6 +29,7 @@ jobs:
           set -o pipefail
           python3 -u tools/fetch_assets.py --self-test
           python3 -u tools/fetch_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/assets.log"
+          python3 -u tools/fetch_setting.py 2>&1 | tee "$RUNNER_TEMP/visual/setting.log"
       - name: Prepare renderer
         run: |
           sudo apt-get update -qq
@@ -36,7 +38,7 @@ jobs:
           curl -fsSL --retry 3 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o /tmp/godot.zip
           unzip -q /tmp/godot.zip -d /tmp/godot
           mkdir -p "$RUNNER_TEMP/visual"
-      - name: Import, smoke and render six views
+      - name: Import, smoke and render ten views
         run: |
           set -euo pipefail
           G=/tmp/godot/Godot_v4.5.1-stable_linux.x86_64
@@ -45,12 +47,12 @@ jobs:
           grep -F "SELF MADE SMOKE PASS" "$RUNNER_TEMP/visual/smoke.log"
           xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path game --rendering-method mobile --resolution 1280x590 --audio-driver Dummy -- --visual --visual-dir="$RUNNER_TEMP/visual" 2>&1 | tee "$RUNNER_TEMP/visual/render.log"
           grep -F "SELF MADE VISUAL CAPTURE PASS" "$RUNNER_TEMP/visual/render.log"
-          if grep -E 'SCRIPT ERROR|Parse Error|Missing model|Missing material' "$RUNNER_TEMP/visual/"*.log; then exit 1; fi
+          if grep -E 'SCRIPT ERROR|Parse Error|Missing model|Missing material|Missing setting' "$RUNNER_TEMP/visual/"*.log; then exit 1; fi
           /usr/bin/python3 - <<'PY'
           import pathlib,os,struct
           p=pathlib.Path(os.environ["RUNNER_TEMP"])/"visual"
           imgs=list(p.glob("*.png"))
-          assert len(imgs)==6
+          assert len(imgs)==10
           for f in imgs:
               b=f.read_bytes()
               assert b[:8]==b"\x89PNG\r\n\x1a\n" and len(b)>10000

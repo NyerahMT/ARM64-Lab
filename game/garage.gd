@@ -12,6 +12,12 @@ var bulbs: Array[OmniLight3D]=[]
 var window_fill: OmniLight3D
 var work_light: SpotLight3D
 const EXPECTED_PROPS=6
+const EXPECTED_PLACES=2
+var places=0
+var property_root: Node3D
+var location_label: Label
+var porch_light: OmniLight3D
+var street_lights: Array[OmniLight3D]=[]
 var night=false
 var pitch=-.06
 var yaw=0.0
@@ -30,14 +36,15 @@ func _ready():
  smoke="--smoke" in args
  lighting()
  architecture()
+ property()
  props()
  controller()
  if not smoke:make_hud()
  set_night(false)
  if smoke:
-  if imported!=EXPECTED_PROPS or error_count!=0 or U.length_label(W)!="24 ft 0 in" or absf(U.inch(1)-.0254)>.00001:
+  if imported!=EXPECTED_PROPS or places!=EXPECTED_PLACES or error_count!=0 or U.length_label(W)!="24 ft 0 in" or absf(U.inch(1)-.0254)>.00001:
    push_error("SELF MADE SMOKE FAIL");get_tree().quit(1);return
-  print("SELF MADE SMOKE PASS: six imported props, imperial scale, architecture and controller")
+  print("SELF MADE SMOKE PASS: six imported props, two imported residential scenes, imperial scale, architecture and controller")
   get_tree().quit()
  if visual:
   var folder=""
@@ -69,7 +76,7 @@ func lighting():
  env.tonemap_mode=Environment.TONE_MAPPER_FILMIC
  env.tonemap_exposure=.95;env.tonemap_white=3.0
  var we=WorldEnvironment.new();we.environment=env;add_child(we)
- sun=DirectionalLight3D.new();sun.rotation_degrees=Vector3(-27,42,0);sun.shadow_enabled=true;sun.shadow_blur=1.5;sun.directional_shadow_max_distance=22.0;add_child(sun)
+ sun=DirectionalLight3D.new();sun.rotation_degrees=Vector3(-27,42,0);sun.shadow_enabled=true;sun.shadow_blur=1.5;sun.directional_shadow_max_distance=65.0;add_child(sun)
  var probe=ReflectionProbe.new();probe.size=Vector3(W+.5,H+.5,D+.5);probe.position=Vector3(0,H/2,0);probe.interior=true;probe.box_projection=true;add_child(probe)
 func set_night(on: bool):
  night=on
@@ -84,6 +91,8 @@ func set_night(on: bool):
  for l in bulbs:l.light_energy=1.32 if on else .32
  window_fill.light_energy=.035 if on else .55
  work_light.light_energy=.85 if on else .26
+ porch_light.light_energy=1.55 if on else 0.0
+ for l in street_lights:l.light_energy=1.1 if on else 0.0
  if is_instance_valid(status):status.text="11:20 PM" if on else "4:35 PM"
 func architecture():
  var slab=surface("concrete_floor",Color("#e1e7e8"),.65)
@@ -96,8 +105,8 @@ func architecture():
  var steel=paint(Color("#5d645e"),.43,.3)
  var light=paint(Color("#f9ecd1"),.32);light.emission_enabled=true;light.emission=Color("#fff0ce");light.emission_energy_multiplier=1.5
  box_part("Slab",Vector3(0,-.10,0),Vector3(W,.2,D),slab,true)
- box_part("Driveway",Vector3(0,-.13,D/2+3.4),Vector3(W,.18,6.8),road,true)
- box_part("Yard",Vector3(0,-.25,0),Vector3(45,.2,45),green,true)
+ box_part("Driveway",Vector3(0,-.13,(D/2+15.5)/2),Vector3(W,.18,15.5-D/2),road,true)
+ box_part("Ground",Vector3(0,-.25,14),Vector3(125,.2,105),green,true)
  box_part("Back wall",Vector3(0,H/2,-D/2),Vector3(W,H,.16),wall,true)
  box_part("Left wall",Vector3(-W/2,H/2,0),Vector3(.16,H,D),wall,true)
  # Real window opening in right wall, not a painted rectangle.
@@ -151,17 +160,109 @@ func architecture():
  work_light=SpotLight3D.new();work_light.position=Vector3(-1.7,2.35,-D/2+.68);work_light.rotation_degrees=Vector3(-78,0,0);work_light.spot_range=3.1;work_light.spot_angle=50;work_light.light_color=Color("#fff1d9");work_light.shadow_enabled=true;work_light.shadow_blur=1.6;add_child(work_light)
  box_part("Task fixture",Vector3(-1.7,2.45,-D/2+.62),Vector3(1.34,.08,.14),dark)
  box_part("Task diffuser",Vector3(-1.7,2.40,-D/2+.62),Vector3(1.25,.025,.10),light)
- for z in [-5.4,-2.4,.6,3.6,6.6]:
-  box_part("Fence post",Vector3(9.1,.89,z),Vector3(.13,1.92,.13),wood,true)
- for y in [.40,1.26]:box_part("Fence rail",Vector3(9.16,y,.60),Vector3(.095,.11,12.0),wood,true)
- # Batch pickets in one draw call rather than 60 independently rendered boxes.
- var picket_mesh=BoxMesh.new();picket_mesh.size=Vector3(.042,1.75,.18);picket_mesh.material=wood
- var mm=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.mesh=picket_mesh;mm.instance_count=60
- for n in range(60):mm.set_instance_transform(n,Transform3D(Basis.IDENTITY,Vector3(9.06,.82,-5.3+n*.20)))
- var fence=MultiMeshInstance3D.new();fence.multimesh=mm;add_child(fence)
- box_part("Rear fence",Vector3(0,.85,12),Vector3(22,1.7,.12),wood,true)
  box_part("Threshold",Vector3(0,-.045,D/2+.14),Vector3(U.ft(16),.09,.36),slab,true)
  box_part("Side path",Vector3(W/2+.65,-.135,0),Vector3(.95,.08,D+1.1),slab,true)
+# The workshop stays playable; the roof and exterior are an independent architectural layer.
+func garage_envelope():
+ var siding=surface("white_planks_clean",Color("#d6d1bd"),.56)
+ var roof=surface("roof_slates_03",Color("#8c9190"),.65)
+ var fascia=paint(Color("#deddd1"),.6)
+ var flashing=paint(Color("#424c4d"),.6,.25)
+ var rise=U.ft(3.5);var half=W/2+.38;var angle=atan2(rise,half)
+ # Side wall cladding is interrupted at the existing window.
+ for x in [-W/2-.095,W/2+.095]:
+  if x<0:box_part("Side cladding",Vector3(x,H/2,0),Vector3(.035,H,D+.08),siding)
+  else:
+   var wz=-.75;var ww=1.55;var sill=1.03;var wh=1.15
+   box_part("Siding under window",Vector3(x,sill/2,wz),Vector3(.035,sill,ww),siding)
+   box_part("Siding above window",Vector3(x,(H+sill+wh)/2,wz),Vector3(.035,H-sill-wh,ww),siding)
+   for seg in [[-D/2,wz-ww/2],[wz+ww/2,D/2]]:
+    box_part("Siding beside window",Vector3(x,H/2,(seg[0]+seg[1])/2),Vector3(.035,H,seg[1]-seg[0]),siding)
+   for z in [wz-ww/2,wz+ww/2]:box_part("Exterior window casing",Vector3(x+.02,sill+wh/2,z),Vector3(.045,wh+.15,.09),fascia)
+   for y in [sill,sill+wh]:box_part("Exterior window sill",Vector3(x+.02,y,wz),Vector3(.08,.09,ww+.16),fascia)
+ box_part("Back siding",Vector3(0,H/2,-D/2-.095),Vector3(W+.18,H,.035),siding)
+ var opening=U.ft(16)
+ for side in [-1,1]:
+  box_part("Front siding",Vector3(side*(W+opening)/4,H/2,D/2+.103),Vector3((W-opening)/2,H,.035),siding)
+  box_part("Corner board",Vector3(side*(W/2+.06),H/2,D/2+.14),Vector3(.13,H,.07),fascia)
+  box_part("Door casing",Vector3(side*(opening/2+.05),1.13,D/2+.15),Vector3(.13,2.26,.08),fascia)
+ box_part("Front siding header",Vector3(0,(H+2.25)/2,D/2+.103),Vector3(opening,H-2.25,.035),siding)
+ # Gable infill meshes have actual triangular faces rather than a flat cube.
+ for z in [-D/2-.12,D/2+.12]:
+  var st=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
+  var verts=[Vector3(-W/2,H,z),Vector3(0,H+rise,z),Vector3(W/2,H,z)]
+  var order=[0,1,2] if z>0 else [2,1,0]
+  for k in order:
+   var v: Vector3=verts[k];st.set_uv(Vector2(v.x,v.y));st.add_vertex(v)
+  st.generate_normals()
+  var face=MeshInstance3D.new();face.mesh=st.commit()
+  var gable=siding.duplicate() as StandardMaterial3D;gable.cull_mode=BaseMaterial3D.CULL_DISABLED;face.material_override=gable;add_child(face)
+ for side in [-1,1]:
+  var length=sqrt(half*half+rise*rise)
+  var panel=box_part("Pitched roof",Vector3(side*half/2,H+rise/2+.06,0),Vector3(length,.13,D+.78),roof)
+  panel.rotation.z=-side*angle
+  for z in [-D/2-.39,D/2+.39]:
+   var board=box_part("Rake fascia",Vector3(side*half/2,H+rise/2+.01,z),Vector3(length,.19,.06),fascia)
+   board.rotation.z=-side*angle
+  box_part("Eave gutter",Vector3(side*half,H-.025,0),Vector3(.13,.13,D+.8),flashing)
+ box_part("Ridge flashing",Vector3(0,H+rise+.095,0),Vector3(.17,.07,D+.8),flashing)
+ porch_light=OmniLight3D.new();porch_light.position=Vector3(0,H-.12,D/2+.25);porch_light.omni_range=6.0;porch_light.light_color=Color("#ffd5a2");porch_light.shadow_enabled=true;add_child(porch_light)
+ var lamp=paint(Color("#fff3d3"),.4);lamp.emission_enabled=true;lamp.emission=Color("#ffdfa5")
+ box_part("Exterior lamp",Vector3(0,H-.12,D/2+.15),Vector3(.22,.10,.13),lamp)
+func place_scene(asset: String,p: Vector3,angle: float,collision: bool)->Node3D:
+ var path="res://assets/generated/setting/"+asset+".glb"
+ if not ResourceLoader.exists(path):error_count+=1;push_error("Missing setting "+asset);return null
+ var scene=load(path) as PackedScene
+ if scene==null:error_count+=1;return null
+ var pivot=Node3D.new();pivot.name=asset;property_root.add_child(pivot)
+ var model=scene.instantiate() as Node3D;pivot.add_child(model)
+ var b=mesh_bounds(model,pivot)
+ if b.size.x<1.0 or b.size.z<1.0 or b.size.y<1.0:error_count+=1;push_error("Invalid setting bounds "+asset);return null
+ model.position-=Vector3(b.get_center().x,b.position.y,b.get_center().z)
+ pivot.position=p;pivot.rotation.y=deg_to_rad(angle)
+ if collision:
+  for node in model.find_children("*","MeshInstance3D",true,false):
+   if node.mesh!=null:node.create_trimesh_collision()
+ places+=1
+ print("SETTING READY ",asset," ",U.length_label(b.size.x)," x ",U.length_label(b.size.z))
+ return pivot
+func property():
+ property_root=Node3D.new();property_root.name="Property";add_child(property_root)
+ garage_envelope()
+ var road=surface("asphalt_floor",Color("#91918e"),.5)
+ var slab=surface("concrete_floor",Color("#e1e7e8"),.65)
+ # Our lot faces a single street. The garage and future build pad remain ours.
+ box_part("Residential street",Vector3(0,-.125,19.1),Vector3(118,.17,7.2),road,true)
+ box_part("Sidewalk",Vector3(0,-.105,15.0),Vector3(118,.16,1.2),slab,true)
+ box_part("Home path",Vector3(-7.6,-.12,8.0),Vector3(1.1,.12,14),slab,true)
+ place_scene("ranch-house",Vector3(-14.5,-.10,3.5),0,true)
+ var row=place_scene("suburban-house-row",Vector3(0,-.12,43.2),180,false)
+ # Use actual tree meshes from the authored backdrop, not procedural trees.
+ if row!=null:
+  var trees:Array[Node3D]=[]
+  for n in row.find_children("*","Node3D",true,false):
+   if not str(n.name).to_lower().contains("tree"):continue
+   if n is MeshInstance3D or n.find_children("*","MeshInstance3D",true,false).is_empty():continue
+   var ancestor=n.get_parent();var nested=false
+   while ancestor!=row and ancestor!=null:
+    if str(ancestor.name).to_lower().contains("tree"):nested=true;break
+    ancestor=ancestor.get_parent()
+   if not nested:trees.append(n)
+  if not trees.is_empty():
+   var points=[Vector3(-6.6,-.10,-7.0),Vector3(10.0,-.10,-6.2),Vector3(-22.5,-.10,10.0),Vector3(13.5,-.10,12.3)]
+   for t in range(points.size()):
+    var source=trees[t%trees.size()]
+    var copy=source.duplicate() as Node3D;property_root.add_child(copy);copy.position=points[t];copy.rotation.y=t*1.3;copy.scale=source.global_transform.basis.get_scale()
+   print("SETTING TREES ",points.size())
+  else:print("SETTING TREES: source node hierarchy has no standalone tree root")
+ # The public road is walkable; block only the far edge and sides of the current slice.
+ var edge_material=paint(Color.TRANSPARENT);edge_material.transparency=BaseMaterial3D.TRANSPARENCY_ALPHA
+ for x in [-39.0,39.0]:
+  var bound=box_part("World boundary",Vector3(x,1.0,0),Vector3(.2,3,50),edge_material,true);bound.visible=false
+ for z in [-24.0,23.0]:
+  var bound=box_part("World boundary",Vector3(0,1.0,z),Vector3(78,3,.2),edge_material,true);bound.visible=false
+ for x in [-20.0,15.0]:
+  var l=OmniLight3D.new();l.position=Vector3(x,5.7,23.0);l.omni_range=13.0;l.light_color=Color("#ffd7ad");add_child(l);street_lights.append(l)
 func mesh_bounds(node: Node3D,root: Node3D)->AABB:
  var combined=AABB();var first=true
  for n in node.find_children("*","MeshInstance3D",true,false):
@@ -202,9 +303,9 @@ func props():
  imported_prop("tool_cart",Vector3(2.65,0,-.50),U.inch(35),-90,true)
  imported_prop("steel_frame_shelves_02",Vector3(-W/2+.50,0,.60),U.inch(76),90,true)
 func controller():
- player=CharacterBody3D.new();add_child(player);player.position=Vector3(0,.02,2.20)
+ player=CharacterBody3D.new();add_child(player);player.position=Vector3(1.5,.02,9.5)
  var col=CollisionShape3D.new();var shape=CapsuleShape3D.new();shape.radius=.24;shape.height=1.76;col.shape=shape;col.position.y=.88;player.add_child(col)
- camera=Camera3D.new();player.add_child(camera);camera.position.y=U.ft(5)+U.inch(8);camera.fov=60;camera.near=.045;camera.far=80;camera.current=true
+ camera=Camera3D.new();player.add_child(camera);camera.position.y=U.ft(5)+U.inch(8);camera.fov=60;camera.near=.045;camera.far=120;camera.current=true
 func ui_style(c: Color,edge: Color=Color.TRANSPARENT)->StyleBoxFlat:
  var style=StyleBoxFlat.new();style.bg_color=c;style.set_corner_radius_all(9);style.set_border_width_all(1);style.border_color=edge
  style.content_margin_left=14;style.content_margin_right=14;style.content_margin_top=8;style.content_margin_bottom=8
@@ -215,9 +316,13 @@ func make_hud():
  var panel=PanelContainer.new();root.add_child(panel);panel.position=Vector2(32,22);panel.add_theme_stylebox_override("panel",ui_style(Color("#17201ede"),Color("#70807966")));panel.mouse_filter=Control.MOUSE_FILTER_IGNORE
  var stack=VBoxContainer.new();panel.add_child(stack);stack.mouse_filter=Control.MOUSE_FILTER_IGNORE;stack.add_theme_constant_override("separation",2)
  status=Label.new();stack.add_child(status);status.add_theme_font_size_override("font_size",22);status.add_theme_color_override("font_color",Color("#f3f1e8"))
- var label=Label.new();stack.add_child(label);label.text="HOME  /  GARAGE";label.add_theme_font_size_override("font_size",11);label.modulate=Color("#bdcbbf")
+ location_label=Label.new();stack.add_child(location_label);location_label.text="HOME  /  PROPERTY";location_label.add_theme_font_size_override("font_size",11);location_label.modulate=Color("#bdcbbf")
  var btn=Button.new();root.add_child(btn);btn.text="Day / Night";btn.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT);btn.offset_left=-170;btn.offset_right=-32;btn.offset_top=22;btn.offset_bottom=66
  btn.add_theme_stylebox_override("normal",ui_style(Color("#17201ede"),Color("#70807966")));btn.add_theme_stylebox_override("pressed",ui_style(Color("#495c50")));btn.add_theme_stylebox_override("hover",ui_style(Color("#32443a")));btn.add_theme_font_size_override("font_size",15);btn.focus_mode=Control.FOCUS_NONE;btn.pressed.connect(func():set_night(not night))
+ var credits=Button.new();root.add_child(credits);credits.text="Credits";credits.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT);credits.offset_left=-126;credits.offset_right=-32;credits.offset_top=-62;credits.offset_bottom=-20
+ credits.add_theme_stylebox_override("normal",ui_style(Color("#17201ede")));credits.add_theme_font_size_override("font_size",13)
+ var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Ranch House and Suburban House Row by vinish.dev\nhttps://vinish.dev/free-3d-models/\nCC BY 4.0 — https://creativecommons.org/licenses/by/4.0/\nAdapted placement; tree instances reused.\nWorkshop models and textures: Poly Haven (CC0).";root.add_child(dialog)
+ credits.pressed.connect(func():dialog.popup_centered(Vector2i(670,260)))
  var aim=Label.new();root.add_child(aim);aim.text="·";aim.add_theme_font_size_override("font_size",24);aim.set_anchors_and_offsets_preset(Control.PRESET_CENTER);aim.offset_left=-4;aim.offset_top=-16;aim.modulate=Color(1,1,1,.72);aim.mouse_filter=Control.MOUSE_FILTER_IGNORE
 func _unhandled_input(e):
  if visual or smoke:return
@@ -241,16 +346,19 @@ func _physics_process(dt):
  var dir=Vector3(v.x,0,v.y).limit_length().rotated(Vector3.UP,yaw)
  player.velocity.x=move_toward(player.velocity.x,dir.x*2.4,dt*15);player.velocity.z=move_toward(player.velocity.z,dir.z*2.4,dt*15)
  player.velocity.y-=9.81*dt;player.move_and_slide()
+ if is_instance_valid(location_label):
+  location_label.text="HOME  /  GARAGE" if absf(player.position.x)<W/2 and absf(player.position.z)<D/2 else "HOME  /  PROPERTY"
 func capture(folder: String):
- if imported!=EXPECTED_PROPS or error_count!=0 or folder.is_empty():get_tree().quit(1);return
+ if imported!=EXPECTED_PROPS or places!=EXPECTED_PLACES or error_count!=0 or folder.is_empty():get_tree().quit(1);return
  DirAccess.make_dir_recursive_absolute(folder)
  for mode in [false,true]:
   set_night(mode)
-  for shot in [0,1,2]:
-   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(0,.02,5.80)]
-   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(0,1.3,-2.0)]
+  for shot in [0,1,2,3,4]:
+   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0)]
+   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0)]
    player.position=positions[shot];player.rotation=Vector3.ZERO;camera.rotation=Vector3.ZERO
    camera.look_at(targets[shot],Vector3.UP)
+   if is_instance_valid(location_label):location_label.text="HOME  /  GARAGE" if shot<2 else "HOME  /  PROPERTY"
    for i in range(16):await get_tree().process_frame
    await RenderingServer.frame_post_draw
    var img=get_viewport().get_texture().get_image()

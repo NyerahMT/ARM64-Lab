@@ -22,3 +22,6 @@ Poly Haven (https://polyhaven.com), CC0 asset downloads, attribution to their au
 
 ## V0.2 visual refinement
 Imported painted wooden table repurposed as a starter workbench and bench vice; imperial prop scale, neutral-graded concrete/plaster (original maps unchanged), wood and grass-path materials, glazing, sash, sill, slab joints, outlets, task lighting and fence. Six mobile-rendered views with HUD. No trees, lathe, house or new gameplay yet. Software rendering is not proof of iOS GPU performance.
+
+## V0.3: place before gameplay
+A real residential setting assembled around a 24 × 22 ft starter garage, imported Ranch House and Suburban House Row from vinish.dev (CC BY 4.0; see in-game Credits and setting provenance), a residential street, sidewalk, large usable yard and pitched-roof workshop. Home is an exterior shell, not yet a playable interior; neighboring houses are backdrop outside the current walkable slice. Actual authored house assets required, no substitute boxes if unavailable. No gameplay expansion. Ten day/night review views and automated GLB integrity/mesh-budget checks. Layout and aesthetic acceptance require human review.
