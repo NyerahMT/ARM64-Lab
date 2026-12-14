@@ -40,15 +40,47 @@ try:
     raw=read(url);glb(raw);record("robot.glb",raw,url,"CC0","https://www.innerscene.com/tools/library/3d-parts/"+robot)
 except Exception as e:
     print("OPTIONAL ROBOT ASSET UNAVAILABLE",str(e),flush=True)
-# Resolve official Poly Haven 1K HDR metadata and integrity fields.
-meta=json.loads(read("https://api.polyhaven.com/files/workshop"))
-if isinstance(meta.get("data"),dict):meta=meta["data"]
-rec=meta["hdr"]["1k"]["hdr"]
-raw=read(rec["url"])
-assert raw.startswith((b"#?RADIANCE",b"#?RGBE"))
-if rec.get("md5"):assert hashlib.md5(raw).hexdigest()==rec["md5"]
-if rec.get("size"):assert len(raw)==rec["size"]
-record("workshop.hdr",raw,rec["url"],"CC0","https://polyhaven.com/a/workshop")
+# Poly Haven HDRIs use a different manifest layout from material textures.
+# Select the actual 1K .hdr file by metadata URL, never assume a top-level key.
+def hdr_records(node):
+    if isinstance(node,dict):
+        url=node.get("url")
+        if isinstance(url,str) and url.split("?")[0].lower().endswith("/workshop_1k.hdr"):
+            yield node
+        for value in node.values():
+            yield from hdr_records(value)
+    elif isinstance(node,list):
+        for value in node:
+            yield from hdr_records(value)
+def validate_hdr(raw,rec):
+    assert raw.startswith((b"#?RADIANCE",b"#?RGBE")), "not Radiance HDR"
+    assert b"-Y 512 +X 1024" in raw[:4096] or b"+Y 512 +X 1024" in raw[:4096], "not a 1024x512 panorama"
+    if rec.get("md5"):assert hashlib.md5(raw).hexdigest()==rec["md5"]
+    if rec.get("size"):assert len(raw)==rec["size"]
+fixture={"hdri":{"1k":{"HDR":{"url":"https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/workshop_1k.hdr","size":1234},"EXR":{"url":"https://example.test/workshop_1k.exr"}}}}
+assert len(list(hdr_records(fixture)))==1
+assert list(hdr_records({"files":[fixture]}))[0]["size"]==1234
+assert not list(hdr_records({"hdr":{"url":"https://example.test/workshop_2k.hdr"}}))
+print("HDR METADATA REGRESSION PASS",flush=True)
+candidates=[]
+try:
+    meta=json.loads(read("https://api.polyhaven.com/files/workshop"))
+    print("HDR METADATA KEYS",list(meta),flush=True)
+    candidates=list(hdr_records(meta))
+except Exception as exc:
+    print("HDR METADATA UNAVAILABLE",str(exc),flush=True)
+# Official CDN fallback; require actual 1K HDR format, not HTML or EXR.
+cdn="https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/workshop_1k.hdr"
+if not any(r["url"]==cdn for r in candidates):candidates.append({"url":cdn})
+errors=[]
+for rec in candidates:
+    try:
+        raw=read(rec["url"]);validate_hdr(raw,rec)
+        record("workshop.hdr",raw,rec["url"],"CC0","https://polyhaven.com/a/workshop")
+        break
+    except Exception as exc:
+        errors.append((rec["url"],str(exc)))
+else:raise RuntimeError("No valid workshop HDRI: "+repr(errors))
 url="https://ambientcg.com/get?file=Metal009_1K-JPG.zip"
 with zipfile.ZipFile(io.BytesIO(read(url))) as z:
     for suffix,name in [("_Color.jpg","steel_color.jpg"),("_Roughness.jpg","steel_roughness.jpg"),("_NormalGL.jpg","steel_normal.jpg")]:
