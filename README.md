@@ -37,3 +37,6 @@ See ART_DIRECTION.md. Matte world surfaces, simplified imported material respons
 
 ## V0.7: grounded, lived-in property
 Continuous crowned road, tapered shoulders, flared graded driveway, panel joints and sidewalk; authored neighborhood bins and mailbox reused, a designated future construction pad, simple utility and landscaping details, pegboard, consumables and shop storage. Keep the lathe visual prototype and collision regression unchanged. New grade-ray tests and twenty screenshot angles. Visual acceptance and device performance remain manual gates.
+
+## V0.8: first physical interaction and sound pass
+Dedicated Interact button (E on desktop), crosshair-directed 2.65 m reach and wall occlusion; garage light switch, animated sectional door with occupied-opening protection, wrench carry and horizontal-surface placement, lathe inspection. Preview comparison appears only in work view. Original generated WAV ambience and Foley: crossfaded day/night and indoor/outdoor beds, localized electrical hum, surface-specific distance-triggered footsteps, switch, metal and door sounds. No recorded sound library, music or cutting simulation yet. Automated asset/interaction tests do not establish audible quality or iOS playback; validate on device.

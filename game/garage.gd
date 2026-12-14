@@ -5,6 +5,22 @@ const D=22.0*U.FOOT
 const H=9.0*U.FOOT
 const Grass=preload("res://lawn.gd")
 const Machine=preload("res://machine_study.gd")
+const Interact=preload("res://interaction.gd")
+const Sound=preload("res://world_audio.gd")
+var interaction: Node3D
+var audio: Node3D
+var wrench: Node3D
+var wrench_home: Vector3
+var door_panels:Array[Node3D]=[]
+var door_body:StaticBody3D
+var door_fraction=1.0
+var door_target=1.0
+var lights_on=true
+var switch_mesh:MeshInstance3D
+var fixture_meshes:Array[MeshInstance3D]=[]
+var prompt:Label
+var preview_button:Button
+var pending_interact=false
 var machine: Node3D
 var inspection=false
 var inspection_camera: Camera3D
@@ -57,9 +73,12 @@ func _ready():
  make_machine()
  site.shop_details()
  controller()
+ make_interactions()
+ audio=Sound.new();add_child(audio);audio.setup()
  make_lawn()
  if not smoke:make_hud()
  set_night(false)
+ if not smoke and not visual:audio.start()
  if smoke:
   if imported!=EXPECTED_PROPS or places!=EXPECTED_PLACES or error_count!=0 or U.length_label(W)!="24 ft 0 in" or absf(U.inch(1)-.0254)>.00001:
    push_error("SELF MADE SMOKE FAIL");get_tree().quit(1);return
@@ -138,9 +157,13 @@ func set_night(on: bool):
  env.ambient_light_energy=.29 if on else .53
  sun.light_color=Color("#9db6eb") if on else Color("#ffe1b5")
  sun.light_energy=.055 if on else 1.25
- for l in bulbs:l.light_energy=1.2 if on else .18
+ for l in bulbs:l.light_energy=(1.2 if on else .18) if lights_on else 0.0
  window_fill.light_energy=.035 if on else .55
- work_light.light_energy=1.08 if on else .36
+ work_light.light_energy=(1.08 if on else .36) if lights_on else 0.0
+ for fixture in fixture_meshes:
+  var material=fixture.material_override as StandardMaterial3D
+  if material!=null:material.emission_enabled=lights_on
+ if is_instance_valid(audio):audio.set_context(on,is_inside(),lights_on)
  porch_light.light_energy=1.55 if on else 0.0
  for l in street_lights:l.light_energy=1.1 if on else 0.0
  if is_instance_valid(status):status.text="11:20 PM" if on else "4:35 PM"
@@ -185,8 +208,14 @@ func architecture():
   box_part("Door jamb",Vector3(sign_*opening/2,1.13,D/2-.12),Vector3(.09,2.26,.13),trim,true)
   box_part("Door track",Vector3(sign_*(opening/2+.06),H-.14,D/2-1.20),Vector3(.05,.07,2.35),steel)
  box_part("Door header",Vector3(0,(H+2.25)/2,D/2),Vector3(opening,H-2.25,.18),wall,true)
+ # Five moving sectional panels; collision is enabled only once closed.
  for i in range(5):
-  box_part("Sectional panel",Vector3(0,H-.16,D/2-.25-i*.43),Vector3(opening,.045,.42),trim)
+  var panel=box_part("Sectional panel",Vector3.ZERO,Vector3(opening,.44,.065),trim)
+  door_panels.append(panel)
+  var seam=MeshInstance3D.new();var seam_mesh=BoxMesh.new();seam_mesh.size=Vector3(opening-.08,.018,.012);seam.mesh=seam_mesh;seam.material_override=dark;panel.add_child(seam);seam.position=Vector3(0,-.205,.039)
+ door_body=StaticBody3D.new();door_body.name="ClosedDoorCollision";add_child(door_body);door_body.position=Vector3(0,1.10,D/2-.14)
+ var door_col=CollisionShape3D.new();var door_shape=BoxShape3D.new();door_shape.size=Vector3(opening,2.20,.09);door_col.shape=door_shape;door_col.disabled=true;door_body.add_child(door_col)
+ pose_door(1.0)
  for x in [-W/2+.09,W/2-.09]:
   box_part("Base trim",Vector3(x,.055,0),Vector3(.045,.11,D-.16),trim)
  box_part("Back base trim",Vector3(0,.055,-D/2+.09),Vector3(W-.16,.11,.045),trim)
@@ -200,16 +229,16 @@ func architecture():
    for dx in [-.012,.012]:box_part("Outlet slot",Vector3(x+dx,y,-D/2+.112),Vector3(.005,.019,.004),dark)
  box_part("Service conduit",Vector3(2.85,1.55,-D/2+.115),Vector3(.026,2.15,.027),steel)
  box_part("Switch plate",Vector3(2.85,1.20,-D/2+.133),Vector3(.075,.12,.02),trim)
- box_part("Switch",Vector3(2.85,1.20,-D/2+.15),Vector3(.018,.044,.02),dark)
+ switch_mesh=box_part("Switch",Vector3(2.85,1.20,-D/2+.15),Vector3(.018,.044,.02),dark)
  # A restrained industrial lighting layout with fixture housings.
  for z in [-1.60,1.28]:
   box_part("Fixture body",Vector3(0,H-.10,z),Vector3(2.05,.12,.18),dark)
-  box_part("Diffuser",Vector3(0,H-.17,z),Vector3(1.96,.04,.14),light)
+  fixture_meshes.append(box_part("Diffuser",Vector3(0,H-.17,z),Vector3(1.96,.04,.14),light))
   var l=OmniLight3D.new();l.position=Vector3(0,H-.25,z);l.omni_range=5.4;l.light_color=Color("#ffead3");l.shadow_enabled=true;l.light_size=.23;l.shadow_blur=1.6;add_child(l);bulbs.append(l)
  window_fill=OmniLight3D.new();window_fill.position=Vector3(W/2-.35,1.75,-.75);window_fill.omni_range=4.4;window_fill.light_color=Color("#c5dfff");add_child(window_fill)
  work_light=SpotLight3D.new();work_light.position=Vector3(-1.7,2.35,-D/2+.68);work_light.rotation_degrees=Vector3(-78,0,0);work_light.spot_range=3.1;work_light.spot_angle=50;work_light.light_color=Color("#fff1d9");work_light.shadow_enabled=true;work_light.shadow_blur=1.6;add_child(work_light)
  box_part("Task fixture",Vector3(-1.7,2.45,-D/2+.62),Vector3(1.34,.08,.14),dark)
- box_part("Task diffuser",Vector3(-1.7,2.40,-D/2+.62),Vector3(1.25,.025,.10),light)
+ fixture_meshes.append(box_part("Task diffuser",Vector3(-1.7,2.40,-D/2+.62),Vector3(1.25,.025,.10),light))
  box_part("Threshold",Vector3(0,-.045,D/2+.14),Vector3(U.ft(16),.09,.36),slab,true)
  box_part("Side path",Vector3(W/2+.65,ROAD_Y-.04,0),Vector3(.95,.08,D+1.1),slab,true)
 # The workshop stays playable; the roof and exterior are an independent architectural layer.
@@ -354,7 +383,8 @@ func props():
  var span=minf(size.x*.29,.76)
  imported_prop("bench_vice_01",bench.position+Vector3(-span,top,.08),U.inch(7.5),0,true)
  imported_prop("metal_tool_chest",bench.position+Vector3(span,top,-.08),U.inch(24),0,true)
- imported_prop("ratchet_wrench",bench.position+Vector3(0,top,.17),U.inch(1.0),20,false)
+ wrench=imported_prop("ratchet_wrench",bench.position+Vector3(0,top,.17),U.inch(1.0),20,false)
+ if wrench!=null:wrench_home=wrench.position
  imported_prop("tool_cart",Vector3(2.65,0,1.8),U.inch(35),-90,true)
  imported_prop("steel_frame_shelves_02",Vector3(-W/2+.50,0,.60),U.inch(76),90,true)
 func make_machine():
@@ -372,7 +402,8 @@ func set_inspection(on:bool):
   inspection_camera.make_current()
  else:camera.make_current()
  machine.set_preview(false)
- if is_instance_valid(work_button):work_button.text="Leave work view" if on else "Inspect lathe"
+ if is_instance_valid(work_button):work_button.text="Back" if on else "Interact"
+ if is_instance_valid(preview_button):preview_button.visible=on
  if is_instance_valid(readout):
   readout.visible=on
   readout.text="LATHE / VISUAL STUDY    •    4.000 in stock bore"
@@ -398,19 +429,22 @@ func make_hud():
  credits.add_theme_stylebox_override("normal",ui_style(Color("#17201ede")));credits.add_theme_font_size_override("font_size",13)
  var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Ranch House and Suburban House Row by vinish.dev\nhttps://vinish.dev/free-3d-models/\nCC BY 4.0 — https://creativecommons.org/licenses/by/4.0/\nAdapted placement; tree instances reused.\nWorkshop models and textures: Poly Haven (CC0).";root.add_child(dialog)
  credits.pressed.connect(func():dialog.popup_centered(Vector2i(670,260)))
- work_button=Button.new();root.add_child(work_button);work_button.text="Inspect lathe";work_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);work_button.offset_left=32;work_button.offset_right=222;work_button.offset_top=-66;work_button.offset_bottom=-20
- work_button.add_theme_stylebox_override("normal",ui_style(Color("#243c37")));work_button.focus_mode=Control.FOCUS_NONE
- work_button.pressed.connect(func():set_inspection(not inspection))
- var preview=Button.new();root.add_child(preview);preview.text="Compare +.030 in";preview.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);preview.offset_left=240;preview.offset_right=425;preview.offset_top=-66;preview.offset_bottom=-20
- preview.add_theme_stylebox_override("normal",ui_style(Color("#243c37")));preview.focus_mode=Control.FOCUS_NONE
- preview.pressed.connect(func():
-  if not inspection:set_inspection(true)
+ work_button=Button.new();root.add_child(work_button);work_button.text="Interact";work_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT);work_button.offset_left=-206;work_button.offset_right=-32;work_button.offset_top=-151;work_button.offset_bottom=-83
+ work_button.add_theme_stylebox_override("normal",ui_style(Color("#243c37"),Color("#819b87")));work_button.add_theme_stylebox_override("pressed",ui_style(Color("#536f5c")));work_button.add_theme_font_size_override("font_size",22);work_button.focus_mode=Control.FOCUS_NONE
+ work_button.pressed.connect(func():pending_interact=true)
+ prompt=Label.new();root.add_child(prompt);prompt.set_anchors_and_offsets_preset(Control.PRESET_CENTER);prompt.offset_left=-220;prompt.offset_right=220;prompt.offset_top=27;prompt.offset_bottom=58;prompt.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;prompt.add_theme_font_size_override("font_size",17);prompt.add_theme_color_override("font_shadow_color",Color(0,0,0,.9));prompt.add_theme_constant_override("shadow_offset_y",2);prompt.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ preview_button=Button.new();root.add_child(preview_button);preview_button.text="Compare +.030 in";preview_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);preview_button.offset_left=32;preview_button.offset_right=245;preview_button.offset_top=-66;preview_button.offset_bottom=-20
+ preview_button.add_theme_stylebox_override("normal",ui_style(Color("#243c37")));preview_button.focus_mode=Control.FOCUS_NONE;preview_button.visible=false
+ preview_button.pressed.connect(func():
+  if not inspection:return
   machine.set_preview(not machine.overbore)
   readout.text="BORE PREVIEW  /  4.030 in   •   .015 in per side" if machine.overbore else "BORE PREVIEW  /  4.000 in stock")
  readout=Label.new();root.add_child(readout);readout.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE);readout.offset_left=300;readout.offset_right=-205;readout.offset_top=35;readout.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER;readout.add_theme_font_size_override("font_size",17);readout.visible=false;readout.mouse_filter=Control.MOUSE_FILTER_IGNORE
  var aim=Label.new();root.add_child(aim);aim.text="·";aim.add_theme_font_size_override("font_size",24);aim.set_anchors_and_offsets_preset(Control.PRESET_CENTER);aim.offset_left=-4;aim.offset_top=-16;aim.modulate=Color(1,1,1,.72);aim.mouse_filter=Control.MOUSE_FILTER_IGNORE
 func _unhandled_input(e):
- if visual or smoke or inspection:return
+ if visual or smoke:return
+ if e is InputEventKey and e.pressed and not e.echo and e.keycode==KEY_E:pending_interact=true;return
+ if inspection:return
  if e is InputEventKey and e.pressed and e.keycode==KEY_N:set_night(not night)
  if e is InputEventScreenTouch:
   if e.pressed:
@@ -425,6 +459,72 @@ func _unhandled_input(e):
  if e is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):look(e.relative)
 func look(delta: Vector2):
  yaw-=delta.x*.004;pitch=clampf(pitch-delta.y*.004,-1.35,1.35);player.rotation.y=yaw;camera.rotation.x=pitch
+func is_inside()->bool:
+ return is_instance_valid(player) and absf(player.position.x)<W/2 and absf(player.position.z)<D/2
+func pose_door(amount:float):
+ # Section centers travel up the jamb, then back along the ceiling.
+ for k in range(door_panels.size()):
+  var panel=door_panels[k]
+  var closed_y=.22+k*.44
+  var open_z=D/2-.28-(4-k)*.44
+  panel.position=Vector3(0,lerpf(closed_y,H-.24,amount),lerpf(D/2-.14,open_z,amount))
+  panel.rotation.x=-PI*.5*amount
+func update_door(dt:float):
+ if not is_instance_valid(player):return
+ # Never close on a player in the opening.
+ if door_target<.5 and absf(player.position.z-D/2)<.60 and absf(player.position.x)<U.ft(8)+.35:
+  door_target=1.0
+ if is_equal_approx(door_fraction,door_target):return
+ door_fraction=move_toward(door_fraction,door_target,dt/2.3)
+ pose_door(door_fraction)
+ var shape=door_body.get_child(0) as CollisionShape3D
+ shape.set_deferred("disabled",door_fraction>.001)
+func toggle_door():
+ door_target=0.0 if door_target>.5 else 1.0
+ if door_target>.5:(door_body.get_child(0) as CollisionShape3D).set_deferred("disabled",true)
+ audio.effect("door",Vector3(0,1.5,D/2))
+func toggle_lights():
+ lights_on=not lights_on
+ switch_mesh.rotation.x=.35 if lights_on else -.35
+ set_night(night)
+ audio.effect("switch",switch_mesh.global_position)
+func make_interactions():
+ interaction=Interact.new();add_child(interaction)
+ interaction.setup(camera,player,wrench)
+ interaction.register("lathe",machine,Vector3(0,1.05,.47),Vector3(2.25,1.14,.23))
+ interaction.register("lights",self,Vector3(2.85,1.20,-D/2+.24),Vector3(.32,.40,.20))
+ interaction.register("door",self,Vector3(U.ft(8)+.14,1.27,D/2-.22),Vector3(.26,.42,.31))
+ interaction.register("wrench",wrench,Vector3(0,.045,0),Vector3(.23,.13,.23))
+ # A distinct wall-mounted garage-door control.
+ var button_mat=paint(Color("#343c41"))
+ box_part("Garage door control",Vector3(U.ft(8)+.14,1.27,D/2-.14),Vector3(.105,.18,.035),button_mat)
+ box_part("Garage door pushbutton",Vector3(U.ft(8)+.14,1.28,D/2-.168),Vector3(.055,.065,.025),paint(Color("#d4d8cb")))
+func interact_now():
+ if inspection:set_inspection(false);return
+ if interaction.carrying:
+  if interaction.place():audio.effect("metal",wrench.global_position)
+  return
+ match interaction.focus():
+  "lathe":set_inspection(true);audio.effect("switch",machine.global_position)
+  "lights":toggle_lights()
+  "door":toggle_door()
+  "wrench":
+   var at=wrench.global_position
+   if interaction.pickup():audio.effect("metal",at)
+func refresh_prompt():
+ if not is_instance_valid(prompt):return
+ if inspection:
+  prompt.text="";work_button.text="Back";return
+ work_button.text="Interact"
+ if interaction.carrying:
+  prompt.text="Place wrench" if not interaction.placement().is_empty() else "Aim at a nearby surface"
+  return
+ match interaction.focus():
+  "lathe":prompt.text="Inspect lathe"
+  "lights":prompt.text="Turn lights off" if lights_on else "Turn lights on"
+  "door":prompt.text="Close garage door" if door_target>.5 else "Open garage door"
+  "wrench":prompt.text="Pick up wrench"
+  _:prompt.text=""
 func make_lawn():
  lawn=Grass.new();lawn.name="InstancedLawn";add_child(lawn)
  # Explicit exclusion masks match solid architecture and paving. The
@@ -444,6 +544,8 @@ func world_smoke():
  # Let Jolt register collision objects; verify the actual step controller.
  await get_tree().physics_frame
  await get_tree().physics_frame
+ if not interaction.validate() or not audio.validate():
+  push_error("WORLD REGRESSION FAIL: interaction or audio");get_tree().quit(1);return
  if not machine.validate():
   push_error("WORLD REGRESSION FAIL: machine study");get_tree().quit(1);return
  var result=await Walk.regression(self)
@@ -464,7 +566,15 @@ func world_smoke():
  print("SELF MADE SMOKE PASS: six imported props, two residential scenes, walkable grade, step and grass tests")
  get_tree().quit()
 func _physics_process(dt):
- if visual or smoke or inspection:return
+ if visual or smoke:return
+ update_door(dt)
+ if pending_interact:
+  pending_interact=false;interact_now()
+ refresh_prompt()
+ audio.set_context(night,is_inside(),lights_on)
+ audio.tick(dt)
+ if inspection:return
+ var old_pos=player.position
  var v=stick+Vector2(float(Input.is_physical_key_pressed(KEY_D))-float(Input.is_physical_key_pressed(KEY_A)),float(Input.is_physical_key_pressed(KEY_S))-float(Input.is_physical_key_pressed(KEY_W)))
  var dir=Vector3(v.x,0,v.y).limit_length().rotated(Vector3.UP,yaw)
  player.velocity.x=move_toward(player.velocity.x,dir.x*2.4,dt*15);player.velocity.z=move_toward(player.velocity.z,dir.z*2.4,dt*15)
@@ -477,11 +587,17 @@ func _physics_process(dt):
  if not stepped:
   player.velocity.y-=9.81*dt;player.move_and_slide()
  camera.position.y=lerpf(camera.position.y,EYE,1.0-exp(-14.0*dt))
+ audio.walked(Vector2(player.position.x-old_pos.x,player.position.z-old_pos.z).length(),player.is_on_floor() or stepped,foot_surface(),player.global_position)
  grass_timer+=dt
  if grass_timer>.24:
   grass_timer=0.0;lawn.refresh(player.position)
  if is_instance_valid(location_label):
   location_label.text="HOME  /  GARAGE" if absf(player.position.x)<W/2 and absf(player.position.z)<D/2 else "HOME  /  PROPERTY"
+func foot_surface()->String:
+ var p=player.position
+ if is_inside() or (absf(p.x)<W/2+.65 and p.z>D/2 and p.z<16.15) or p.z>=14.8:return "concrete"
+ if p.x>5.8 and p.x<12.4 and p.z>-8 and p.z<-2:return "gravel"
+ return "grass"
 func capture(folder: String):
  if imported!=EXPECTED_PROPS or places!=EXPECTED_PLACES or error_count!=0 or folder.is_empty():get_tree().quit(1);return
  DirAccess.make_dir_recursive_absolute(folder)
@@ -500,6 +616,7 @@ func capture(folder: String):
    if shot==7:
     machine.set_preview(true);readout.text="BORE PREVIEW / 4.030 in • .015 in per side"
    lawn.refresh(player.position,true)
+   refresh_prompt()
    if is_instance_valid(location_label):location_label.text="HOME  /  GARAGE" if shot<2 else "HOME  /  PROPERTY"
    for i in range(16):await get_tree().process_frame
    await RenderingServer.frame_post_draw
