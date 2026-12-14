@@ -9,6 +9,8 @@ uniform sampler2D thermal_lut : filter_linear, repeat_disable;
 uniform vec2 grid_size = vec2(201.0,35.0);
 uniform vec2 physical_size = vec2(0.17,0.0289);
 uniform bool thermal_view=false;
+uniform bool eco_mode=false;
+varying vec3 eco_shape;
 uniform sampler2D steel_color : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D steel_roughness : filter_linear_mipmap, repeat_enable;
 uniform sampler2D steel_normal : hint_normal, filter_linear_mipmap, repeat_enable;
@@ -121,7 +123,13 @@ void vertex(){
  plate_pos=VERTEX.xz+vec2(MODEL_MATRIX[3].x,0.0);
  vec2 domain=plate_pos/physical_size+vec2(.5);
  field_uv=(domain*(grid_size-vec2(1.0))+vec2(.5))/grid_size;
- surface_y=height_m(field_uv);
+ if(eco_mode){
+  eco_shape=reconstructed_surface(field_uv);
+  surface_y=eco_shape.x*.001;
+ }else{
+  surface_y=height_m(field_uv);
+  eco_shape=vec3(surface_y*1000.0,0.0,0.0);
+ }
  VERTEX.y+=surface_y;
  NORMAL=vec3(0.0,1.0,0.0);
 }
@@ -170,7 +178,9 @@ void fragment(){
  float liquid=state.b;
  vec3 reconstructed=vec3(surface_y*1000.0,0.0,0.0);
  if(!thermal_view && (peak>800.0 || abs(surface_y)>.000001)){
-  reconstructed=reconstructed_surface(field_uv);
+  // Mobile computes the same continuous slopes per vertex and interpolates
+  // them across the dense mesh, avoiding 16 reads for every covered pixel.
+  reconstructed=eco_mode?eco_shape:reconstructed_surface(field_uv);
  }
  float h=reconstructed.x;
  float melted=smoothstep(1450.0,1760.0,peak);
@@ -193,8 +203,8 @@ void fragment(){
  ALBEDO=mix(ALBEDO,wet,melt);
  METALLIC=mix(.95,1.0,melt);
  // A single clean weld finish. No per-cell cooling-rate roughness patches.
- float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.32,bead);
- ROUGHNESS=mix(solid_rough,.11,melt);
+ float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.39,bead);
+ ROUGHNESS=mix(solid_rough,.16,melt);
  SPECULAR=.5;
  // Analytic height-field normals are continuous across mesh triangles
  // and stitched LOD boundaries. Plate texture stays off the deposited metal.
@@ -207,7 +217,7 @@ void fragment(){
   NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.15*(1.0-melt)*(1.0-bead));
   if(peak>800.0 || abs(h)>.001){
    AO=contact_occlusion(field_uv,reconstructed);
-   AO_LIGHT_AFFECT=.25;
+   AO_LIGHT_AFFECT=.45;
   }
  }
  // Restrained thermal radiance; no opaque brown/orange liquid paint.

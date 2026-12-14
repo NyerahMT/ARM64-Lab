@@ -56,6 +56,8 @@ var plate_mesh_high:ArrayMesh
 const TILE_COUNT:int=16
 const TILE_WIDTH:float=.170/TILE_COUNT
 var workshop_shadows:bool=true
+var eco_mode:bool=false
+var current_shadow_mode:bool=true
 var inspection_light:SpotLight3D
 var last_balance_revision:int=-1
 var balance_timer:float=0.0
@@ -121,6 +123,7 @@ func _ready():
   else:push_error("WELD LAB FAIL numerical regression");get_tree().quit(1)
   return
  lighting();architecture();light_lab();build_bench();build_plate();build_torch()
+ set_eco(OS.has_feature("mobile") and not visual)
  if error_count!=0 or imported!=3:push_error("WELD LAB FAIL garage assets");get_tree().quit(1);return
  camera=Camera3D.new();add_child(camera);camera.fov=36;camera.near=.002;camera.far=35;camera.make_current()
  make_reflection();make_audio();make_hud();update_visuals()
@@ -337,6 +340,17 @@ func validate_plate_lod()->bool:
   print("WELD LOD MESH vertices=",vertices.size()," triangles=",ids.size()/3.0," shared edge=",edge.size())
  print("WELD LOD PASS stitched boundary, consistent winding and three independent mesh densities")
  return true
+func set_eco(enabled:bool):
+ eco_mode=enabled
+ Engine.max_fps=30 if enabled else 60
+ get_viewport().scaling_3d_scale=.72 if enabled else 1.0
+ get_viewport().msaa_3d=Viewport.MSAA_DISABLED if enabled else Viewport.MSAA_2X
+ surface_mat.set_shader_parameter("eco_mode",enabled)
+ if is_instance_valid(inspection_light):inspection_light.shadow_enabled=not enabled and not overview
+ sun.shadow_enabled=overview and not enabled
+ for lamp in bulbs:lamp.shadow_enabled=overview and not enabled
+ work_light.shadow_enabled=overview and not enabled
+
 func update_plate_lod():
  # Coarse 0.425 mm outside the inspection region, 0.10625 mm
  # in normal close view, 0.053125 mm only for the magnified pool.
@@ -347,16 +361,16 @@ func update_plate_lod():
   var distance=absf(plate_tiles[k].position.x-focus)
   var next:int=0
   if not overview and distance<reach+(.003 if plate_lod[k]>0 else 0.0):next=1
-  if next==1 and camera_zoom<=.65 and distance<.008+(.002 if plate_lod[k]==2 else 0.0):next=2
+  if not eco_mode and next==1 and camera_zoom<=.65 and distance<.008+(.002 if plate_lod[k]==2 else 0.0):next=2
   if next!=plate_lod[k]:
    plate_tiles[k].mesh=plate_mesh_high if next==2 else (plate_mesh_medium if next==1 else plate_mesh_low)
    plate_lod[k]=next
  if workshop_shadows!=overview:
   workshop_shadows=overview
-  sun.shadow_enabled=overview
-  for lamp in bulbs:lamp.shadow_enabled=overview
-  work_light.shadow_enabled=overview
-  if is_instance_valid(inspection_light):inspection_light.shadow_enabled=not overview
+  sun.shadow_enabled=overview and not eco_mode
+  for lamp in bulbs:lamp.shadow_enabled=overview and not eco_mode
+  work_light.shadow_enabled=overview and not eco_mode
+  if is_instance_valid(inspection_light):inspection_light.shadow_enabled=not overview and not eco_mode
 func cylinder(parent:Node3D,p:Vector3,top:float,bottom:float,length:float,m:Material)->MeshInstance3D:
  var mesh=CylinderMesh.new();mesh.top_radius=top;mesh.bottom_radius=bottom;mesh.height=length;mesh.radial_segments=24
  var n=MeshInstance3D.new();n.mesh=mesh;n.material_override=m;parent.add_child(n);n.position=p;return n
@@ -807,6 +821,9 @@ func make_legacy_hud():
 func _process(dt:float):
  if smoke or visual or field==null:return
  update_audio(dt)
+ if is_instance_valid(operator_ui) and operator_ui.mode!="LIVE":
+  if state_dirty:update_visuals()
+  return
  report_time+=dt
  if not paused:
   if jog_direction!=0:
@@ -826,8 +843,9 @@ func _process(dt:float):
    measured_balance=absf(solver.volume()-solver.deposited)
    last_balance_revision=solver.surface.height_revision
  upload_time+=dt;snapshot_clock+=dt
- var upload:bool=upload_time>=OPTICAL_INTERVAL or (paused and state_dirty)
- if upload:upload_time=fmod(upload_time,OPTICAL_INTERVAL)
+ var interval:float=1.0/20.0 if eco_mode else OPTICAL_INTERVAL
+ var upload:bool=upload_time>=interval or (paused and state_dirty)
+ if upload:upload_time=fmod(upload_time,interval)
  update_visuals(upload)
  if is_instance_valid(operator_ui):operator_ui.tick(dt)
 func shader_check():

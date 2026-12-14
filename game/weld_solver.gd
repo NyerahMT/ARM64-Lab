@@ -50,6 +50,11 @@ var render_pixels:PackedFloat32Array
 var render_dirty:Rect2i=Rect2i()
 var surface=Fine.new()
 var elapsed:float=0
+var pass_started:float=0.0
+var pass_origin:float=START
+var pass_count:int=0
+var cross_center:float=0.0
+var pass_deposit_start:float=0.0
 var torch_x:float=START
 var current:float=160.0
 var voltage:float=12.0
@@ -148,7 +153,23 @@ func reset():
  rod_heat=0.0;rod_temperature=AMBIENT;rod_force=0.0;rod_deflection=Vector2.ZERO;rod_tip_cached=rod_free_tip();rod_state="FREE"
  rod_attached=0.0;rod_falling=0.0;rod_spilled=0.0;rod_drops.clear();rod_drop_count=0;rod_arc_power=0.0
  rod_drop_position=Vector3.ZERO;rod_drop_velocity=Vector3.ZERO
+ pass_started=0.0;pass_origin=START;pass_count=0;cross_center=0.0;pass_deposit_start=0.0
  elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;wire_energy=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;active_lo=NX;active_hi=0;travel_hold=false;jog_target=START;jog_pending=false
+func pass_time()->float:return elapsed-pass_started
+func position_pass(x:float,z:float)->bool:
+ if heat_on:return false
+ torch_x=clampf(x,START,END);cross_center=clampf(z,-8.0,8.0);torch_z=cross_center
+ jog_target=torch_x;jog_pending=false;travel_hold=true
+ advance_wire(0.0);update_avc(0.0)
+ return true
+func begin_pass(length_mm:float)->bool:
+ if heat_on or torch_x>=END-.5:return false
+ pass_origin=torch_x;pass_started=elapsed;pass_deposit_start=deposited
+ program_end=minf(END,torch_x+maxf(.5,length_mm))
+ cross_center=clampf(cross_center,-8.0,8.0);torch_z=cross_center;weave_phase=0.0
+ pass_count+=1;stopped=false;heat_on=true;voltage=voltage_setpoint
+ resume_travel()
+ return true
 func index(x:int,z:int)->int:return z*NX+x
 func kelvin(e:float)->float:
  if e<=HS:return AMBIENT+e/CAP
@@ -347,19 +368,19 @@ func advance():
  if jog_pending:
   torch_x=move_toward(torch_x,jog_target,JOG_RATE*DT)
   if absf(torch_x-jog_target)<.00001:jog_pending=false
- elif heat_on and not travel_hold and elapsed>preheat_seconds:
+ elif heat_on and not travel_hold and pass_time()>preheat_seconds:
   torch_x=minf(program_end,torch_x+travel*DT)
   if torch_x>=program_end:heat_on=false
- if weave_enabled and heat_on and elapsed>preheat_seconds and not travel_hold:
+ if weave_enabled and heat_on and pass_time()>preheat_seconds and not travel_hold:
   if weave_speed<=0.0 and weave_left_hold<=0.0 and weave_right_hold<=0.0:
    weave_phase=fposmod(weave_phase+TAU*weave_frequency*DT,TAU)
-   torch_z=sin(weave_phase)*weave_width*.5
+   torch_z=cross_center+sin(weave_phase)*weave_width*.5
   else:
    var sweep=weave_speed if weave_speed>0.0 else maxf(.01,2.0*weave_width*weave_frequency)
    weave_phase=fposmod(weave_phase+DT,oscillation_period(weave_width,sweep,weave_left_hold,weave_right_hold))
-   torch_z=oscillation_position(weave_phase,weave_width,sweep,weave_left_hold,weave_right_hold)
+   torch_z=cross_center+oscillation_position(weave_phase,weave_width,sweep,weave_left_hold,weave_right_hold)
  elif not weave_enabled:
-  torch_z=move_toward(torch_z,0.0,DT*3.0)
+  torch_z=move_toward(torch_z,cross_center,DT*3.0)
  update_avc(DT)
  var cx=int(torch_x/DX)
  var target_lo=maxi(1,cx-13)
@@ -438,7 +459,7 @@ func advance():
  var bounds=Rect2i()
  if fine_max_x>=fine_min_x and fine_max_z>=fine_min_z:
   bounds=Rect2i(fine_min_x,fine_min_z,fine_max_x-fine_min_x+1,fine_max_z-fine_min_z+1)
- var commanded=wire_area()*wire_feed*DT if heat_on and elapsed>preheat_seconds and filler else 0.0
+ var commanded=wire_area()*wire_feed*DT if heat_on and pass_time()>preheat_seconds and filler else 0.0
  var old_length=wire_length
  var old_other=rod_attached+rod_falling+rod_spilled
  var impact=advance_rod_drop()
@@ -774,5 +795,20 @@ func validate()->bool:
  var offered_empty:float=empty.advance_wire(empty.wire_area()*.2)
  if offered_empty!=0.0 or empty.rod_state!="STOCK EMPTY" or empty.rod_supply_available()>.001:return false
  print("WELD STOCK PASS finite stock exhaustion reported, no invented feed")
+ var multi=get_script().new()
+ multi.heat_on=false;multi.preheat_seconds=.4;multi.set_speed_ipm(10.0)
+ if not multi.begin_pass(8.0):return false
+ for k in range(220):multi.advance()
+ var first_volume:float=multi.deposited
+ var first_time:float=multi.elapsed
+ var first_stock:float=multi.rod_remaining_mm()
+ if multi.heat_on or first_volume<=0.0:return false
+ if not multi.position_pass(START,2.5) or not multi.begin_pass(8.0):return false
+ if multi.pass_count!=2 or multi.pass_time()!=0.0 or multi.deposited!=first_volume or multi.elapsed!=first_time:return false
+ for k in range(12):multi.advance()
+ if absf(multi.torch_x-START)>.001:return false
+ for k in range(220):multi.advance()
+ if multi.deposited<=first_volume or multi.rod_remaining_mm()>=first_stock or absf(multi.volume()-multi.deposited)>.05:return false
+ print("WELD MULTIPASS PASS retained first pass ",first_volume," mm3; total ",multi.deposited," mm3; fresh preheat, offset, stock and mass preserved")
  print("WELD FINE SURFACE PASS ",Fine.NX,"x",Fine.NZ," spacing=",Fine.DX," mm; persistent frozen height")
  return true

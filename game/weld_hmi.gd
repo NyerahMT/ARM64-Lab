@@ -76,6 +76,8 @@ var active_program:String="Bead on plate"
 var shade:SpinBox
 var manual_axis:String="TRAVEL"
 var stock_alarm:bool=false
+var meter_clock:float=0.0
+var new_plate_dialog:ConfirmationDialog
 var feed_stall_time:float=0.0
 var feed_stall_logged:bool=false
 
@@ -197,7 +199,7 @@ func build_home():
  txt(v,"MECHANIZED GTAW",21,Color("#c8cbca"))
  txt(v,"Select an operating mode. The arc remains off until START.",17)
  var r=row(v)
- key(r,"NEW WELD",func():open_setup(),Color("#44484a"),42)
+ key(r,"WELD SETUP",func():open_setup(),Color("#44484a"),42)
  key(r,"PROGRAMS",func():open_setup(),Color("#44484a"),42)
  r=row(v)
  key(r,"MANUAL CONTROL",func():enter_manual(),Color("#44484a"),42)
@@ -353,11 +355,13 @@ func build_live():
  filler_button=key(left,"FILLER",func():toggle_filler())
  txt(left,"MANUAL AXIS",14,Color("#c8cbca"))
  var selector=OptionButton.new();left.add_child(selector)
- for item in ["TRAVEL","TORCH Z","FILLER X","FILLER Z","FILLER FEED"]:selector.add_item(item)
+ for item in ["TRAVEL","CROSS SLIDE","TORCH Z","FILLER X","FILLER Z","FILLER FEED"]:selector.add_item(item)
  selector.item_selected.connect(func(i:int):manual_axis=selector.get_item_text(i))
  r=row(left)
  key(r,"− JOG",func():jog_axis(-1))
  key(r,"+ JOG",func():jog_axis(1))
+ key(left,"RETURN X",func():return_start())
+ key(left,"NEW PLATE",func():request_new_plate())
  monitor_panel=region(live,.805,.155,.195,.74)
  var right=stack(monitor_panel)
  monitor_panel.visible=false
@@ -368,6 +372,8 @@ func build_live():
  r=row(right)
  key(r,"VIEW",func():cycle_view())
  key(r,"THERMAL",func():toggle_thermal())
+ key(right,"QUALITY / ECO",func():
+  if not test_mode:lab.set_eco(not lab.eco_mode))
  r=row(right);txt(r,"SHADE",13);shade=number(r,0,6,1,0)
  shade.value_changed.connect(func(v:float):lab.shade_level=int(v))
  var bottom=stack(region(live,0,.90,1,.10))
@@ -408,7 +414,7 @@ func build_review():
  review_text.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
  key(v,"INSPECT PLATE",func():show_page("LIVE"),Color("#44484a"),44)
  key(v,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),44)
- key(v,"NEW RUN",func():arm_program(),Color("#44484a"),44)
+ key(v,"NEXT PASS",func():arm_program(),Color("#44484a"),44)
 
 func show_page(next:String):
  mode=next
@@ -461,7 +467,7 @@ func apply_program():
 
 func arm_program():
  if mode=="SETUP":read_editor()
- halt();lab.solver.reset();apply_program();halt()
+ halt();apply_program()
  lab.paused=true;lab.accum=0.0;lab.state_dirty=true
  graph.samples.clear();graph.queue_redraw()
  stage="E-STOP" if emergency else "READY"
@@ -473,11 +479,34 @@ func enter_manual():
 
 func start_run():
  if emergency or stage=="WELD" or stage=="PREHEAT" or stage=="HOLD":return
- lab.solver.reset();apply_program()
- lab.solver.heat_on=true;lab.solver.stopped=false;lab.solver.resume_travel()
+ apply_program()
+ if not lab.solver.begin_pass(float(settings["length"])):
+  event_log("Reposition travel before START");return
  lab.paused=false;lab.accum=0.0;lab.state_dirty=true
  stock_alarm=false;feed_stall_time=0.0;feed_stall_logged=false
- stage="PREHEAT";graph.samples.clear();graph.queue_redraw();event_log("START / preheat")
+ stage="PREHEAT";graph.samples.clear();graph.queue_redraw();event_log("PASS %d / preheat"%lab.solver.pass_count)
+
+func return_start():
+ if emergency or lab.solver.heat_on or stage=="COOLING":return
+ lab.solver.position_pass(Solver.START,lab.solver.cross_center)
+ lab.state_dirty=true;lab.paused=true;stage="READY"
+ event_log("Return X / plate preserved")
+
+func request_new_plate():
+ if emergency or lab.solver.heat_on:return
+ if test_mode:return
+ if not is_instance_valid(new_plate_dialog):
+  new_plate_dialog=ConfirmationDialog.new();add_child(new_plate_dialog)
+  new_plate_dialog.dialog_text="Discard all passes and replace the plate?"
+  new_plate_dialog.confirmed.connect(new_plate)
+ new_plate_dialog.popup_centered()
+
+func new_plate():
+ if emergency or lab.solver.heat_on:return
+ halt();lab.solver.reset();apply_program();halt()
+ lab.paused=true;lab.accum=0.0;lab.state_dirty=true
+ stage="READY";graph.samples.clear();graph.queue_redraw()
+ event_log("New plate / previous passes cleared")
 
 func stop_run():
  halt();lab.paused=false;stage="COOLING";event_log("STOP / arc and travel off")
@@ -510,6 +539,9 @@ func jog_axis(direction:int):
   "TRAVEL":
    s.jog(direction);lab.paused=false
    if stage=="WELD":stage="HOLD"
+  "CROSS SLIDE":
+   if s.heat_on:event_log("Stop arc before cross slide reposition");return
+   s.position_pass(s.torch_x,s.cross_center+direction*.5)
   "TORCH Z":
    if s.avc_enabled:event_log("Disable AVC before manual torch Z");return
    s.avc_offset=clampf(s.avc_offset+direction*.254,-3.0,8.0)
@@ -554,15 +586,18 @@ func show_review():
 func tick(dt:float):
  if mode!="LIVE":return
  var s=lab.solver
- if stage=="PREHEAT" and s.elapsed>=s.preheat_seconds and s.heat_on:stage="WELD";event_log("Preheat complete / travel enabled")
+ if stage=="PREHEAT" and s.pass_time()>=s.preheat_seconds and s.heat_on:stage="WELD";event_log("Preheat complete / travel enabled")
  if stage in ["WELD","PREHEAT","HOLD"] and not s.heat_on:stage="COOLING";halt();event_log("Arc ended / cooling")
  if stage=="COOLING" and s.pool_cells==0:stage="COMPLETE";lab.paused=true;event_log("Cooling complete")
  if s.rod_state=="STOCK EMPTY" and not stock_alarm:
   stock_alarm=true;event_log("FILLER STOCK EMPTY / supply exhausted")
- machine_state.text=stage+"  |  "+active_program+("  |  FILLER EMPTY" if stock_alarm else "")
+ meter_clock+=dt
+ if meter_clock<.15:return
+ meter_clock=0.0
+ machine_state.text=stage+"  |  P"+str(s.pass_count)+"  |  "+active_program+("  |  FILLER EMPTY" if stock_alarm else "")
  meters["current"].text="Actual %.0f"%(s.current if s.heat_on else 0.0)
  meters["voltage"].text="Actual %.1f"%(s.voltage if s.heat_on else 0.0)
- meters["travel"].text="Actual %.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.elapsed>s.preheat_seconds else 0.0)
+ meters["travel"].text="Actual %.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.pass_time()>s.preheat_seconds else 0.0)
  meters["feed"].text="%.1f / %.1f"%[s.wire_actual_feed*60.0/25.4,s.wire_feed*60.0/25.4]
  if stage in ["WELD","HOLD"] and s.filler and s.wire_feed>0.0 and s.wire_actual_feed<.1:
   feed_stall_time+=dt
@@ -580,7 +615,7 @@ func tick(dt:float):
  estop_button.text="RESET E-STOP" if emergency else "E-STOP"
  start_button.disabled=emergency or stage in ["PREHEAT","WELD","HOLD","COOLING"]
  stop_button.disabled=emergency or stage not in ["PREHEAT","WELD","HOLD"]
- readout.text="Gap %.2f mm  |  Z %+.2f\nTravel %.2f in  |  %.0f Hz\nPool %.2f mm  |  %.0f K\nFiller .035 in  |  %s\nNozzle X %+.1f  Z %+.1f\nDeposit %.2f mm³\nStock %.0f mm\nFed %.1f mm / %.2f mm³/s"%[s.arc_gap,s.avc_offset,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width,s.max_temp,s.rod_state,s.rod_x,s.rod_height,s.deposited,s.rod_supply_available(),s.wire_motor_mm,s.wire_transfer_rate]
+ readout.text="Gap %.2f mm  |  Z %+.2f\nTravel %.2f in  |  %.0f Hz\nPool %.2f mm  |  %.0f K\nFiller .035 in  |  %s\nNozzle X %+.1f  Z %+.1f\nDeposit %.2f mm³\nStock %.0f mm\nFed %.1f mm / %.2f mm³/s\nCross %+.1f mm"%[s.arc_gap,s.avc_offset,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width,s.max_temp,s.rod_state,s.rod_x,s.rod_height,s.deposited,s.rod_supply_available(),s.wire_motor_mm,s.wire_transfer_rate,s.cross_center]
  trace_clock+=dt
  if trace_clock>=.20:
   trace_clock=0.0
@@ -646,6 +681,14 @@ func validate_controls()->bool:
  if not emergency or lab.solver.heat_on:return false
  toggle_emergency();enter_manual();manual_axis="FILLER X";jog_axis(1)
  if absf(lab.solver.rod_x-.5)>.001 or lab.solver.heat_on:return false
+ lab.solver.surface.height[100]=.25;lab.solver.deposited=.25*Solver.Fine.AREA
+ var preserved:float=lab.solver.deposited
+ return_start();manual_axis="CROSS SLIDE";jog_axis(1);arm_program()
+ if absf(lab.solver.cross_center-.5)>.001 or lab.solver.deposited!=preserved:return false
+ start_run()
+ if lab.solver.pass_count!=2 or lab.solver.deposited!=preserved:return false
+ stop_run();new_plate()
+ if lab.solver.deposited!=0.0 or lab.solver.pass_count!=0:return false
  go_home()
  print("WELD HMI PASS menu, program save/load, parameter binding, start, emergency latch and manual jog")
  return true
