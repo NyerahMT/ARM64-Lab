@@ -12,9 +12,21 @@ const AREA:float=DX*DX
 const N:int=NX*NZ
 const LIQ:float=.045
 const DEPTH:float=1.0
-const CAPILLARY:float=.024
-const MOBILITY:float=8.0
-const SUBSTEPS:int=2
+# SI material parameters; height is stored in mm only at the grid interface.
+# Nominal low-sulfur 304L case, NOT a measured heat chemistry.
+const RHO:float=7000.0
+const MU:float=.007
+const GAMMA_L:float=1.5
+const DGAMMA_DT:float=-.00049
+const G:float=9.80665
+const DX_M:float=DX*.001
+const ARC_SIGMA_M:float=.0014
+const MU0:float=1.25663706212e-6
+const SUBSTEPS:int=3
+# Effective shallow molten depth, not a penetration prediction.
+var gamma_slope:float=DGAMMA_DT
+var arc_peak_pa:float=0.0
+var arc_center_mm:float=0.0
 var height:PackedFloat32Array
 var phase:PackedFloat32Array
 var thermal:PackedFloat32Array
@@ -58,6 +70,10 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
     var i=idx(x,z);phase[i]=0.0;flux_x[i]=0.0;flux_z[i]=0.0
  previous=active
  if not active.has_area():return
+ # Magnetic pressure scale B^2/(2 mu0), B=mu0 I/(2 pi r).
+ # Arc stagnation pressure is not measured; this is an order-of-magnitude closure.
+ arc_peak_pa=MU0*current*current/(8.0*PI*PI*ARC_SIGMA_M*ARC_SIGMA_M) if heat_on else 0.0
+ arc_center_mm=torch_x
  var weight_sum:float=0.0
  for z in range(active.position.y,active.end.y):
   var pz=(float(z)-(NZ-1)*.5)*DX
@@ -70,61 +86,68 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
     flux_x[i]=0.0;flux_z[i]=0.0
    if feed_volume>0.0 and phase[i]>.55:
     var px=float(x)*DX-wire_x
-    # Finite contact footprint; feed is centered at the visible wire contact.
-    var r2=px*px+pz*pz
-    if r2<3.24:
-     weights[i]=phase[i]*exp(-r2/0.72);weight_sum+=weights[i]
+    # Project a circular 1.2 mm wire onto the horizontal surface at its
+    # fixed guide angle (sin(theta)=10/sqrt(13.6^2+10^2)).
+    # Integrate a smooth compact footprint rather than depositing at a vertex.
+    var r2=(px*.592)*(px*.592)+pz*pz
+    if r2<1.44:
+     weights[i]=phase[i]*pow(maxf(0.0,1.0-r2/1.44),2.0);weight_sum+=weights[i]
  if weight_sum>0.00001:
   for z in range(active.position.y,active.end.y):
    for x in range(active.position.x,active.end.x):
     var i=idx(x,z)
     if weights[i]<=0.0:continue
-    var dh=minf(feed_volume*weights[i]/(weight_sum*AREA),maxf(0.0,3.8-height[i]))
+    var dh=feed_volume*weights[i]/(weight_sum*AREA)
     height[i]+=dh;last_retained+=dh*AREA
   last_rejected=maxf(0.0,feed_volume-last_retained)
  var sub_dt=dt/SUBSTEPS
+ # Nonlinear capillary energy is minimized by conservative, implicit
+ # shared-face transfers. Re-evaluate pressure after EVERY transfer;
+ # stale explicit fourth-order curvature at 60 Hz is unstable at this grid.
  for sub in range(SUBSTEPS):
-  # Free-surface pressure: hydrostatic height, capillary curvature, arc
-  # depression and a temperature-dependent surface-tension approximation.
-  # There is no prescribed oscillation or stamped bead pattern.
-  for z in range(active.position.y,active.end.y):
-   var pz=(float(z)-(NZ-1)*.5)*DX
-   for x in range(active.position.x,active.end.x):
+  for zz in range(active.size.y):
+   var z=active.position.y+zz if sub%2==0 else active.end.y-1-zz
+   for xx in range(active.size.x):
+    var x=active.position.x+xx if sub%2==0 else active.end.x-1-xx
     var i=idx(x,z)
     if phase[i]<LIQ:continue
-    var px=float(x)*DX-torch_x
-    var curvature=(height[i-1]+height[i+1]+height[i-NX]+height[i+NX]-4.0*height[i])/AREA
-    var pressure=.30*clampf(current/160.0,0.0,3.0)*exp(-(px*px+pz*pz)/3.4) if heat_on else 0.0
-    potential[i]=height[i]-CAPILLARY*curvature+pressure+.00018*maxf(thermal[i]-1673.0,0.0)
-  # Shared-face flux transfers equal and opposite volume. The phase gate
-  # provides mushy-zone drag and exactly immobilizes solid material.
-  # Alternate sweep orientation to reduce directional splitting bias.
-  for z in range(active.position.y,active.end.y):
-   for x in range(active.position.x,active.end.x):
-    var i=idx(x,z)
-    if phase[i]<LIQ:continue
-    if sub==0:
-     if x<active.end.x-1:flux_x[i]=move_edge(i,i+1,flux_x[i],sub_dt)
-     else:flux_x[i]=0.0
-     if z<active.end.y-1:flux_z[i]=move_edge(i,i+NX,flux_z[i],sub_dt)
-     else:flux_z[i]=0.0
+    if sub%2==0:
+     if x<active.end.x-1:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
+     if z<active.end.y-1:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
     else:
-     if z<active.end.y-1:flux_z[i]=move_edge(i,i+NX,flux_z[i],sub_dt)
-     else:flux_z[i]=0.0
-     if x<active.end.x-1:flux_x[i]=move_edge(i,i+1,flux_x[i],sub_dt)
-     else:flux_x[i]=0.0
-func move_edge(i:int,j:int,old:float,dt:float)->float:
+     if z<active.end.y-1:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
+     if x<active.end.x-1:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
+func gamma_at(i:int)->float:
+ return maxf(.6,GAMMA_L+gamma_slope*(thermal[i]-1723.0))
+func slope_term(dh:float)->float:
+ var slope=dh/DX
+ return slope/sqrt(1.0+slope*slope)
+func pressure(i:int)->float:
+ # d(surface area)/d(volume) plus hydrostatic and arc pressure, in Pa.
+ # The discrete nonlinear area gradient remains bounded at steep slopes.
+ var h=height[i]
+ var cap=(slope_term(h-height[i-1])+slope_term(h-height[i+1])+slope_term(h-height[i-NX])+slope_term(h-height[i+NX]))*gamma_at(i)/DX_M
+ var px=(float(i%NX)*DX-arc_center_mm)*.001
+ var pz=(float(floori(float(i)/float(NX)))-float(NZ-1)*.5)*DX_M
+ var arc=arc_peak_pa*exp(-(px*px+pz*pz)/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
+ return RHO*G*h*.001+cap+arc
+func move_edge(i:int,j:int,_old:float,dt:float)->float:
  var melt=minf(phase[i],phase[j])
  if melt<LIQ:return 0.0
  var mobility=smoothstep(LIQ,1.0,melt)
- var inertia=.55*mobility
- var depth=clampf(DEPTH+(height[i]+height[j])*.5,.08,2.5)
- var drive=(potential[i]-potential[j])*MOBILITY*mobility*depth*dt
- var delta=clampf(old*inertia+drive*(1.0-inertia),-.035,.035)
- if delta>0.0:
-  delta=minf(delta,maxf(0.0,minf(height[i]+DEPTH,3.8-height[j])))
- else:
-  delta=-minf(-delta,maxf(0.0,minf(height[j]+DEPTH,3.8-height[i])))
+ var depth=maxf(.03,DEPTH+(height[i]+height[j])*.5)*.001
+ # Lubrication closure: pressure-driven mobility D^3/(3mu);
+ # Marangoni surface shear D^2/(2mu) grad(gamma).
+ var conductance=dt*depth*depth*depth*1000.0*mobility/(3.0*MU*DX_M*DX_M)
+ if conductance<.000000001:return 0.0
+ var shear=1.5*(gamma_at(j)-gamma_at(i))/depth
+ var drive=pressure(i)-pressure(j)+shear
+ # Upper bound on pair stiffness (four incident faces per cell, shared
+ # face counted twice); implicit proximal step avoids capillary CFL blowup.
+ var stiffness=10.0*maxf(gamma_at(i),gamma_at(j))/(DX_M*DX)+2.0*RHO*G*.001
+ var delta=drive/(stiffness+1.0/conductance)
+ if delta>0.0:delta=minf(delta,maxf(0.0,height[i]+DEPTH))
+ else:delta=-minf(-delta,maxf(0.0,height[j]+DEPTH))
  height[i]-=delta;height[j]+=delta
  return delta
 func sample(x_mm:float,z_mm:float)->float:
@@ -149,21 +172,29 @@ func image()->Image:
  var result=Image.create_from_data(NX,NZ,false,Image.FORMAT_RF,height.to_byte_array())
  result.convert(Image.FORMAT_RH)
  return result
+func max_slope()->float:
+ var result:float=0.0
+ for z in range(1,NZ-1):
+  for x in range(1,NX-1):
+   var i=idx(x,z)
+   result=maxf(result,maxf(absf(height[i]-height[i+1]),absf(height[i]-height[i+NX]))/DX)
+ return result
 func validate()->bool:
  var m=idx(20,20);var n=m+1
- phase[m]=1.0;phase[n]=1.0
- height[m]=.6;potential[m]=.6
+ phase[m]=1.0;phase[n]=1.0;thermal[m]=1723.0;thermal[n]=1723.0
+ height[m]=.6
  var v0=volume()
+ var p0=pressure(m)-pressure(n)
  var flux=move_edge(m,n,0.0,1.0/120.0)
- potential[m]=0.0;potential[n]=0.0
- var follow=move_edge(m,n,flux,1.0/120.0)
- if flux<=0.0 or follow<=0.0 or follow>=flux:return false
+ var p1=pressure(m)-pressure(n)
+ if flux<=0.0 or absf(p1)>=absf(p0):return false
  phase[n]=0.0
  var frozen=height[n]
- if move_edge(m,n,follow,1.0/120.0)!=0.0 or height[n]!=frozen:return false
+ if move_edge(m,n,flux,1.0/120.0)!=0.0 or height[n]!=frozen:return false
  if absf(volume()-v0)>.0001:return false
  var state=image()
  if state.get_format()!=Image.FORMAT_RH or state.get_width()!=NX or state.get_height()!=NZ:return false
  if absf(state.get_pixel(20,20).r-height[m])>.003:return false
- print("WELD INERTIA PASS fine-grid momentum, phase gate, mass and signed half-float surface")
+ print("WELD INERTIA PASS legacy gate: implicit capillary pressure relaxation, phase gate, mass and signed surface")
+ print("WELD CAPILLARY PASS pressure drop ",p0," -> ",p1," Pa; rho=",RHO," mu=",MU," gamma=",GAMMA_L)
  return true

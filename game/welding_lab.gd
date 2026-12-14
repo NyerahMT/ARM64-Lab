@@ -325,13 +325,13 @@ func build_torch():
   tube_path([Vector3(x,.108,0),Vector3(x,.124,-.006),Vector3(x,.139,-.028),Vector3(x,.148,-.055),Vector3(x,.156,-.095),Vector3(x,.191,-.150),Vector3(x,.205,-.204)],.0026,hose_mat)
  torch_box("Hose retention saddle",Vector3(0,.202,-.203),Vector3(.026,.008,.026),body)
  wire=cylinder(torch,Vector3.ZERO,.0006,.0006,.026,metal);wire.name="Continuous filler"
- wire_end=cylinder(torch,Vector3.ZERO,.0006,.0006,.0012,metal);wire_end.name="Filler melt contact"
+ wire_end=cylinder(torch,Vector3.ZERO,.0006,.00042,.00055,metal);wire_end.name="Short tapered filler melt contact"
  arc=Node3D.new();arc.name="Transparent plasma";torch.add_child(arc)
  arc_shell=MeshInstance3D.new();arc_shell.name="Emission volume proxy"
  var proxy=BoxMesh.new();proxy.size=Vector3.ONE;arc_shell.mesh=proxy
  plasma_mat=ShaderMaterial.new();plasma_mat.shader=Plasma;arc_shell.material_override=plasma_mat
  arc_shell.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;arc.add_child(arc_shell)
- arc_light=OmniLight3D.new();arc.add_child(arc_light);arc_light.position=Vector3(0,.006,0);arc_light.omni_range=.031;arc_light.light_energy=.018;arc_light.light_color=Color("#d9e4ff")
+ arc_light=OmniLight3D.new();arc.add_child(arc_light);arc_light.position=Vector3(0,.006,0);arc_light.omni_range=.031;arc_light.light_energy=.010;arc_light.light_color=Color("#d9e4ff")
  torch_parts=torch.find_children("*","MeshInstance3D",true,false).size()
  print("WELD TORCH PASS ",torch_parts," meshes; hollow ceramic, gas lens, tapered tungsten, feeder, carriage and hoses")
 func make_reflection():
@@ -364,8 +364,9 @@ func update_visuals():
  height_field.update(solver.surface.image())
  var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0)
  torch.position=p
- wire_tip=Vector3(WIRE_ENTRY_MM*.001,sample_height(solver.torch_x+WIRE_ENTRY_MM,0.0)+.00008,0)
- var wire_neck=wire_tip+(wire_base-wire_tip).normalized()*.0011
+ var contact:Vector2=solver.wire_contact_mm()
+ wire_tip=Vector3(contact.x*.001,contact.y*.001,0)
+ var wire_neck=wire_tip+(wire_base-wire_tip).normalized()*.00055
  aim_segment(wire,wire_neck,wire_base);aim_segment(wire_end,wire_tip,wire_neck)
  wire.visible=solver.filler;wire_end.visible=solver.filler
  var foot=Vector3(0,sample_height(solver.torch_x,0.0)+.00006,0)
@@ -374,9 +375,9 @@ func update_visuals():
  arc.visible=solver.heat_on and tip.y-foot.y>.0003
  arc_light.visible=arc.visible
  arc_shell.position=(foot+tip)*.5
- arc_shell.scale=Vector3(.0066,gap,.0066)
+ arc_shell.scale=Vector3(.0048,gap,.0048)
  plasma_mat.set_shader_parameter("phase_time",solver.elapsed)
- plasma_mat.set_shader_parameter("strength",3.0)
+ plasma_mat.set_shader_parameter("strength",1.65)
  surface_mat.set_shader_parameter("wire_a",torch.to_global(wire_tip))
  surface_mat.set_shader_parameter("wire_b",torch.to_global(wire_base))
  surface_mat.set_shader_parameter("electrode_a",torch.to_global(Vector3(0,ELECTRODE_TIP,0)))

@@ -3,6 +3,12 @@ extends RefCounted
 # enthalpy J/mm^2, temperature K. Effective heated layer, not penetration CFD.
 const Fine=preload("res://weld_free_surface.gd")
 const WIRE_ENTRY_MM:float=1.4
+const WIRE_GUIDE_X_MM:float=15.0
+const WIRE_GUIDE_Y_MM:float=10.0
+const WIRE_SLOPE:float=WIRE_GUIDE_Y_MM/(WIRE_GUIDE_X_MM-WIRE_ENTRY_MM)
+const WIRE_RHO:float=7900.0
+const WIRE_CP:float=650.0
+const WIRE_FUSION:float=247000.0
 const NX:int=201
 const NZ:int=35
 const DX:float=0.85
@@ -40,6 +46,7 @@ var heat_on:bool=true
 var stopped:bool=false
 var deposited:float=0.0
 var energy_in:float=0.0
+var wire_energy:float=0.0
 var rejected:float=0.0
 var max_temp:float=AMBIENT
 var pool_width:float=0.0
@@ -74,13 +81,31 @@ func reset():
   var arr=PackedFloat32Array();arr.resize(N)
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
- elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;active_lo=NX;active_hi=0;travel_hold=false;jog_target=START;jog_pending=false
+ elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;wire_energy=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;active_lo=NX;active_hi=0;travel_hold=false;jog_target=START;jog_pending=false
 func index(x:int,z:int)->int:return z*NX+x
 func kelvin(e:float)->float:
  if e<=HS:return AMBIENT+e/CAP
  if e<HL:return TS+(TL-TS)*(e-HS)/(HL-HS)
  return TL+(e-HL)/CAP
 func phase(e:float)->float:return clampf((e-HS)/(HL-HS),0.0,1.0)
+# First intersection of a fixed straight feed axis and the computed surface.
+# Search from the guide, then bisect the contact; no bending toward a spike.
+func wire_contact_mm()->Vector2:
+ var previous:float=WIRE_GUIDE_X_MM
+ var x:float=previous
+ for k in range(1,100):
+  x=WIRE_GUIDE_X_MM-float(k)*.2
+  var y=(x-WIRE_ENTRY_MM)*WIRE_SLOPE
+  if y<=surface.sample(torch_x+x,0.0):
+   var lo=x;var hi=previous
+   for n in range(9):
+    var mid=(lo+hi)*.5
+    if (mid-WIRE_ENTRY_MM)*WIRE_SLOPE<=surface.sample(torch_x+mid,0.0):lo=mid
+    else:hi=mid
+   var hit=(lo+hi)*.5
+   return Vector2(hit,(hit-WIRE_ENTRY_MM)*WIRE_SLOPE)
+  previous=x
+ return Vector2(WIRE_ENTRY_MM,0.0)
 func advance():
  elapsed+=DT
  if stopped:heat_on=false
@@ -149,8 +174,19 @@ func advance():
  if fine_max_x>=fine_min_x and fine_max_z>=fine_min_z:
   bounds=Rect2i(fine_min_x,fine_min_z,fine_max_x-fine_min_x+1,fine_max_z-fine_min_z+1)
  var volume_in=PI*wire_diameter*wire_diameter*.25*wire_feed*DT if heat_on and elapsed>PREHEAT and filler else 0.0
- surface.advance(liquid,temp,bounds,torch_x,torch_x+WIRE_ENTRY_MM,volume_in,heat_on,current,DT)
+ var contact=wire_contact_mm().x if volume_in>0.0 else WIRE_ENTRY_MM
+ surface.advance(liquid,temp,bounds,torch_x,torch_x+contact,volume_in,heat_on,current,DT)
  deposited+=surface.last_retained;rejected+=surface.last_rejected
+ # Energy to raise ambient filler to liquidus and melt it. Charge the
+ # effective thermal layer at the actual contact, conserving sink energy.
+ var required=surface.last_retained*1e-9*WIRE_RHO*(WIRE_CP*(TL-AMBIENT)+WIRE_FUSION)
+ if required>0.0:
+  var wx=clampi(roundi((torch_x+contact)/DX),1,NX-2)
+  var wz=floori(float(NZ)*.5)
+  var wi=index(wx,wz)
+  var removed=minf(enthalpy[wi],required/(DX*DX))
+  enthalpy[wi]-=removed;wire_energy+=removed*DX*DX
+  temp[wi]=kelvin(enthalpy[wi]);liquid[wi]=phase(enthalpy[wi])
 func volume()->float:return surface.volume()
 func surface_range()->Vector2:return surface.surface_range()
 func image()->Image:
@@ -229,5 +265,14 @@ func validate()->bool:
  if Fine.NX!=801 or Fine.NZ!=137 or absf(Fine.DX-.2125)>.00001:return false
  if t.surface.height.size()!=Fine.N or t.surface_range().y<.05:return false
  if absf(t.volume()-t.deposited)>maxf(.02,t.deposited*.002):return false
+ # Sustained 5 IPM bead; catch the old capillary spike/alternating grid artifact.
+ var steady=get_script().new()
+ steady.set_speed_ipm(5.0)
+ for n in range(480):steady.advance()
+ var ext:Vector2=steady.surface_range()
+ var slope:float=steady.surface.max_slope()
+ if not is_finite(slope) or ext.y>3.0 or slope>3.5 or absf(steady.volume()-steady.deposited)>.05 or steady.wire_energy<=0.0:
+  print("WELD SHAPE FAIL range=",ext," slope=",slope," wire J=",steady.wire_energy);return false
+ print("WELD SHAPE PASS range=",ext," max slope=",slope," wire heating J=",steady.wire_energy)
  print("WELD FINE SURFACE PASS ",Fine.NX,"x",Fine.NZ," spacing=",Fine.DX," mm; persistent frozen height")
  return true

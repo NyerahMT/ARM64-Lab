@@ -28,12 +28,12 @@ void fragment(){
   float axial=clamp(q.y+.5,0.0,1.0);
   vec2 bend=vec2(sin(phase_time*34.0+axial*5.0),cos(phase_time*27.0-axial*4.0))*.019*sin(axial*3.14159);
   float rad=length(q.xz-bend);
-  float broad=mix(.43,.065,pow(axial,.62));
+  float broad=mix(.38,.055,pow(axial,.75));
   float shape=smoothstep(0.0,.018,axial)*(1.0-smoothstep(.975,1.0,axial));
   float core=exp(-rad*rad/max(broad*broad*.10,.0001));
   float veil=exp(-rad*rad/max(broad*broad*.52,.0001));
   float envelope=shape*(.92+.08*sin(phase_time*48.0+axial*9.0));
-  glow+=(vec3(.33,.46,1.0)*veil*.42+vec3(.88,.94,1.0)*core*3.4)*envelope*ds;
+  glow+=(vec3(.33,.46,1.0)*veil*.26+vec3(.88,.94,1.0)*core*3.4)*envelope*ds;
   density_sum+=(veil*.48+core*.72)*envelope*ds;
  }
  ALBEDO=glow*strength*3.2;

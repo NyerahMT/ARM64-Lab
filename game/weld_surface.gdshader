@@ -69,6 +69,28 @@ float segment_hit(vec3 o,vec3 d,vec3 a,vec3 b,float ra,float rb){
  }
  return best;
 }
+// Planck spectral radiance integrated against sampled CIE 1931 2-degree
+// matching functions (40 nm quadrature). Units normalized to B_560(2600K).
+// Exposure/emissivity are separate from chromaticity.
+float planck_relative(float nm,float t){
+ float exponent=14387769.0/(nm*max(t,293.0));
+ float reference=exp(14387769.0/(560.0*2600.0))-1.0;
+ return pow(560.0/nm,5.0)*reference/max(exp(min(exponent,80.0))-1.0,.000001);
+}
+vec3 thermal_radiance(float t){
+ vec3 xyz=vec3(0.0);
+ xyz+=planck_relative(400.0,t)*vec3(.01431,.000396,.06785);
+ xyz+=planck_relative(440.0,t)*vec3(.34828,.023,.74706+1.0);
+ xyz+=planck_relative(480.0,t)*vec3(.09564,.13902,.81295);
+ xyz+=planck_relative(520.0,t)*vec3(.06327,.710,.07825);
+ xyz+=planck_relative(560.0,t)*vec3(.5945,.995,.0039);
+ xyz+=planck_relative(600.0,t)*vec3(1.0622,.631,.0008);
+ xyz+=planck_relative(640.0,t)*vec3(.4479,.175,.00002);
+ xyz+=planck_relative(680.0,t)*vec3(.04677,.017,0.0);
+ xyz+=planck_relative(720.0,t)*vec3(.002899,.001047,0.0);
+ xyz/=2.6915;
+ return max(vec3(3.2406*xyz.x-1.5372*xyz.y-.4986*xyz.z,-.9689*xyz.x+1.8758*xyz.y+.0415*xyz.z,.0557*xyz.x-.2040*xyz.y+1.0570*xyz.z),vec3(0.0));
+}
 void fragment(){
  vec4 state=texture(field,clamp(field_uv,vec2(0.0),vec2(1.0)));
  float t=state.g*2500.0+293.0;
@@ -90,21 +112,22 @@ void fragment(){
  vec3 blue=vec3(.11,.18,.29);
  vec3 oxide=mix(mix(straw,violet,smoothstep(650.0,835.0,peak)),blue,smoothstep(850.0,1080.0,peak));
  vec3 frozen=vec3(.43,.45,.47);
- vec3 wet=vec3(.66,.68,.70);
+ // Nominal neutral conductor reflectance, pending measured n,k of liquid 304L.
+ vec3 wet=vec3(.56,.57,.58);
  ALBEDO=mix(mix(steel,oxide,tint*.58),frozen,bead*.86);
  ALBEDO=mix(ALBEDO,wet,melt);
  ALBEDO*=1.0-.025*front;
- METALLIC=mix(.85,1.0,melt);
+ METALLIC=mix(.95,1.0,melt);
  float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.34,bead);
- ROUGHNESS=mix(solid_rough,.075,melt)+front*.025;
+ ROUGHNESS=mix(solid_rough,.11,melt)+front*.025;
  // Apply authored normal only to the solid plate; never bake ripple shapes.
  vec3 detail=texture(steel_normal,material_uv).rgb*2.0-1.0;
  vec3 tangent=normalize((VIEW_MATRIX*vec4(1.0,0.0,0.0,0.0)).xyz);
  vec3 bitangent=normalize((VIEW_MATRIX*vec4(0.0,0.0,1.0,0.0)).xyz);
  if(!thermal_view){NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.18*(1.0-melt)*(1.0-bead));}
  // Restrained thermal radiance; no opaque brown/orange liquid paint.
- float hot=smoothstep(1300.0,2600.0,t);
- EMISSION=mix(vec3(.45,.08,.02),vec3(1.0,.68,.43),hot)*hot*hot*.10;
+ // Grey-body approximation: emissivity and scene exposure are not yet calibrated.
+ EMISSION=thermal_radiance(t)*.30*.32;
  if(melt>.01 && !thermal_view){
   vec3 o=(INV_VIEW_MATRIX*vec4(VERTEX,1.0)).xyz;
   vec3 ray=normalize((INV_VIEW_MATRIX*vec4(reflect(-normalize(VIEW),normalize(NORMAL)),0.0)).xyz);
