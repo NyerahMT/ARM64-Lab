@@ -1,0 +1,85 @@
+extends Node3D
+# Each instance is five actual curved/tapered blades, 15 triangles.
+# Chunking lets the renderer cull small regions and limits active geometry.
+const CHUNK=4.0
+const GRID=24
+const BLADES=5
+const TRIANGLES_PER_TUFT=15
+var chunks:Array[MultiMeshInstance3D]=[]
+var mask:Array[Rect2]=[]
+var area:Rect2
+var total_instances=0
+var active_instances=0
+var last=Vector3(9999,0,9999)
+var seed_value=14781
+func tuft_mesh()->ArrayMesh:
+ var st=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
+ var rng=RandomNumberGenerator.new();rng.seed=401
+ for blade in range(BLADES):
+  var angle=float(blade)*TAU/BLADES+rng.randf_range(-.32,.32)
+  var along=Vector3(cos(angle),0,sin(angle));var across=Vector3(-sin(angle),0,cos(angle))
+  var h=rng.randf_range(.065,.115);var w=rng.randf_range(.014,.021)
+  var base=along*rng.randf_range(.008,.035)
+  var mid=base+along*.018+Vector3.UP*h*.55
+  var tip=base+along*.044+Vector3.UP*h
+  var root=Color("#476133");var center=Color("#78904e");var top=Color("#a1b768")
+  var vs=[base-across*w/2,base+across*w/2,mid-across*w*.32,mid+across*w*.32,tip]
+  var colors=[root,root,center,center,top]
+  var ys=[0.0,0.0,.55,.55,1.0]
+  for idx in [0,1,2,1,3,2,2,3,4]:
+   st.set_normal(Vector3.UP);st.set_color(colors[idx]);st.set_uv(Vector2(.5,ys[idx]));st.add_vertex(vs[idx])
+ return st.commit()
+func excluded(p:Vector2)->bool:
+ for r in mask:
+  if r.has_point(p):return true
+ return false
+func build(bounds:Rect2,exclusions:Array[Rect2],height:float):
+ area=bounds;mask=exclusions
+ var mesh=tuft_mesh()
+ var mat=ShaderMaterial.new();mat.shader=preload("res://lawn.gdshader")
+ var nx=ceili(area.size.x/CHUNK);var nz=ceili(area.size.y/CHUNK)
+ for ix in range(nx):
+  for iz in range(nz):
+   var start=area.position+Vector2(ix,iz)*CHUNK
+   var rng=RandomNumberGenerator.new();rng.seed=seed_value+ix*10007+iz*379
+   var transforms:Array[Transform3D]=[];var colors:Array[Color]=[]
+   for x in range(GRID):
+    for z in range(GRID):
+     var p=start+(Vector2(x,z)+Vector2(rng.randf(),rng.randf()))*(CHUNK/GRID)
+     if not area.has_point(p) or excluded(p):continue
+     var yaw=rng.randf_range(0,TAU);var size=rng.randf_range(.75,1.35)
+     var b=Basis(Vector3.UP,yaw).scaled(Vector3(rng.randf_range(.85,1.25),size,rng.randf_range(.85,1.25)))
+     transforms.append(Transform3D(b,Vector3(p.x-start.x,0,p.y-start.y)))
+     var shade=rng.randf_range(.80,1.15)
+     colors.append(Color(shade,shade,rng.randf_range(.83,1.06),1))
+   if transforms.is_empty():continue
+   # Shuffle using the same seeded RNG: a visible prefix is a distributed
+   # subset, not a stripe at the edge of a tile.
+   for k in range(transforms.size()-1,0,-1):
+    var r=rng.randi_range(0,k);var t=transforms[k];transforms[k]=transforms[r];transforms[r]=t
+    var c=colors[k];colors[k]=colors[r];colors[r]=c
+   var mm=MultiMesh.new();mm.transform_format=MultiMesh.TRANSFORM_3D;mm.use_colors=true;mm.mesh=mesh;mm.instance_count=transforms.size()
+   for k in range(transforms.size()):
+    mm.set_instance_transform(k,transforms[k]);mm.set_instance_color(k,colors[k])
+   var tile=MultiMeshInstance3D.new();tile.multimesh=mm;tile.material_override=mat;tile.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF;add_child(tile)
+   tile.position=Vector3(start.x,height,start.y)
+   tile.custom_aabb=AABB(Vector3(-.15,-.02,-.15),Vector3(CHUNK+.30,.24,CHUNK+.30))
+   chunks.append(tile);total_instances+=mm.instance_count
+ print("LAWN GENERATED tiles=",chunks.size()," tufts=",total_instances," blades=",total_instances*BLADES)
+func refresh(at:Vector3,force:bool=false):
+ if not force and Vector2(at.x-last.x,at.z-last.z).length()<.65:return
+ last=at;active_instances=0
+ for tile in chunks:
+  var d=Vector2(at.x-tile.position.x-CHUNK/2,at.z-tile.position.z-CHUNK/2).length()
+  # 36 tufts/sq m near; 18 middle; 6 far. Real blades to 30 m.
+  var ratio=1.0 if d<9.0 else .50 if d<17.0 else .17 if d<30.0 else 0.0
+  var n=roundi(tile.multimesh.instance_count*ratio)
+  tile.multimesh.visible_instance_count=n;tile.visible=n>0;active_instances+=n
+func validate()->bool:
+ if chunks.size()<10 or total_instances<5000 or active_instances<100:return false
+ for tile in chunks:
+  for i in range(tile.multimesh.instance_count):
+   var pt=tile.position+tile.multimesh.get_instance_transform(i).origin
+   if excluded(Vector2(pt.x,pt.z)):return false
+ print("LAWN PASS ",chunks.size()," chunks; ",total_instances*BLADES," blade geometry; ",active_instances*TRIANGLES_PER_TUFT," active triangle budget at spawn")
+ return true

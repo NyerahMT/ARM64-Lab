@@ -3,6 +3,13 @@ const U=preload("res://units.gd")
 const W=24.0*U.FOOT
 const D=22.0*U.FOOT
 const H=9.0*U.FOOT
+const Grass=preload("res://lawn.gd")
+const Walk=preload("res://walking.gd")
+const GROUND_Y=-.075
+const ROAD_Y=-.04
+const EYE=5.0*U.FOOT+8.0*U.INCH
+var lawn: Node3D
+var grass_timer=0.0
 var player: CharacterBody3D
 var camera: Camera3D
 var sun: DirectionalLight3D
@@ -39,13 +46,13 @@ func _ready():
  property()
  props()
  controller()
+ make_lawn()
  if not smoke:make_hud()
  set_night(false)
  if smoke:
   if imported!=EXPECTED_PROPS or places!=EXPECTED_PLACES or error_count!=0 or U.length_label(W)!="24 ft 0 in" or absf(U.inch(1)-.0254)>.00001:
    push_error("SELF MADE SMOKE FAIL");get_tree().quit(1);return
-  print("SELF MADE SMOKE PASS: six imported props, two imported residential scenes, imperial scale, architecture and controller")
-  get_tree().quit()
+  call_deferred("world_smoke")
  if visual:
   var folder=""
   for a in args:
@@ -105,8 +112,8 @@ func architecture():
  var steel=paint(Color("#5d645e"),.43,.3)
  var light=paint(Color("#f9ecd1"),.32);light.emission_enabled=true;light.emission=Color("#fff0ce");light.emission_energy_multiplier=1.5
  box_part("Slab",Vector3(0,-.10,0),Vector3(W,.2,D),slab,true)
- box_part("Driveway",Vector3(0,-.13,(D/2+15.5)/2),Vector3(W,.18,15.5-D/2),road,true)
- box_part("Ground",Vector3(0,-.25,14),Vector3(125,.2,105),green,true)
+ box_part("Driveway",Vector3(0,ROAD_Y-.09,(D/2+16.1)/2),Vector3(W,.18,16.1-D/2),road,true)
+ box_part("Ground",Vector3(0,GROUND_Y-.10,14),Vector3(125,.2,105),green,true)
  box_part("Back wall",Vector3(0,H/2,-D/2),Vector3(W,H,.16),wall,true)
  box_part("Left wall",Vector3(-W/2,H/2,0),Vector3(.16,H,D),wall,true)
  # Real window opening in right wall, not a painted rectangle.
@@ -161,7 +168,7 @@ func architecture():
  box_part("Task fixture",Vector3(-1.7,2.45,-D/2+.62),Vector3(1.34,.08,.14),dark)
  box_part("Task diffuser",Vector3(-1.7,2.40,-D/2+.62),Vector3(1.25,.025,.10),light)
  box_part("Threshold",Vector3(0,-.045,D/2+.14),Vector3(U.ft(16),.09,.36),slab,true)
- box_part("Side path",Vector3(W/2+.65,-.135,0),Vector3(.95,.08,D+1.1),slab,true)
+ box_part("Side path",Vector3(W/2+.65,ROAD_Y-.04,0),Vector3(.95,.08,D+1.1),slab,true)
 # The workshop stays playable; the roof and exterior are an independent architectural layer.
 func garage_envelope():
  var siding=surface("white_planks_clean",Color("#d6d1bd"),.56)
@@ -232,17 +239,22 @@ func property():
  var road=surface("asphalt_floor",Color("#91918e"),.5)
  var slab=surface("concrete_floor",Color("#e1e7e8"),.65)
  # Our lot faces a single street. The garage and future build pad remain ours.
- box_part("Residential street",Vector3(0,-.125,19.1),Vector3(118,.17,7.2),road,true)
- box_part("Sidewalk",Vector3(0,-.105,15.0),Vector3(118,.16,1.2),slab,true)
- box_part("Home path",Vector3(-7.6,-.12,8.0),Vector3(1.1,.12,14),slab,true)
- place_scene("ranch-house",Vector3(-14.5,-.10,3.5),0,true)
- var row=place_scene("suburban-house-row",Vector3(0,-.12,43.2),180,false)
+ # Source GLB inspected: root translation +1.8, base min -1.8,
+ # road local Y=0 and local Z=[14.175,20.175]. Align the road datum,
+ # not the bottom of the terrain block. Imported road is visual only.
+ box_part("Residential street",Vector3(0,ROAD_Y-.075-.012,19.1),Vector3(118,.15,6.0),road,true)
+ for side in [-1,1]:
+  var width=(118-W)/2
+  box_part("Sidewalk",Vector3(side*(W/2+width/2),ROAD_Y+.025-.06,15.5),Vector3(width,.12,1.2),slab,true)
+ box_part("Home path",Vector3(-7.6,ROAD_Y-.06,8.0),Vector3(1.1,.12,14),slab,true)
+ place_scene("ranch-house",Vector3(-14.5,GROUND_Y,3.5),0,true)
+ var row=place_scene("suburban-house-row",Vector3(0,ROAD_Y-1.8,36.275),180,false)
  # Use actual tree meshes from the authored backdrop, not procedural trees.
  if row!=null:
   var trees:Array[Node3D]=[]
   for n in row.find_children("*","Node3D",true,false):
    if not str(n.name).to_lower().contains("tree"):continue
-   if n is MeshInstance3D or n.find_children("*","MeshInstance3D",true,false).is_empty():continue
+   if not n is MeshInstance3D and n.find_children("*","MeshInstance3D",true,false).is_empty():continue
    var ancestor=n.get_parent();var nested=false
    while ancestor!=row and ancestor!=null:
     if str(ancestor.name).to_lower().contains("tree"):nested=true;break
@@ -252,7 +264,7 @@ func property():
    var points=[Vector3(-6.6,-.10,-7.0),Vector3(10.0,-.10,-6.2),Vector3(-22.5,-.10,10.0),Vector3(13.5,-.10,12.3)]
    for t in range(points.size()):
     var source=trees[t%trees.size()]
-    var copy=source.duplicate() as Node3D;property_root.add_child(copy);copy.position=points[t];copy.rotation.y=t*1.3;copy.scale=source.global_transform.basis.get_scale()
+    var copy=source.duplicate() as Node3D;property_root.add_child(copy);copy.position=Vector3(points[t].x,GROUND_Y,points[t].z);copy.rotation.y=t*1.3;copy.scale=source.global_transform.basis.get_scale()
    print("SETTING TREES ",points.size())
   else:print("SETTING TREES: source node hierarchy has no standalone tree root")
  # The public road is walkable; block only the far edge and sides of the current slice.
@@ -303,9 +315,9 @@ func props():
  imported_prop("tool_cart",Vector3(2.65,0,-.50),U.inch(35),-90,true)
  imported_prop("steel_frame_shelves_02",Vector3(-W/2+.50,0,.60),U.inch(76),90,true)
 func controller():
- player=CharacterBody3D.new();add_child(player);player.position=Vector3(1.5,.02,9.5)
+ player=CharacterBody3D.new();player.floor_snap_length=U.inch(9);player.floor_constant_speed=true;player.safe_margin=.001;add_child(player);player.position=Vector3(1.5,.02,9.5)
  var col=CollisionShape3D.new();var shape=CapsuleShape3D.new();shape.radius=.24;shape.height=1.76;col.shape=shape;col.position.y=.88;player.add_child(col)
- camera=Camera3D.new();player.add_child(camera);camera.position.y=U.ft(5)+U.inch(8);camera.fov=60;camera.near=.045;camera.far=120;camera.current=true
+ camera=Camera3D.new();player.add_child(camera);camera.position.y=EYE;camera.fov=60;camera.near=.045;camera.far=120;camera.current=true
 func ui_style(c: Color,edge: Color=Color.TRANSPARENT)->StyleBoxFlat:
  var style=StyleBoxFlat.new();style.bg_color=c;style.set_corner_radius_all(9);style.set_border_width_all(1);style.border_color=edge
  style.content_margin_left=14;style.content_margin_right=14;style.content_margin_top=8;style.content_margin_bottom=8
@@ -340,12 +352,53 @@ func _unhandled_input(e):
  if e is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):look(e.relative)
 func look(delta: Vector2):
  yaw-=delta.x*.004;pitch=clampf(pitch-delta.y*.004,-1.35,1.35);player.rotation.y=yaw;camera.rotation.x=pitch
+func make_lawn():
+ lawn=Grass.new();lawn.name="InstancedLawn";add_child(lawn)
+ # Explicit exclusion masks match solid architecture and paving. The
+ # house footprint includes its authored driveway and foundation.
+ var excludes:Array[Rect2]=[
+  Rect2(-W/2-.20,-D/2-.20,W+.40,D+.40),
+  Rect2(-W/2-.04,D/2-.04,W+.08,16.1-D/2+.04),
+  Rect2(W/2+.15,-D/2-.57,1.0,D+1.14),
+  Rect2(-23.6,-4.3,18.2,15.5),
+  Rect2(-8.18,1.0,1.16,14.1),
+  Rect2(-39,14.85,78,8.25)]
+ lawn.build(Rect2(-38,-23,76,38),excludes,GROUND_Y)
+ lawn.refresh(player.position,true)
+func world_smoke():
+ # Let Jolt register collision objects; verify the actual step controller.
+ await get_tree().physics_frame
+ await get_tree().physics_frame
+ var result=await Walk.regression(self)
+ if not result or not lawn.validate():
+  push_error("WORLD REGRESSION FAIL");get_tree().quit(1);return
+ var space=get_world_3d().direct_space_state
+ for pt in [Vector2(0,19.1),Vector2(5,19.1),Vector2(0,12.0),Vector2(5,15.5)]:
+  var q=PhysicsRayQueryParameters3D.create(Vector3(pt.x,6,pt.y),Vector3(pt.x,-1,pt.y))
+  q.exclude=[player.get_rid()]
+  var hit=space.intersect_ray(q)
+  if hit.is_empty() or absf(hit.position.y-ROAD_Y)>.12:
+   push_error("ROAD DATUM FAIL "+str(pt)+" "+str(hit));get_tree().quit(1);return
+ print("ROAD DATUM PASS: road, sidewalk and driveway")
+ print("SELF MADE SMOKE PASS: six imported props, two residential scenes, walkable grade, step and grass tests")
+ get_tree().quit()
 func _physics_process(dt):
  if visual or smoke:return
  var v=stick+Vector2(float(Input.is_physical_key_pressed(KEY_D))-float(Input.is_physical_key_pressed(KEY_A)),float(Input.is_physical_key_pressed(KEY_S))-float(Input.is_physical_key_pressed(KEY_W)))
  var dir=Vector3(v.x,0,v.y).limit_length().rotated(Vector3.UP,yaw)
  player.velocity.x=move_toward(player.velocity.x,dir.x*2.4,dt*15);player.velocity.z=move_toward(player.velocity.z,dir.z*2.4,dt*15)
- player.velocity.y-=9.81*dt;player.move_and_slide()
+ var motion=Vector3(player.velocity.x,0,player.velocity.z)*dt
+ var stepped=false
+ if player.is_on_floor() and motion.length_squared()>.0000001:
+  var before=player.position.y
+  stepped=Walk.try_step(player,motion)
+  if stepped:camera.position.y-=player.position.y-before
+ if not stepped:
+  player.velocity.y-=9.81*dt;player.move_and_slide()
+ camera.position.y=lerpf(camera.position.y,EYE,1.0-exp(-14.0*dt))
+ grass_timer+=dt
+ if grass_timer>.24:
+  grass_timer=0.0;lawn.refresh(player.position)
  if is_instance_valid(location_label):
   location_label.text="HOME  /  GARAGE" if absf(player.position.x)<W/2 and absf(player.position.z)<D/2 else "HOME  /  PROPERTY"
 func capture(folder: String):
@@ -353,11 +406,12 @@ func capture(folder: String):
  DirAccess.make_dir_recursive_absolute(folder)
  for mode in [false,true]:
   set_night(mode)
-  for shot in [0,1,2,3,4]:
-   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0)]
-   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0)]
+  for shot in [0,1,2,3,4,5]:
+   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0)]
+   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4)]
    player.position=positions[shot];player.rotation=Vector3.ZERO;camera.rotation=Vector3.ZERO
    camera.look_at(targets[shot],Vector3.UP)
+   lawn.refresh(player.position,true)
    if is_instance_valid(location_label):location_label.text="HOME  /  GARAGE" if shot<2 else "HOME  /  PROPERTY"
    for i in range(16):await get_tree().process_frame
    await RenderingServer.frame_post_draw
