@@ -56,7 +56,11 @@ func build():
  var tray_src=instantiate_asset("tray")
  var flange_src=instantiate_asset("flange")
  var brush_src=instantiate_asset("brush_set")
- if tray_src==null or flange_src==null or brush_src==null:return
+ if tray_src==null or flange_src==null or brush_src==null:
+  for source in [tray_src,flange_src,brush_src]:
+   if is_instance_valid(source):source.free()
+  push_error("Missing model: customer station could not initialize")
+  return
  var ts=fit(tray,tray_src,.32)
  stylize(tray)
  part=Node3D.new();part.name="CustomerFlange";add_child(part);part.position.y=ts.y

@@ -19,8 +19,9 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: game/assets/generated
-          key: self-made-assets-v11-customer
+          key: self-made-assets-v11-compatible
           restore-keys: |
+            self-made-assets-v11-customer
             self-made-assets-v10
             self-made-assets-v5
             self-made-assets-v4
@@ -55,6 +56,7 @@ jobs:
           set -euo pipefail
           G=/tmp/godot/Godot_v4.5.1-stable_linux.x86_64
           "$G" --headless --path game --editor --import --quit 2>&1 | tee "$RUNNER_TEMP/visual/import.log"
+          if grep -E "SCRIPT ERROR|Parse Error|Error importing|Failed loading resource|Can.t import file" "$RUNNER_TEMP/visual/import.log"; then exit 1; fi
           "$G" --headless --path game --quit-after 300 -- --smoke 2>&1 | tee "$RUNNER_TEMP/visual/smoke.log"
           grep -F "SELF MADE SMOKE PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "ROAD DATUM PASS" "$RUNNER_TEMP/visual/smoke.log"

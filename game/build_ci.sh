@@ -33,6 +33,7 @@ PY
 fi
 echo "::group::Godot import and scene validation"
 "$GODOT" --headless --path "$ROOT" --editor --import --quit 2>&1 | tee "$OUT/import.log"
+if grep -E "SCRIPT ERROR|Parse Error|Error importing|Failed loading resource|Can.t import file" "$OUT/import.log"; then exit 1; fi
 "$GODOT" --headless --path "$ROOT" --quit-after 300 -- --smoke 2>&1 | tee "$OUT/smoke.log"
 grep -F "SELF MADE SMOKE PASS" "$OUT/smoke.log"
 grep -F "INTERACTION PASS" "$OUT/smoke.log"

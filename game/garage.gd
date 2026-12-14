@@ -894,8 +894,10 @@ func world_smoke():
  # Let Jolt register collision objects; verify the actual step controller.
  await get_tree().physics_frame
  await get_tree().physics_frame
- if not jobs.validate() or not station.validate():
-  push_error("WORLD REGRESSION FAIL: customer loop");get_tree().quit(1);return
+ if not jobs.validate():
+  push_error("WORLD REGRESSION FAIL: customer contract ledger");get_tree().quit(1);return
+ if not station.validate():
+  push_error("WORLD REGRESSION FAIL: customer model station");get_tree().quit(1);return
  if not night_one.validate() or not shift.validate() or not presence.validate():
   push_error("WORLD REGRESSION FAIL: player presentation or starter shift");get_tree().quit(1);return
  if not door_track.validate():
