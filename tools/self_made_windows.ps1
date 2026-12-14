@@ -83,6 +83,11 @@ if (Test-Path (Join-Path $AssetCache 'complete.flag')) {
     Set-Content (Join-Path $AssetCache 'complete.flag') $AssetKey
 }
 Invoke-Logged $Godot @('--headless','--path',$Game,'--editor','--import','--quit') 'import.log'
+# Check individual scripts even when editor import reports only a downstream preload error.
+foreach ($script in @('weld_free_surface.gd','weld_solver.gd','weld_hmi.gd','welding_lab.gd')) {
+    Invoke-Logged $Godot @('--headless','--path',$Game,'--check-only','--script',"res://$script") "parse-$script.log"
+    Require-Log "parse-$script.log" @()
+}
 Require-Log 'import.log' @()
 Invoke-Logged $Godot @('--headless','--path',$Game,'--quit-after','300','--','--smoke') 'smoke.log'
 Require-Log 'smoke.log' @('WELD LAB SMOKE PASS','WELD MASS PASS','WELD SOLIDIFICATION PASS','WELD THERMAL PASS','WELD TRAVEL PASS','WELD INERTIA PASS','WELD FINE SURFACE PASS','WELD HMI PASS','WELD LONG FEED PASS','WELD STOCK PASS','WELD FREEZE HISTORY PASS')
