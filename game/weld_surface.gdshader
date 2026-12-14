@@ -1,6 +1,8 @@
 shader_type spatial;
 render_mode cull_disabled;
 uniform sampler2D field : filter_linear, repeat_disable;
+uniform sampler2D field_previous : filter_linear, repeat_disable;
+uniform float snapshot_mix : hint_range(0.0,1.0)=1.0;
 uniform sampler2D surface_height : filter_linear, repeat_disable;
 uniform vec2 fine_grid_size=vec2(401.0,69.0);
 uniform sampler2D thermal_lut : filter_linear, repeat_disable;
@@ -45,6 +47,17 @@ vec2 height_coordinate(vec2 uv){
  vec2 domain=(uv*grid_size-vec2(.5))/(grid_size-vec2(1.0));
  return clamp(domain,vec2(0.0),vec2(1.0))*(fine_grid_size-vec2(1.0));
 }
+float height_read(vec2 uv){
+ vec2 pair=textureLod(surface_height,uv,0.0).rg;
+ return mix(pair.r,pair.g,snapshot_mix);
+}
+float height_fetch(ivec2 uv){
+ vec2 pair=texelFetch(surface_height,uv,0).rg;
+ return mix(pair.r,pair.g,snapshot_mix);
+}
+vec4 state_read(vec2 uv){
+ return mix(textureLod(field_previous,uv,0.0),textureLod(field,uv,0.0),snapshot_mix);
+}
 // Nine bilinear reads evaluate the same four-by-four cubic patch at vertices.
 float height_m(vec2 uv){
  vec2 p=height_coordinate(uv);
@@ -55,15 +68,15 @@ float height_m(vec2 uv){
  vec2 a=(b-vec2(.5))/fine_grid_size;
  vec2 m=(b+vec2(.5)+vec2(wx.z,wz.z)/max(w12,vec2(.00001)))/fine_grid_size;
  vec2 c=(b+vec2(2.5))/fine_grid_size;
- float h=textureLod(surface_height,vec2(a.x,a.y),0.0).r*w0.x*w0.y
- +textureLod(surface_height,vec2(m.x,a.y),0.0).r*w12.x*w0.y
- +textureLod(surface_height,vec2(c.x,a.y),0.0).r*w3.x*w0.y
- +textureLod(surface_height,vec2(a.x,m.y),0.0).r*w0.x*w12.y
- +textureLod(surface_height,vec2(m.x,m.y),0.0).r*w12.x*w12.y
- +textureLod(surface_height,vec2(c.x,m.y),0.0).r*w3.x*w12.y
- +textureLod(surface_height,vec2(a.x,c.y),0.0).r*w0.x*w3.y
- +textureLod(surface_height,vec2(m.x,c.y),0.0).r*w12.x*w3.y
- +textureLod(surface_height,vec2(c.x,c.y),0.0).r*w3.x*w3.y;
+ float h=height_read(vec2(a.x,a.y))*w0.x*w0.y
+ +height_read(vec2(m.x,a.y))*w12.x*w0.y
+ +height_read(vec2(c.x,a.y))*w3.x*w0.y
+ +height_read(vec2(a.x,m.y))*w0.x*w12.y
+ +height_read(vec2(m.x,m.y))*w12.x*w12.y
+ +height_read(vec2(c.x,m.y))*w3.x*w12.y
+ +height_read(vec2(a.x,c.y))*w0.x*w3.y
+ +height_read(vec2(m.x,c.y))*w12.x*w3.y
+ +height_read(vec2(c.x,c.y))*w3.x*w3.y;
  return h*.001;
 }
 // Evaluate height and exact partial derivatives from the same cubic basis.
@@ -79,10 +92,10 @@ vec3 reconstructed_surface(vec2 uv){
  vec3 result=vec3(0.0);
  for(int k=0;k<4;k++){
   vec4 row=vec4(
-   texelFetch(surface_height,clamp(b+ivec2(-1,k-1),lo,hi),0).r,
-   texelFetch(surface_height,clamp(b+ivec2(0,k-1),lo,hi),0).r,
-   texelFetch(surface_height,clamp(b+ivec2(1,k-1),lo,hi),0).r,
-   texelFetch(surface_height,clamp(b+ivec2(2,k-1),lo,hi),0).r);
+   height_fetch(clamp(b+ivec2(-1,k-1),lo,hi)),
+   height_fetch(clamp(b+ivec2(0,k-1),lo,hi)),
+   height_fetch(clamp(b+ivec2(1,k-1),lo,hi)),
+   height_fetch(clamp(b+ivec2(2,k-1),lo,hi)));
   float h=dot(row,wx);
   result+=vec3(h*wz[k],dot(row,dx)*wz[k],h*dz[k]);
  }
@@ -99,10 +112,10 @@ vec4 smooth_state(vec2 uv){
  vec2 g1=vec2(wx.z+wx.w,wz.z+wz.w);
  vec2 a=(b-vec2(.5)+vec2(wx.y,wz.y)/g0)/grid_size;
  vec2 c=(b+vec2(1.5)+vec2(wx.w,wz.w)/g1)/grid_size;
- return textureLod(field,vec2(a.x,a.y),0.0)*g0.x*g0.y
- +textureLod(field,vec2(c.x,a.y),0.0)*g1.x*g0.y
- +textureLod(field,vec2(a.x,c.y),0.0)*g0.x*g1.y
- +textureLod(field,vec2(c.x,c.y),0.0)*g1.x*g1.y;
+ return state_read(vec2(a.x,a.y))*g0.x*g0.y
+ +state_read(vec2(c.x,a.y))*g1.x*g0.y
+ +state_read(vec2(a.x,c.y))*g0.x*g1.y
+ +state_read(vec2(c.x,c.y))*g1.x*g1.y;
 }
 void vertex(){
  plate_pos=VERTEX.xz+vec2(MODEL_MATRIX[3].x,0.0);
@@ -132,7 +145,7 @@ float reflected_profile(vec3 o,vec3 d,vec3 a,vec3 b,float radius){
  return exp(-dot(miss,miss)/max(width*width,1e-12));
 }
 void fragment(){
- vec4 state=texture(field,clamp(field_uv,vec2(0.0),vec2(1.0)));
+ vec4 state=state_read(clamp(field_uv,vec2(0.0),vec2(1.0)));
  // Avoid additional reads on the untouched plate. The branch is below
  // any visible oxidation threshold, so it cannot create a color seam.
  if(thermal_view || state.a>.015){state=smooth_state(field_uv);}

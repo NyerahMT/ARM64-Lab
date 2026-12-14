@@ -42,6 +42,10 @@ var previous:Rect2i=Rect2i()
 var last_retained:float=0.0
 var last_rejected:float=0.0
 var height_revision:int=0
+var optical_height:PackedFloat32Array
+var optical_pair:PackedFloat32Array
+var optical_dirty:Rect2i=Rect2i()
+var optical_last:Rect2i=Rect2i()
 func _init():
  reset()
 func reset():
@@ -49,6 +53,9 @@ func reset():
   var data=PackedFloat32Array()
   data.resize(N);data.fill(0.0);set(key,data)
  previous=Rect2i();last_retained=0.0;last_rejected=0.0;height_revision+=1
+ optical_height.resize(N);optical_height.fill(0.0)
+ optical_pair.resize(N*2);optical_pair.fill(0.0)
+ optical_dirty=Rect2i(0,0,NX,NZ);optical_last=Rect2i()
 func idx(x:int,z:int)->int:return z*NX+x
 func coarse_sample(data:PackedFloat32Array,x:int,z:int)->float:
  var u=float(x)/REFINE;var v=float(z)/REFINE
@@ -162,7 +169,9 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
    else:
     if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
     if (flags&1)!=0:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
- if count>0 or last_retained>0.0:height_revision+=1
+ if count>0 or last_retained>0.0:
+  height_revision+=1
+  mark_optical_dirty(active)
 func gamma_at(i:int)->float:
  return surface_tension[i] if surface_tension[i]>.0 else maxf(.6,GAMMA_L+gamma_slope*(thermal[i]-1723.0))
 func slope_term(dh:float)->float:
@@ -227,6 +236,63 @@ func surface_range()->Vector2:
  for q in height:
   low=minf(low,q);high=maxf(high,q)
  return Vector2(low,high)
+# Suppress longitudinal grid-scale chatter without blurring the
+# transverse crown. Unit-sum binomial filter: zero response at Nyquist.
+# Only render data is affected; collision, volume and heat remain raw.
+func mark_optical_dirty(changed:Rect2i):
+ if not changed.has_area():return
+ var padded=Rect2i(changed.position-Vector2i(1,0),changed.size+Vector2i(2,0)).intersection(Rect2i(0,0,NX,NZ))
+ optical_dirty=optical_dirty.merge(padded) if optical_dirty.has_area() else padded
+func optical_pending()->bool:
+ return optical_dirty.has_area() or optical_last.has_area()
+func optical_image(snap:bool=false)->Image:
+ # R = preceding snapshot; G = current snapshot. A single texture read
+ # supports temporal interpolation of height and analytic normals.
+ var changed=optical_dirty
+ if snap:changed=Rect2i(0,0,NX,NZ)
+ var work=changed
+ if optical_last.has_area():work=work.merge(optical_last) if work.has_area() else optical_last
+ for z in range(work.position.y,work.end.y):
+  for x in range(work.position.x,work.end.x):
+   var i=z*NX+x
+   var before=optical_height[i]
+   if changed.has_point(Vector2i(x,z)):
+    var a=z*NX+maxi(0,x-1)
+    var b=z*NX+mini(NX-1,x+1)
+    optical_height[i]=.25*height[a]+.50*height[i]+.25*height[b]
+   optical_pair[i*2]=optical_height[i] if snap else before
+   optical_pair[i*2+1]=optical_height[i]
+ optical_last=Rect2i() if snap else changed
+ optical_dirty=Rect2i()
+ var im=Image.create_from_data(NX,NZ,false,Image.FORMAT_RGF,optical_pair.to_byte_array())
+ im.convert(Image.FORMAT_RGH)
+ return im
+func validate_optical()->bool:
+ var test=get_script().new()
+ for z in range(20,25):
+  for x in range(20,61):
+   test.height[z*NX+x]=.2+.003*float(x-40)+.04*float(z-22)+(.025 if x%2==0 else -.025)
+ var original:PackedFloat32Array=test.height.duplicate()
+ var first:Image=test.optical_image(true)
+ if first.get_format()!=Image.FORMAT_RGH or first.get_size()!=Vector2i(NX,NZ):return false
+ for z in range(20,25):
+  for x in range(22,59):
+   var target=.2+.003*float(x-40)+.04*float(z-22)
+   var px=first.get_pixel(x,z)
+   if absf(px.r-target)>.001 or absf(px.g-target)>.001:return false
+ var before:float=first.get_pixel(40,22).g
+ var neighbor_before:float=first.get_pixel(41,22).g
+ test.height[22*NX+40]+=.08
+ test.mark_optical_dirty(Rect2i(40,22,1,1))
+ var second:Image=test.optical_image()
+ if absf(second.get_pixel(40,22).r-before)>.001 or absf(second.get_pixel(40,22).g-before-.04)>.001:return false
+ if absf(second.get_pixel(41,22).r-neighbor_before)>.001 or absf(second.get_pixel(41,22).g-neighbor_before-.02)>.001:return false
+ var third:Image=test.optical_image()
+ if absf(third.get_pixel(40,22).r-third.get_pixel(40,22).g)>.001:return false
+ original[22*NX+40]+=.08
+ if original!=test.height:return false
+ print("WELD OPTICAL PASS longitudinal Nyquist suppression, preserved cross section, dirty halo, paired snapshots and unchanged physical samples")
+ return true
 func image()->Image:
  # Native conversion/upload avoids per-texel scripting; signed mm values.
  var result=Image.create_from_data(NX,NZ,false,Image.FORMAT_RF,height.to_byte_array())
@@ -255,6 +321,7 @@ func validate()->bool:
  var state=image()
  if state.get_format()!=Image.FORMAT_RH or state.get_width()!=NX or state.get_height()!=NZ:return false
  if absf(state.get_pixel(20,20).r-height[m])>.003:return false
+ if not validate_optical():return false
  print("WELD INERTIA PASS legacy gate: implicit capillary pressure relaxation, phase gate, mass and signed surface")
  print("WELD CAPILLARY PASS pressure drop ",p0," -> ",p1," Pa; rho=",RHO," mu=",MU," gamma=",GAMMA_L)
  return true

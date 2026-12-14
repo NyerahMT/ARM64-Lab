@@ -33,7 +33,20 @@ var error_count=0
 var imported=0
 var solver=Solver.new()
 var field:ImageTexture
+var field_previous:ImageTexture
 var height_field:ImageTexture
+const OPTICAL_INTERVAL:float=1.0/30.0
+var snapshot_clock:float=0.0
+var snapshot_duration:float=OPTICAL_INTERVAL
+var snapshot_time:float=-1.0
+var pose_previous:Vector3=Vector3.ZERO
+var pose_current:Vector3=Vector3.ZERO
+var wire_previous:Vector3=Vector3.ZERO
+var wire_current:Vector3=Vector3.ZERO
+var nozzle_previous:Vector3=Vector3.ZERO
+var nozzle_current:Vector3=Vector3.ZERO
+var foot_previous:float=0.0
+var foot_current:float=0.0
 var height_uploaded:int=-1
 var plate_tiles:Array[MeshInstance3D]=[]
 var plate_lod:Array[int]=[]
@@ -217,12 +230,15 @@ func build_plate():
   var wing=MeshInstance3D.new();wing.mesh=plate_tile_mesh(wing_width,1,zs)
   add_child(wing);wing.position=ORIGIN+Vector3(side*(length+wing_width)*.5,0,0)
   plate_tiles.append(wing);plate_lod.append(0)
- field=ImageTexture.create_from_image(solver.image())
- height_field=ImageTexture.create_from_image(solver.surface.image())
+ var initial=solver.image()
+ field=ImageTexture.create_from_image(initial)
+ field_previous=ImageTexture.create_from_image(initial)
+ height_field=ImageTexture.create_from_image(solver.surface.optical_image(true))
  height_uploaded=solver.surface.height_revision
  surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);surface_mat.set_shader_parameter("grid_size",Vector2(Solver.NX,Solver.NZ));surface_mat.set_shader_parameter("physical_size",Vector2(length,strip))
  for n in plate_tiles:n.material_override=surface_mat
  surface_mat.set_shader_parameter("surface_height",height_field)
+ surface_mat.set_shader_parameter("field_previous",field_previous)
  var thermal_texture=make_thermal_lut()
  rod_lut=thermal_texture.get_image()
  surface_mat.set_shader_parameter("thermal_lut",thermal_texture)
@@ -517,22 +533,40 @@ func update_audio(dt:float):
  var gas_on=(solver.heat_on or postflow>0) and not paused and not audio_muted
  arc_audio.volume_db=move_toward(arc_audio.volume_db,-12.0 if arc_on else -80.0,dt*110.0)
  gas_audio.volume_db=move_toward(gas_audio.volume_db,-20.0 if gas_on else -80.0,dt*70.0)
-func update_visuals():
- # Camera and UI can update independently while paused. Benchmark mode
- # manually advances the solver, so always upload its snapshots.
- if state_dirty or visual:
-  field.update(solver.image())
-  if height_uploaded!=solver.surface.height_revision or visual:
-   height_field.update(solver.surface.image())
+func update_visuals(upload:bool=true):
+ # Present a one-snapshot delayed, continuously interpolated view.
+ # The simulation and controller retain their fixed 60 Hz time step.
+ if (upload and state_dirty) or visual or snapshot_time<0.0:
+  var snap:bool=visual or snapshot_time<0.0 or solver.elapsed<=0.0 or solver.elapsed<snapshot_time
+  var next_image:Image=solver.image()
+  if snap:
+   field.update(next_image);field_previous.update(next_image)
+  else:
+   var swap=field_previous;field_previous=field;field=swap
+   field.update(next_image)
+  surface_mat.set_shader_parameter("field",field)
+  surface_mat.set_shader_parameter("field_previous",field_previous)
+  if height_uploaded!=solver.surface.height_revision or solver.surface.optical_pending() or snap:
+   height_field.update(solver.surface.optical_image(snap))
    height_uploaded=solver.surface.height_revision
+  pose_previous=pose_current;wire_previous=wire_current;nozzle_previous=nozzle_current;foot_previous=foot_current
+  pose_current=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,solver.avc_offset*.001,solver.torch_z*.001)
+  var contact:Vector2=solver.wire_tip_mm()
+  wire_current=Vector3(contact.x*.001,contact.y*.001,0)
+  nozzle_current=Vector3(solver.rod_x*.001,solver.rod_height*.001,0)
+  foot_current=sample_height(solver.torch_x,solver.torch_z)-solver.avc_offset*.001+.00006
+  snapshot_duration=clampf(snapshot_clock,1.0/60.0,.12)
+  snapshot_clock=0.0;snapshot_time=solver.elapsed
+  if snap:
+   pose_previous=pose_current;wire_previous=wire_current;nozzle_previous=nozzle_current;foot_previous=foot_current
+   snapshot_clock=snapshot_duration
   state_dirty=false
- var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,solver.avc_offset*.001,solver.torch_z*.001)
+ var blend=clampf(snapshot_clock/snapshot_duration,0.0,1.0)
+ surface_mat.set_shader_parameter("snapshot_mix",blend)
+ var p=pose_previous.lerp(pose_current,blend)
  torch.position=p
- var contact:Vector2=solver.wire_tip_mm()
- wire_tip=Vector3(contact.x*.001,contact.y*.001,0)
- # Single continuous cylinder terminates at the solved intersection.
- # Hide the overlapping tapered cap, which previously looked detached.
- var nozzle_shift=Vector3(solver.rod_x*.001,solver.rod_height*.001,0)
+ wire_tip=wire_previous.lerp(wire_current,blend)
+ var nozzle_shift=nozzle_previous.lerp(nozzle_current,blend)
  var raised_base=wire_base+nozzle_shift
  for k in range(rod_parts.size()):rod_parts[k].position=rod_part_origins[k]+nozzle_shift
  var hot_length=minf(.001,wire_tip.distance_to(raised_base)*.5)
@@ -563,7 +597,7 @@ func update_visuals():
   n.scale=Vector3(r,r*.65,r)
   n.position=ORIGIN+Vector3((hit.x-Solver.LENGTH*.5)*.001,hit.y*.001+r*.35,hit.z*.001)
   n.visible=true;spatter_nodes.append(n)
- var foot=Vector3(0,sample_height(solver.torch_x,solver.torch_z)-solver.avc_offset*.001+.00006,0)
+ var foot=Vector3(0,lerpf(foot_previous,foot_current,blend),0)
  var tip=Vector3(0,ELECTRODE_TIP,0)
  var gap=maxf(tip.y-foot.y,.0003)
  arc.visible=solver.heat_on and tip.y-foot.y>.0003
@@ -781,9 +815,10 @@ func _process(dt:float):
   if last_balance_revision!=solver.surface.height_revision:
    measured_balance=absf(solver.volume()-solver.deposited)
    last_balance_revision=solver.surface.height_revision
- upload_time+=dt
- if upload_time>=.04:
-  upload_time=0.0;update_visuals()
+ upload_time+=dt;snapshot_clock+=dt
+ var upload:bool=upload_time>=OPTICAL_INTERVAL or (paused and state_dirty)
+ if upload:upload_time=fmod(upload_time,OPTICAL_INTERVAL)
+ update_visuals(upload)
  if is_instance_valid(operator_ui):operator_ui.tick(dt)
 func shader_check():
  # Force the actual mobile renderer to compile the active material and
