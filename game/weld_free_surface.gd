@@ -41,13 +41,14 @@ var weights:PackedFloat32Array
 var previous:Rect2i=Rect2i()
 var last_retained:float=0.0
 var last_rejected:float=0.0
+var height_revision:int=0
 func _init():
  reset()
 func reset():
  for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension"]:
   var data=PackedFloat32Array()
   data.resize(N);data.fill(0.0);set(key,data)
- previous=Rect2i();last_retained=0.0;last_rejected=0.0
+ previous=Rect2i();last_retained=0.0;last_rejected=0.0;height_revision+=1
 func idx(x:int,z:int)->int:return z*NX+x
 func coarse_sample(data:PackedFloat32Array,x:int,z:int)->float:
  var u=float(x)/REFINE;var v=float(z)/REFINE
@@ -84,8 +85,15 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  # wire-sized point. Three radii include the spreading contact neck.
  var footprint_radius:float=3.0*wire_radius
  var footprint_r2:float=footprint_radius*footprint_radius
+ var wet_nodes=PackedInt32Array()
+ var deposit_nodes=PackedInt32Array()
+ var arc_x=PackedFloat64Array();arc_x.resize(active.size.x)
+ for x in range(active.position.x,active.end.x):
+  var ax=(float(x)*DX-torch_x)*.001
+  arc_x[x-active.position.x]=exp(-ax*ax/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
  for z in range(active.position.y,active.end.y):
   var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
+  var arc_z=arc_peak_pa*exp(-pz*pz*.000001/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
   for x in range(active.position.x,active.end.x):
    var i=idx(x,z)
    phase[i]=coarse_sample(coarse_phase,x,z)
@@ -93,9 +101,9 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
    weights[i]=0.0
    if phase[i]<LIQ:
     flux_x[i]=0.0;flux_z[i]=0.0
+   else:wet_nodes.append(i)
    surface_tension[i]=maxf(.6,GAMMA_L+gamma_slope*(thermal[i]-1723.0))
-   var ax=(float(x)*DX-torch_x)*.001
-   arc_pressure[i]=arc_peak_pa*exp(-(ax*ax+pz*pz*.000001)/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
+   arc_pressure[i]=arc_z*arc_x[x-active.position.x]
    # Finite contact load displaces liquid through the same conservative
    # pressure solver. Solid cells stay immobile; no fictitious gouging.
    if rod_force_n>0.0 and phase[i]>LIQ:
@@ -116,36 +124,45 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
      # molten bridge can accept the wire while its surroundings are mushy.
      weights[i]=kernel*smoothstep(LIQ,.50,phase[i])
      weight_sum+=weights[i]
+     if weights[i]>0.0:deposit_nodes.append(i)
  # Kernel integral on the projected physical wire cross-section.
  # Normalize over the available wet region only when it can accommodate
  # at least this reference support. Tiny isolated patches still reject feed.
  var min_support=PI*wire_radius*wire_radius/(3.0*WIRE_SIN*AREA)
  var full_weight=maxf(weight_sum,min_support)
  if weight_sum>0.00001 and full_weight>0.00001:
-  for z in range(active.position.y,active.end.y):
-   for x in range(active.position.x,active.end.x):
-    var i=idx(x,z)
-    if weights[i]<=0.0:continue
-    var dh=feed_volume*weights[i]/(full_weight*AREA)
-    height[i]+=dh;last_retained+=dh*AREA
+  for i in deposit_nodes:
+   var dh=feed_volume*weights[i]/(full_weight*AREA)
+   height[i]+=dh;last_retained+=dh*AREA
   last_rejected=maxf(0.0,feed_volume-last_retained)
  var sub_dt=dt/SUBSTEPS
  # Nonlinear capillary energy is minimized by conservative, implicit
  # shared-face transfers. Re-evaluate pressure after EVERY transfer;
  # stale explicit fourth-order curvature at 60 Hz is unstable at this grid.
+ # Build the wet edge list once. Same sweep order, same phase gate,
+ # same implicit pair solve; no repeated scanning of frozen cells.
+ var edge_flags=PackedByteArray();edge_flags.resize(wet_nodes.size())
+ var count=wet_nodes.size()
+ for k in range(count):
+  var i=wet_nodes[k]
+  var x=i%NX
+  var z:int=floori(float(i)/NX)
+  var flags:int=0
+  if x<active.end.x-1 and phase[i+1]>=LIQ:flags|=1
+  if z<active.end.y-1 and phase[i+NX]>=LIQ:flags|=2
+  edge_flags[k]=flags
  for sub in range(SUBSTEPS):
-  for zz in range(active.size.y):
-   var z=active.position.y+zz if sub%2==0 else active.end.y-1-zz
-   for xx in range(active.size.x):
-    var x=active.position.x+xx if sub%2==0 else active.end.x-1-xx
-    var i=idx(x,z)
-    if phase[i]<LIQ:continue
-    if sub%2==0:
-     if x<active.end.x-1:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
-     if z<active.end.y-1:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
-    else:
-     if z<active.end.y-1:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
-     if x<active.end.x-1:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
+  for n in range(count):
+   var k=n if sub%2==0 else count-1-n
+   var i=wet_nodes[k]
+   var flags=edge_flags[k]
+   if sub%2==0:
+    if (flags&1)!=0:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
+    if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
+   else:
+    if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
+    if (flags&1)!=0:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
+ if count>0 or last_retained>0.0:height_revision+=1
 func gamma_at(i:int)->float:
  return surface_tension[i] if surface_tension[i]>.0 else maxf(.6,GAMMA_L+gamma_slope*(thermal[i]-1723.0))
 func slope_term(dh:float)->float:

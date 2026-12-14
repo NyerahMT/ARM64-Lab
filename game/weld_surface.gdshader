@@ -21,20 +21,40 @@ uniform float wire_radius_m=.0004445;
 uniform bool arc_active=true;
 varying vec2 field_uv;
 varying vec2 plate_pos;
+varying float surface_y;
+// Nine bilinear reads reconstruct an interpolating Catmull-Rom patch.
+// This smooths the existing measured/simulated height samples; it creates
+// no new physical detail and introduces no periodic cosmetic pattern.
 float height_m(vec2 uv){
  vec2 domain=(uv*grid_size-vec2(.5))/(grid_size-vec2(1.0));
- vec2 fine_uv=(clamp(domain,vec2(0.0),vec2(1.0))*(fine_grid_size-vec2(1.0))+vec2(.5))/fine_grid_size;
- return texture(surface_height,fine_uv).r*.001;
+ vec2 p=clamp(domain,vec2(0.0),vec2(1.0))*(fine_grid_size-vec2(1.0));
+ vec2 b=floor(p);vec2 f=p-b;vec2 f2=f*f;vec2 f3=f2*f;
+ vec2 w0=-.5*f+f2-.5*f3;
+ vec2 w1=1.0-2.5*f2+1.5*f3;
+ vec2 w2=.5*f+2.0*f2-1.5*f3;
+ vec2 w3=-.5*f2+.5*f3;
+ vec2 w12=w1+w2;
+ vec2 a=(b-vec2(.5))/fine_grid_size;
+ vec2 m=(b+vec2(.5)+w2/max(w12,vec2(.00001)))/fine_grid_size;
+ vec2 c=(b+vec2(2.5))/fine_grid_size;
+ float h=texture(surface_height,vec2(a.x,a.y)).r*w0.x*w0.y
+ +texture(surface_height,vec2(m.x,a.y)).r*w12.x*w0.y
+ +texture(surface_height,vec2(c.x,a.y)).r*w3.x*w0.y
+ +texture(surface_height,vec2(a.x,m.y)).r*w0.x*w12.y
+ +texture(surface_height,vec2(m.x,m.y)).r*w12.x*w12.y
+ +texture(surface_height,vec2(c.x,m.y)).r*w3.x*w12.y
+ +texture(surface_height,vec2(a.x,c.y)).r*w0.x*w3.y
+ +texture(surface_height,vec2(m.x,c.y)).r*w12.x*w3.y
+ +texture(surface_height,vec2(c.x,c.y)).r*w3.x*w3.y;
+ return h*.001;
 }
 void vertex(){
- field_uv=UV;
- plate_pos=VERTEX.xz;
- vec2 d=(grid_size-vec2(1.0))/(grid_size*(fine_grid_size-vec2(1.0)));
- vec2 spacing=physical_size/(fine_grid_size-vec2(1.0));
- VERTEX.y+=height_m(UV);
- float dx=(height_m(UV+vec2(d.x,0.0))-height_m(UV-vec2(d.x,0.0)))/(2.0*spacing.x);
- float dz=(height_m(UV+vec2(0.0,d.y))-height_m(UV-vec2(0.0,d.y)))/(2.0*spacing.y);
- NORMAL=normalize(vec3(-dx,1.0,-dz));
+ plate_pos=VERTEX.xz+vec2(MODEL_MATRIX[3].x,0.0);
+ vec2 domain=plate_pos/physical_size+vec2(.5);
+ field_uv=(domain*(grid_size-vec2(1.0))+vec2(.5))/grid_size;
+ surface_y=height_m(field_uv);
+ VERTEX.y+=surface_y;
+ NORMAL=vec3(0.0,1.0,0.0);
 }
 // Closest point between a half-ray and a finite segment. Integrate a
 // continuous angular footprint rather than drawing a binary white silhouette.
@@ -60,7 +80,7 @@ void fragment(){
  float t=state.g*2500.0+293.0;
  float peak=state.a*2500.0+293.0;
  float liquid=state.b;
- float h=height_m(field_uv)*1000.0;
+ float h=surface_y*1000.0;
  float melted=smoothstep(1620.0,1730.0,peak);
  float bead=max(smoothstep(.025,.18,abs(h)),melted*.7);
  float melt=smoothstep(.07,.86,liquid);
@@ -96,9 +116,8 @@ void fragment(){
  if(!thermal_view){
   vec3 geometric=normalize(cross(dFdx(VERTEX),dFdy(VERTEX)));
   if(dot(geometric,NORMAL)<0.0){geometric=-geometric;}
-  // Use the smooth solver normal with a modest contribution from the
-  // real triangle plane, avoiding a faceted mesh appearance.
-  NORMAL=normalize(mix(NORMAL,geometric,bead*.18));
+  // High-detail triangles reconstruct the actual optical surface.
+  NORMAL=geometric;
   NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.15*(1.0-melt)*(1.0-bead));
  }
  // Restrained thermal radiance; no opaque brown/orange liquid paint.

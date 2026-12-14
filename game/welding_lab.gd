@@ -34,6 +34,15 @@ var imported=0
 var solver=Solver.new()
 var field:ImageTexture
 var height_field:ImageTexture
+var height_uploaded:int=-1
+var plate_tiles:Array[MeshInstance3D]=[]
+var plate_lod:Array[int]=[]
+var plate_mesh_low:ArrayMesh
+var plate_mesh_high:ArrayMesh
+const TILE_COUNT:int=16
+const TILE_WIDTH:float=.170/TILE_COUNT
+var workshop_shadows:bool=true
+var last_balance_revision:int=-1
 var balance_timer:float=0.0
 var measured_balance:float=0.0
 var surface_mat:ShaderMaterial
@@ -191,29 +200,26 @@ func build_plate():
  var width=.3048;var depth=.2032;var thickness=.0254
  var length=Solver.LENGTH*.001;var strip=Solver.WIDTH*.001
  box_part("304L plate",ORIGIN+Vector3(0,-thickness*.5-.001,0),Vector3(width,thickness-.002,depth),steel)
- # One continuous material and mesh across the full plate.
- var verts=PackedVector3Array();var normals=PackedVector3Array();var uv=PackedVector2Array();var indices=PackedInt32Array()
- var xs=PackedFloat32Array();var zs=PackedFloat32Array()
- xs.append(-width*.5);zs.append(-depth*.5)
- for x in range(Solver.Fine.NX):xs.append((float(x)/float(Solver.Fine.NX-1)-.5)*length)
- for z in range(Solver.Fine.NZ):zs.append((float(z)/float(Solver.Fine.NZ-1)-.5)*strip)
- xs.append(width*.5);zs.append(depth*.5)
- for zz in zs:
-  for xx in xs:
-   verts.append(Vector3(xx,0,zz));normals.append(Vector3.UP)
-   uv.append(Vector2(((xx/length+.5)*(Solver.NX-1)+.5)/Solver.NX,((zz/strip+.5)*(Solver.NZ-1)+.5)/Solver.NZ))
- var cols=xs.size()
- for zi in range(zs.size()-1):
-  for xi in range(cols-1):
-   var i=zi*cols+xi
-   indices.append_array(PackedInt32Array([i,i+1,i+cols,i+1,i+cols+1,i+cols]))
- var arrays=[];arrays.resize(Mesh.ARRAY_MAX);arrays[Mesh.ARRAY_VERTEX]=verts;arrays[Mesh.ARRAY_NORMAL]=normals;arrays[Mesh.ARRAY_TEX_UV]=uv;arrays[Mesh.ARRAY_INDEX]=indices
- var mesh=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
- mesh.custom_aabb=AABB(Vector3(-width*.5,-.002,-depth*.5),Vector3(width,.007,depth))
- var n=MeshInstance3D.new();n.name="Continuous plate and weld surface";n.mesh=mesh;add_child(n);n.position=ORIGIN
+ # Shared tiled meshes: fine X/Z sampling around the camera, sparse
+ # elsewhere. Identical Z samples at every seam; no cracks or overlays.
+ var zs=plate_z_samples(depth)
+ plate_mesh_low=plate_tile_mesh(TILE_WIDTH,25,zs)
+ plate_mesh_high=plate_tile_mesh(TILE_WIDTH,200,zs)
+ for k in range(TILE_COUNT):
+  var n=MeshInstance3D.new();n.name="Weld tile %02d"%k;n.mesh=plate_mesh_low
+  add_child(n);n.position=ORIGIN+Vector3(-length*.5+(float(k)+.5)*TILE_WIDTH,0,0)
+  plate_tiles.append(n);plate_lod.append(0)
+ # Outer plate wings are flat and share the same edge samples.
+ for side in [-1,1]:
+  var wing_width=(width-length)*.5
+  var wing=MeshInstance3D.new();wing.mesh=plate_tile_mesh(wing_width,1,zs)
+  add_child(wing);wing.position=ORIGIN+Vector3(side*(length+wing_width)*.5,0,0)
+  plate_tiles.append(wing);plate_lod.append(0)
  field=ImageTexture.create_from_image(solver.image())
  height_field=ImageTexture.create_from_image(solver.surface.image())
- surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);surface_mat.set_shader_parameter("grid_size",Vector2(Solver.NX,Solver.NZ));surface_mat.set_shader_parameter("physical_size",Vector2(length,strip));n.material_override=surface_mat
+ height_uploaded=solver.surface.height_revision
+ surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);surface_mat.set_shader_parameter("grid_size",Vector2(Solver.NX,Solver.NZ));surface_mat.set_shader_parameter("physical_size",Vector2(length,strip))
+ for n in plate_tiles:n.material_override=surface_mat
  surface_mat.set_shader_parameter("surface_height",height_field)
  var thermal_texture=make_thermal_lut()
  rod_lut=thermal_texture.get_image()
@@ -224,7 +230,49 @@ func build_plate():
   if tex_==null:error_count+=1;push_error("WELD LAB FAIL steel "+item)
   else:surface_mat.set_shader_parameter("steel_"+item,tex_)
  print("WELD PBR PASS color, roughness, normal")
- print("WELD OPTICAL SURFACE ",verts.size()," vertices; full plate, shared state texture")
+ print("WELD OPTICAL SURFACE tiled LOD; close spacing .053125 mm in central strip, physical spacing ",Solver.Fine.DX," mm")
+func plate_z_samples(depth:float)->PackedFloat32Array:
+ var zs=PackedFloat32Array()
+ zs.append(-depth*.5)
+ # Fine sampling over the central +/-6.8 mm; coarse outside.
+ for i in range(-34,35):
+  if i>=-16 and i<=16:
+   if i==-16:
+    for k in range(-128,129):zs.append(float(k)*.000053125)
+  else:zs.append(float(i)*.000425)
+ zs.append(depth*.5)
+ return zs
+func plate_tile_mesh(width:float,segments:int,zs:PackedFloat32Array)->ArrayMesh:
+ var verts=PackedVector3Array();var normals=PackedVector3Array();var indices=PackedInt32Array()
+ var cols=segments+1
+ for z in zs:
+  for x in range(cols):
+   verts.append(Vector3((float(x)/segments-.5)*width,0,z));normals.append(Vector3.UP)
+ for z in range(zs.size()-1):
+  for x in range(segments):
+   var i=z*cols+x
+   indices.append_array(PackedInt32Array([i,i+1,i+cols,i+1,i+cols+1,i+cols]))
+ var arrays=[];arrays.resize(Mesh.ARRAY_MAX);arrays[Mesh.ARRAY_VERTEX]=verts;arrays[Mesh.ARRAY_NORMAL]=normals;arrays[Mesh.ARRAY_INDEX]=indices
+ var mesh=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+ mesh.custom_aabb=AABB(Vector3(-width*.5,-.002,zs[0]),Vector3(width,.007,zs[zs.size()-1]-zs[0]))
+ return mesh
+func update_plate_lod():
+ # Camera target rather than arc position also handles inspection/pan.
+ var focus=clampf(solver.torch_x-Solver.LENGTH*.5+camera_pan.x*1000.0,-85.0,85.0)*.001
+ var reach=.025*clampf(camera_zoom,.6,2.0)
+ for k in range(TILE_COUNT):
+  var distance=absf(plate_tiles[k].position.x-focus)
+  var fine=not overview and distance<reach+(.004 if plate_lod[k]==1 else 0.0)
+  var next=1 if fine else 0
+  if next!=plate_lod[k]:
+   plate_tiles[k].mesh=plate_mesh_high if fine else plate_mesh_low
+   plate_lod[k]=next
+ # Garage shadow maps are useful in overview, wasted in macro view.
+ if workshop_shadows!=overview:
+  workshop_shadows=overview
+  sun.shadow_enabled=overview
+  for lamp in bulbs:lamp.shadow_enabled=overview
+  work_light.shadow_enabled=overview
 func cylinder(parent:Node3D,p:Vector3,top:float,bottom:float,length:float,m:Material)->MeshInstance3D:
  var mesh=CylinderMesh.new();mesh.top_radius=top;mesh.bottom_radius=bottom;mesh.height=length;mesh.radial_segments=24
  var n=MeshInstance3D.new();n.mesh=mesh;n.material_override=m;parent.add_child(n);n.position=p;return n
@@ -416,7 +464,9 @@ func update_visuals():
  # manually advances the solver, so always upload its snapshots.
  if state_dirty or visual:
   field.update(solver.image())
-  height_field.update(solver.surface.image())
+  if height_uploaded!=solver.surface.height_revision or visual:
+   height_field.update(solver.surface.image())
+   height_uploaded=solver.surface.height_revision
   state_dirty=false
  var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,solver.avc_offset*.001,solver.torch_z*.001)
  torch.position=p
@@ -474,6 +524,7 @@ func update_visuals():
  surface_mat.set_shader_parameter("wire_visible",solver.filler)
  surface_mat.set_shader_parameter("arc_active",arc.visible)
  update_camera(p)
+ update_plate_lod()
  apply_shade()
  if is_instance_valid(process_readout):process_readout.text="%.0f A / %.1f V  ·  %.2f mm gap"%[solver.current,solver.voltage,solver.arc_gap]
  if is_instance_valid(rod_readout):rod_readout.text="X %+.1f  Z %+.1f mm  |  %s"%[solver.rod_x,solver.rod_height,solver.rod_state]
@@ -668,7 +719,10 @@ func _process(dt:float):
   sim_rate=float(frame_steps)/report_time;frame_steps=0;report_time=0.0
  balance_timer+=dt
  if balance_timer>=.25:
-  balance_timer=0.0;measured_balance=absf(solver.volume()-solver.deposited)
+  balance_timer=0.0
+  if last_balance_revision!=solver.surface.height_revision:
+   measured_balance=absf(solver.volume()-solver.deposited)
+   last_balance_revision=solver.surface.height_revision
  upload_time+=dt
  if upload_time>=.04:
   upload_time=0.0;update_visuals()

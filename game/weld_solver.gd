@@ -46,6 +46,8 @@ var peak:PackedFloat32Array
 var freeze_rate:PackedFloat32Array
 var freeze_time:PackedFloat32Array
 var freeze_revision:int=0
+var render_pixels:PackedFloat32Array
+var render_dirty:Rect2i=Rect2i()
 var surface=Fine.new()
 var elapsed:float=0
 var torch_x:float=START
@@ -136,6 +138,7 @@ func _init():
  reset()
 func reset():
  surface.reset();freeze_revision+=1
+ render_pixels.resize(N*4);render_pixels.fill(0.0);render_dirty=Rect2i(0,0,NX,NZ)
  for a in ["enthalpy","temp","liquid","peak","freeze_rate","freeze_time"]:
   var arr=PackedFloat32Array();arr.resize(N)
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
@@ -377,27 +380,34 @@ func advance():
  var radius=8.0
  var xs=maxi(lo,int(floor((torch_x-radius)/DX)))
  var xe=mini(hi,int(ceil((torch_x+radius)/DX)))
+ # Separable Gaussian: exactly the same normalized heat source, but
+ # exponentials scale with row+column count instead of their product.
+ var gx=PackedFloat64Array();gx.resize(NX)
+ var gz=PackedFloat64Array();gz.resize(NZ)
  var norm=0.0
  if heat_on:
+  var sum_x:float=0.0
+  var sum_z:float=0.0
+  for x in range(xs,xe+1):
+   var px=float(x)*DX-torch_x
+   gx[x]=exp(-px*px/(2.0*sigma*sigma));sum_x+=gx[x]
   for z in range(1,NZ-1):
    var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
    if absf(pz)>radius:continue
-   for x in range(xs,xe+1):
-    var px=float(x)*DX-torch_x
-    norm+=exp(-(px*px+pz*pz)/(2.0*sigma*sigma))
+   gz[z]=exp(-pz*pz/(2.0*sigma*sigma));sum_z+=gz[z]
+  norm=sum_x*sum_z
   energy_in+=total_power*DT
+ var power_density=power/(norm*DX*DX) if norm>0.0 else 0.0
  # Explicit finite-difference heat conduction on the previous temperature field.
  for z in range(1,NZ-1):
-  var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
+  var row_power=power_density*gz[z]
   for x in range(lo,hi+1):
-   var i=index(x,z)
+   var i=z*NX+x
    var t=temp[i]
    var lap=temp[i-1]+temp[i+1]+temp[i-NX]+temp[i+NX]-4.0*t
-   var input=0.0
-   if heat_on and norm>0.0 and x>=xs and x<=xe and absf(pz)<=radius:
-    var px=float(x)*DX-torch_x
-    input=power*exp(-(px*px+pz*pz)/(2.0*sigma*sigma))/(norm*DX*DX)
+   var input=row_power*gx[x]
    enthalpy[i]=maxf(0.0,enthalpy[i]+DT*(a*lap+input-LOSS*CAP*(t-AMBIENT)))
+ render_dirty=render_dirty.merge(Rect2i(lo,1,hi-lo+1,NZ-2)) if render_dirty.has_area() else Rect2i(lo,1,hi-lo+1,NZ-2)
  max_temp=AMBIENT;pool_cells=0
  var min_z=NZ
  var max_z=-1
@@ -533,13 +543,16 @@ func freeze_image()->Image:
 func image()->Image:
  # Half-float state eliminates visible 8-bit height quantization (~20 microns).
  # Normalize channels exactly as before; conversion is native engine code.
- var pixels=PackedFloat32Array();pixels.resize(N*4)
- for i in range(N):
-  pixels[i*4]=clampf(log(1.0+freeze_rate[i])/log(1001.0),0.0,1.0)
-  pixels[i*4+1]=clampf((temp[i]-AMBIENT)/2500.0,0.0,1.0)
-  pixels[i*4+2]=liquid[i]
-  pixels[i*4+3]=clampf((peak[i]-AMBIENT)/2500.0,0.0,1.0)
- var result=Image.create_from_data(NX,NZ,false,Image.FORMAT_RGBAF,pixels.to_byte_array())
+ # Persist the packed render state; only re-encode modified thermal columns.
+ for z in range(render_dirty.position.y,render_dirty.end.y):
+  for x in range(render_dirty.position.x,render_dirty.end.x):
+   var i=z*NX+x
+   render_pixels[i*4]=clampf(log(1.0+freeze_rate[i])/log(1001.0),0.0,1.0)
+   render_pixels[i*4+1]=clampf((temp[i]-AMBIENT)/2500.0,0.0,1.0)
+   render_pixels[i*4+2]=liquid[i]
+   render_pixels[i*4+3]=clampf((peak[i]-AMBIENT)/2500.0,0.0,1.0)
+ render_dirty=Rect2i()
+ var result=Image.create_from_data(NX,NZ,false,Image.FORMAT_RGBAF,render_pixels.to_byte_array())
  result.convert(Image.FORMAT_RGBAH)
  return result
 func validate()->bool:
