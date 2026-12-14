@@ -1,4 +1,4 @@
-name: Self Made — rendering foundation
+name: Self Made — welding laboratory
 on:
   push:
     branches: [self-made-ios]
@@ -19,23 +19,13 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: game/assets/generated
-          key: self-made-assets-v11-compatible
-          restore-keys: |
-            self-made-assets-v11-customer
-            self-made-assets-v10
-            self-made-assets-v5
-            self-made-assets-v4
-            self-made-assets-v3
+          key: self-made-weld-lab-v1
       - name: Download licensed assets
         run: |
           mkdir -p "$RUNNER_TEMP/visual"
           set -o pipefail
           python3 -u tools/fetch_assets.py --self-test
           python3 -u tools/fetch_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/assets.log"
-          python3 -u tools/fetch_customer_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/customer-assets.log"
-          grep -F "CUSTOMER ASSETS PASS" "$RUNNER_TEMP/visual/customer-assets.log"
-          python3 -u tools/fetch_setting.py 2>&1 | tee "$RUNNER_TEMP/visual/setting.log"
-          python3 -u tools/generate_audio.py 2>&1 | tee "$RUNNER_TEMP/visual/audio.log"
       - name: Prepare renderer
         run: |
           # Only Ubuntu's official signed archives are required. Avoid unrelated
@@ -46,42 +36,28 @@ jobs:
           sudo apt-get "${apt_opts[@]}" update -qq
           sudo apt-get "${apt_opts[@]}" install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri python3-pil ffmpeg
           /usr/bin/python3 tools/grade_surfaces.py
-          python3 -u tools/fetch_night_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/night-assets.log"
-          grep -F "NIGHT ASSETS PASS" "$RUNNER_TEMP/visual/night-assets.log"
           curl -fsSL --retry 3 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o /tmp/godot.zip
           unzip -q /tmp/godot.zip -d /tmp/godot
           mkdir -p "$RUNNER_TEMP/visual"
-      - name: Import, smoke and render thirty-eight views
+      - name: Import, validate weld solver and render six views
         run: |
           set -euo pipefail
           G=/tmp/godot/Godot_v4.5.1-stable_linux.x86_64
           "$G" --headless --path game --editor --import --quit 2>&1 | tee "$RUNNER_TEMP/visual/import.log"
           if grep -E "SCRIPT ERROR|Parse Error|Error importing|Failed loading resource|Can.t import file" "$RUNNER_TEMP/visual/import.log"; then exit 1; fi
           "$G" --headless --path game --quit-after 300 -- --smoke 2>&1 | tee "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "SELF MADE SMOKE PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "ROAD DATUM PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "SITE PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "INTERACTION PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "TOOL SCALE PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "DOOR TRACK PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "AUDIO PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "NIGHT PROJECT PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "NIGHT SCENE PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "CUSTOMER LOOP PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "CUSTOMER IMPORT PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "CUSTOMER STATION PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "PLAYER PRESENCE PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "LAWN PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "MACHINE STUDY PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "WELD LAB SMOKE PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "WELD MASS PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "WELD SOLIDIFICATION PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "WELD THERMAL PASS" "$RUNNER_TEMP/visual/smoke.log"
           xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path game --rendering-method mobile --resolution 1280x590 --audio-driver Dummy -- --visual --visual-dir="$RUNNER_TEMP/visual" 2>&1 | tee "$RUNNER_TEMP/visual/render.log"
-          grep -F "SELF MADE VISUAL CAPTURE PASS" "$RUNNER_TEMP/visual/render.log"
-          grep -F "LAWN RENDER PASS" "$RUNNER_TEMP/visual/render.log"
-          if grep -E 'SCRIPT ERROR|Parse Error|Missing model|Missing material|Missing setting|Missing audio|Shader compilation failed|SHADER ERROR|WORLD REGRESSION FAIL' "$RUNNER_TEMP/visual/"*.log; then exit 1; fi
+          grep -F "WELD LAB VISUAL PASS" "$RUNNER_TEMP/visual/render.log"
+          if grep -E 'SCRIPT ERROR|Parse Error|Missing model|Missing material|Missing setting|Missing audio|Shader compilation failed|SHADER ERROR|WORLD REGRESSION FAIL|WELD LAB FAIL|WELD POOL FAIL|WELD MASS FAIL' "$RUNNER_TEMP/visual/"*.log; then exit 1; fi
           /usr/bin/python3 - <<'PY'
           import pathlib,os,struct
           p=pathlib.Path(os.environ["RUNNER_TEMP"])/"visual"
           imgs=list(p.glob("*.png"))
-          assert len(imgs)==38
+          assert len(imgs)==6
           for f in imgs:
               b=f.read_bytes()
               assert b[:8]==b"\x89PNG\r\n\x1a\n" and len(b)>10000

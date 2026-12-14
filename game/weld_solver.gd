@@ -1,0 +1,212 @@
+extends RefCounted
+# Reduced-order bead-on-plate model. All solver lengths in mm, time s,
+# enthalpy J/mm^2, temperature K. Effective heated layer, not penetration CFD.
+const NX:int=201
+const NZ:int=35
+const DX:float=0.85
+const DT:float=1.0/60.0
+const N:int=NX*NZ
+const AMBIENT:float=293.0
+const TS:float=1673.0
+const TL:float=1723.0
+const CAP:float=0.0111
+const LATENT:float=4.12
+const DIFF:float=4.0
+const LOSS:float=0.56
+const HS:float=CAP*(TS-AMBIENT)
+const HL:float=HS+CAP*(TL-TS)+LATENT
+const WIDTH:float=(NZ-1)*DX
+const LENGTH:float=(NX-1)*DX
+const START:float=9.0
+const END:float=161.4
+const PREHEAT:float=1.3
+var enthalpy:PackedFloat32Array
+var temp:PackedFloat32Array
+var liquid:PackedFloat32Array
+var height:PackedFloat32Array
+var peak:PackedFloat32Array
+var potential:PackedFloat32Array
+var elapsed:float=0
+var torch_x:float=START
+var current:float=160.0
+var voltage:float=12.0
+var efficiency:float=.68
+var travel:float=3.0
+var wire_feed:float=10.0
+var wire_diameter:float=1.2
+var filler:bool=true
+var heat_on:bool=true
+var stopped:bool=false
+var deposited:float=0.0
+var energy_in:float=0.0
+var rejected:float=0.0
+var max_temp:float=AMBIENT
+var pool_width:float=0.0
+var pool_cells:int=0
+var retired:int=1
+func _init():
+ reset()
+func reset():
+ for a in ["enthalpy","temp","liquid","height","peak","potential"]:
+  var arr=PackedFloat32Array();arr.resize(N)
+  arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
+  set(a,arr)
+ elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;retired=1
+func index(x:int,z:int)->int:return z*NX+x
+func kelvin(e:float)->float:
+ if e<=HS:return AMBIENT+e/CAP
+ if e<HL:return TS+(TL-TS)*(e-HS)/(HL-HS)
+ return TL+(e-HL)/CAP
+func phase(e:float)->float:return clampf((e-HS)/(HL-HS),0.0,1.0)
+func advance():
+ elapsed+=DT
+ if heat_on and elapsed>PREHEAT:
+  torch_x=minf(END,torch_x+travel*DT)
+  if torch_x>=END:heat_on=false
+ if stopped:heat_on=false
+ var cx=int(torch_x/DX)
+ var lo=maxi(1,cx-62)
+ var hi=mini(NX-2,cx+23)
+ # Retire only cold columns; retain solidified geometry and thermal history.
+ while retired<lo:
+  var cold=true
+  for z in range(1,NZ-1):
+   if temp[index(retired,z)]>450.0:cold=false;break
+  if not cold:break
+  for z in range(1,NZ-1):
+   var i=index(retired,z);enthalpy[i]=0;temp[i]=AMBIENT;liquid[i]=0
+  retired+=1
+ lo=retired
+ var a=DIFF*CAP/(DX*DX)
+ var power=current*voltage*efficiency if heat_on else 0.0
+ # Integrate the Gaussian over the finite grid to conserve input energy.
+ var sigma=2.25
+ var radius=8.0
+ var xs=maxi(lo,int(floor((torch_x-radius)/DX)))
+ var xe=mini(hi,int(ceil((torch_x+radius)/DX)))
+ var norm=0.0
+ if heat_on:
+  for z in range(1,NZ-1):
+   var pz=(float(z)-(NZ-1)*.5)*DX
+   if absf(pz)>radius:continue
+   for x in range(xs,xe+1):
+    var px=float(x)*DX-torch_x
+    norm+=exp(-(px*px+pz*pz)/(2.0*sigma*sigma))
+  energy_in+=power*DT
+ # Explicit finite-difference heat conduction on the previous temperature field.
+ for z in range(1,NZ-1):
+  var pz=(float(z)-(NZ-1)*.5)*DX
+  for x in range(lo,hi+1):
+   var i=index(x,z)
+   var t=temp[i]
+   var lap=temp[i-1]+temp[i+1]+temp[i-NX]+temp[i+NX]-4.0*t
+   var input=0.0
+   if heat_on and norm>0.0 and x>=xs and x<=xe and absf(pz)<=radius:
+    var px=float(x)*DX-torch_x
+    input=power*exp(-(px*px+pz*pz)/(2.0*sigma*sigma))/(norm*DX*DX)
+   enthalpy[i]=maxf(0.0,enthalpy[i]+DT*(a*lap+input-LOSS*CAP*(t-AMBIENT)))
+ max_temp=AMBIENT;pool_cells=0
+ var min_z=NZ
+ var max_z=-1
+ for z in range(1,NZ-1):
+  for x in range(lo,hi+1):
+   var i=index(x,z)
+   var t=kelvin(enthalpy[i]);temp[i]=t;peak[i]=maxf(peak[i],t)
+   liquid[i]=phase(enthalpy[i])
+   max_temp=maxf(max_temp,t)
+   if liquid[i]>.50:
+    pool_cells+=1;min_z=mini(min_z,z);max_z=maxi(max_z,z)
+ pool_width=float(max_z-min_z+1)*DX if pool_cells>0 else 0.0
+ # Continuous filler enters only the molten region; unretained feed is reported.
+ if heat_on and elapsed>PREHEAT and filler:
+  var volume=PI*wire_diameter*wire_diameter*.25*wire_feed*DT
+  var fx=torch_x-1.4
+  var wsum=0.0
+  for z in range(1,NZ-1):
+   var pz=(float(z)-(NZ-1)*.5)*DX
+   for x in range(maxi(lo,cx-7),mini(hi,cx+4)+1):
+    var i=index(x,z)
+    if liquid[i]<.55:continue
+    var px=float(x)*DX-fx
+    wsum+=liquid[i]*exp(-(px*px+pz*pz)/3.2)
+  if wsum>0.00001:
+   var retained=0.0
+   for z in range(1,NZ-1):
+    var pz=(float(z)-(NZ-1)*.5)*DX
+    for x in range(maxi(lo,cx-7),mini(hi,cx+4)+1):
+     var i=index(x,z)
+     if liquid[i]<.55:continue
+     var px=float(x)*DX-fx
+     var dh=volume*liquid[i]*exp(-(px*px+pz*pz)/3.2)/(wsum*DX*DX)
+     dh=minf(dh,maxf(0.0,3.8-height[i]))
+     height[i]+=dh;retained+=dh*DX*DX
+   deposited+=retained;rejected+=volume-retained
+  else:rejected+=volume
+ # Height potential approximates hydrostatic leveling, capillary curvature,
+ # arc pressure and outward thermocapillary forcing. This is overdamped
+ # shallow-surface transport, not resolved inertial Navier-Stokes.
+ for z in range(1,NZ-1):
+  var pz=(float(z)-(NZ-1)*.5)*DX
+  for x in range(lo,hi+1):
+   var i=index(x,z)
+   if liquid[i]<.02:continue
+   var px=float(x)*DX-torch_x
+   var arc=.30*exp(-(px*px+pz*pz)/5.0) if heat_on else 0.0
+   var curvature=(height[i-1]+height[i+1]+height[i-NX]+height[i+NX]-4.0*height[i])/(DX*DX)
+   potential[i]=height[i]-.24*curvature+arc+.0010*(temp[i]-TS)
+ # Pairwise flux conserves volume, and a frozen cell cannot be moved.
+ for z in range(1,NZ-1):
+  for x in range(lo,hi+1):
+   var i=index(x,z)
+   if liquid[i]<.02:continue
+   if x<hi:transfer(i,i+1)
+   if z<NZ-2:transfer(i,i+NX)
+func transfer(i:int,j:int):
+ var mobility=minf(liquid[i],liquid[j])
+ if mobility<.02:return
+ var delta=clampf((potential[i]-potential[j])*2.8*mobility*DT,-.065,.065)
+ if delta>0:
+  delta=minf(delta,minf(height[i]+.92,3.8-height[j]))
+ else:
+  delta=-minf(-delta,minf(height[j]+.92,3.8-height[i]))
+ height[i]-=delta;height[j]+=delta
+func volume()->float:
+ var v=0.0
+ for q in height:v+=q
+ return v*DX*DX
+func surface_range()->Vector2:
+ var low=0.0;var high=0.0
+ for q in height:
+  low=minf(low,q);high=maxf(high,q)
+ return Vector2(low,high)
+func image()->Image:
+ var bytes=PackedByteArray();bytes.resize(N*4)
+ for i in range(N):
+  bytes[i*4]=clampi(roundi((height[i]+1.0)*51.0),0,255)
+  bytes[i*4+1]=clampi(roundi((temp[i]-AMBIENT)/2500.0*255.0),0,255)
+  bytes[i*4+2]=clampi(roundi(liquid[i]*255.0),0,255)
+  bytes[i*4+3]=clampi(roundi((peak[i]-AMBIENT)/2500.0*255.0),0,255)
+ return Image.create_from_data(NX,NZ,false,Image.FORMAT_RGBA8,bytes)
+func validate()->bool:
+ var t=get_script().new()
+ # Check enthalpy landmarks and stable explicit conduction coefficient.
+ if absf(t.kelvin(0)-AMBIENT)>.01 or absf(t.kelvin(HS)-TS)>.01 or absf(t.kelvin(HL)-TL)>.01 or DIFF*DT/(DX*DX)>.25:return false
+ for n in range(240):t.advance()
+ if t.pool_cells<4 or t.deposited<1.0 or t.torch_x<=START or t.max_temp<TS:
+  print("WELD POOL FAIL cells=",t.pool_cells," deposited=",t.deposited," T=",t.max_temp);return false
+ var mass_error=absf(t.volume()-t.deposited)
+ if mass_error>maxf(.02,t.deposited*.002):print("WELD MASS FAIL ",mass_error);return false
+ var power_energy=t.energy_in
+ t.stopped=true
+ for n in range(420):t.advance()
+ if t.pool_cells!=0 or t.energy_in!=power_energy:return false
+ var frozen=t.height.duplicate()
+ for n in range(30):t.advance()
+ if frozen!=t.height or t.surface_range().y<.05:return false
+ print("WELD SOLIDIFICATION PASS frozen surface remains; volume=",t.volume()," mm3")
+ var auto=get_script().new();auto.filler=false
+ for n in range(200):auto.advance()
+ if auto.pool_cells<4 or absf(auto.volume())>.02 or auto.deposited!=0:return false
+ print("WELD MASS PASS filler volume error=",mass_error," mm3; autogenous net volume=",auto.volume())
+ print("WELD THERMAL PASS effective-layer enthalpy, moving Gaussian, liquid fraction and cooling")
+ return true

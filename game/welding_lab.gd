@@ -1,0 +1,391 @@
+extends Node3D
+const U=preload("res://units.gd")
+const Door=preload("res://sectional_door.gd")
+const Solver=preload("res://weld_solver.gd")
+const Surface=preload("res://weld_surface.gdshader")
+const W=24.0*U.FOOT
+const D=22.0*U.FOOT
+const H=9.0*U.FOOT
+const GROUND_Y=-.075
+const ROAD_Y=-.04
+const PLATE_Y=.9854
+const ORIGIN=Vector3(0,PLATE_Y,-1.5)
+var env:Environment
+var sky_mat:ProceduralSkyMaterial
+var sun:DirectionalLight3D
+var bulbs:Array[OmniLight3D]=[]
+var fixture_meshes:Array[MeshInstance3D]=[]
+var window_fill:OmniLight3D
+var work_light:SpotLight3D
+var switch_mesh:MeshInstance3D
+var door_track:Node3D
+var error_count=0
+var imported=0
+var solver=Solver.new()
+var field:ImageTexture
+var surface_mat:ShaderMaterial
+var camera:Camera3D
+var torch:Node3D
+var arc:Node3D
+var arc_light:OmniLight3D
+var wire:MeshInstance3D
+var telemetry:Label
+var run_button:Button
+var filler_button:Button
+var view_button:Button
+var paused=false
+var overhead=false
+var thermal=false
+var overview=false
+var accum=0.0
+var upload_time=0.0
+var sim_rate=0.0
+var frame_steps=0
+var report_time=0.0
+var smoke=false
+var visual=false
+func _ready():
+ var args=OS.get_cmdline_user_args()
+ smoke="--smoke" in args;visual="--visual" in args
+ if smoke:
+  if solver.validate():print("WELD LAB SMOKE PASS");get_tree().quit()
+  else:push_error("WELD LAB FAIL numerical regression");get_tree().quit(1)
+  return
+ lighting();architecture();light_lab();build_bench();build_plate();build_torch()
+ if error_count!=0 or imported!=3:push_error("WELD LAB FAIL garage assets");get_tree().quit(1);return
+ camera=Camera3D.new();add_child(camera);camera.fov=36;camera.near=.002;camera.far=35;camera.make_current()
+ make_hud();update_visuals()
+ if visual:
+  var folder=""
+  for arg in args:
+   if arg.begins_with("--visual-dir="):folder=arg.substr(13)
+  call_deferred("capture",folder)
+func pose_door(amount:float):
+ door_track.pose(amount)
+func light_lab():
+ sky_mat.sky_top_color=Color("#526479");sky_mat.sky_horizon_color=Color("#adb2bb")
+ sky_mat.ground_bottom_color=Color("#343638");sky_mat.ground_horizon_color=Color("#818587")
+ env.ambient_light_color=Color("#cbd2df");env.ambient_light_energy=.52;env.fog_enabled=false
+ sun.light_energy=.48
+ for l in bulbs:l.light_energy=1.1
+ window_fill.light_energy=.60;work_light.light_energy=.80
+ # Narrow bright bars create recognizable specular reflections in the liquid.
+ var key=OmniLight3D.new();add_child(key);key.position=ORIGIN+Vector3(-.22,.28,.18);key.light_energy=.45;key.omni_range=.85
+ var fill=OmniLight3D.new();add_child(fill);fill.position=ORIGIN+Vector3(.10,.22,-.18);fill.light_color=Color("#d4e4ff");fill.light_energy=.32;fill.omni_range=.70
+func build_bench():
+ var frame=paint(Color("#384141"),.65,.35)
+ var steel=paint(Color("#686e71"),.47,.68)
+ box_part("Welding table",Vector3(0,.935,-1.5),Vector3(1.6,.05,.9),steel)
+ for x in [-.69,.69]:
+  for z in [-1.84,-1.16]:box_part("Table leg",Vector3(x,.46,z),Vector3(.065,.92,.065),frame)
+ for x in [-.69,.69]:box_part("Stretcher",Vector3(x,.26,-1.5),Vector3(.045,.05,.68),frame)
+ imported_prop("metal_tool_chest",Vector3(-2.1,0,-2.55),.82,0,true)
+ imported_prop("tool_cart",Vector3(2.3,0,-1.2),.89,-90,true)
+ imported_prop("steel_frame_shelves_02",Vector3(2.85,0,-2.55),1.93,90,true)
+ # Simple authored fixed travel fixture. Not a robotic manipulator yet.
+ box_part("Travel rail",ORIGIN+Vector3(0,.17,-.24),Vector3(.65,.055,.06),frame)
+ for x in [-.31,.31]:box_part("Rail support",ORIGIN+Vector3(x,.071,-.24),Vector3(.05,.19,.05),frame)
+func build_plate():
+ var steel=paint(Color("#777f85"),.42,.72)
+ var width=.3048;var depth=.2032;var thickness=.0254
+ var length=Solver.LENGTH*.001;var strip=Solver.WIDTH*.001
+ # Full plate bottom; split top so negative surface height is not hidden.
+ box_part("304L plate",ORIGIN+Vector3(0,-thickness*.5-.001,0),Vector3(width,thickness-.002,depth),steel)
+ for side in [-1,1]:
+  box_part("Plate side",ORIGIN+Vector3(0,-.0015,side*(depth+strip)*.25),Vector3(width,.003,(depth-strip)*.5),steel)
+  box_part("Plate end",ORIGIN+Vector3(side*(width+length)*.25,-.0015,0),Vector3((width-length)*.5,.003,strip),steel)
+ var verts=PackedVector3Array();var normals=PackedVector3Array();var uv=PackedVector2Array();var indices=PackedInt32Array()
+ for z in range(Solver.NZ):
+  for x in range(Solver.NX):
+   var u=float(x)/float(Solver.NX-1);var v=float(z)/float(Solver.NZ-1)
+   verts.append(Vector3((u-.5)*length,0,(v-.5)*strip));normals.append(Vector3.UP)
+   uv.append(Vector2((float(x)+.5)/Solver.NX,(float(z)+.5)/Solver.NZ))
+ for z in range(Solver.NZ-1):
+  for x in range(Solver.NX-1):
+   var i=z*Solver.NX+x
+   indices.append_array(PackedInt32Array([i,i+1,i+Solver.NX,i+1,i+Solver.NX+1,i+Solver.NX]))
+ var arrays=[];arrays.resize(Mesh.ARRAY_MAX);arrays[Mesh.ARRAY_VERTEX]=verts;arrays[Mesh.ARRAY_NORMAL]=normals;arrays[Mesh.ARRAY_TEX_UV]=uv;arrays[Mesh.ARRAY_INDEX]=indices
+ var mesh=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+ mesh.custom_aabb=AABB(Vector3(-length*.5,-.002,-strip*.5),Vector3(length,.007,strip))
+ var n=MeshInstance3D.new();n.name="Persistent weld surface";n.mesh=mesh;add_child(n);n.position=ORIGIN
+ field=ImageTexture.create_from_image(solver.image())
+ surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);n.material_override=surface_mat
+func cylinder(parent:Node3D,p:Vector3,top:float,bottom:float,length:float,m:Material)->MeshInstance3D:
+ var mesh=CylinderMesh.new();mesh.top_radius=top;mesh.bottom_radius=bottom;mesh.height=length;mesh.radial_segments=24
+ var n=MeshInstance3D.new();n.mesh=mesh;n.material_override=m;parent.add_child(n);n.position=p;return n
+func emissive(c:Color,e:float)->StandardMaterial3D:
+ var m=paint(c,.25);m.emission_enabled=true;m.emission=c;m.emission_energy_multiplier=e;return m
+func build_torch():
+ torch=Node3D.new();add_child(torch)
+ var ceramic=paint(Color("#a56d66"),.56)
+ var body=paint(Color("#292c30"),.42,.15)
+ var metal=paint(Color("#b8b8af"),.36,.78)
+ cylinder(torch,Vector3(0,.022,0),.005,.006,.024,ceramic)
+ cylinder(torch,Vector3(0,.045,0),.011,.010,.025,body)
+ cylinder(torch,Vector3(0,.006,0),.0012,.0007,.008,metal)
+ cylinder(torch,Vector3(0,.075,0),.008,.008,.040,body)
+ var bracket=BoxMesh.new();bracket.size=Vector3(.035,.032,.24)
+ var n=MeshInstance3D.new();n.mesh=bracket;n.material_override=body;torch.add_child(n);n.position=Vector3(0,.11,-.12)
+ arc=Node3D.new();torch.add_child(arc)
+ cylinder(arc,Vector3(0,.0019,0),.0009,.0022,.0038,emissive(Color("#c8dfff"),3.0))
+ cylinder(arc,Vector3(0,.0014,0),.00045,.00085,.0028,emissive(Color("#fff3d2"),5.5))
+ arc_light=OmniLight3D.new();arc.add_child(arc_light);arc_light.position=Vector3(0,.007,0);arc_light.omni_range=.095;arc_light.light_energy=.19;arc_light.light_color=Color("#b4d4ff")
+ wire=cylinder(torch,Vector3(-.012,.010,.004),.0006,.0006,.026,metal);wire.rotation.z=-1.05
+func update_visuals():
+ field.update(solver.image())
+ var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0)
+ torch.position=p;arc.visible=solver.heat_on;arc_light.visible=solver.heat_on;wire.visible=solver.filler
+ if overview:
+  camera.position=ORIGIN+Vector3(.65,.55,.95);camera.look_at(ORIGIN+Vector3(0,.035,0),Vector3.UP)
+ elif overhead:
+  camera.position=p+Vector3(-.013,.11,.0005);camera.look_at(p+Vector3(-.013,0,0),Vector3.FORWARD)
+ else:
+  camera.position=p+Vector3(.014,.052,.081);camera.look_at(p+Vector3(-.015,.002,0),Vector3.UP)
+ if is_instance_valid(telemetry):
+  telemetry.text="%.1f s   |   %.2f in   |   %.0f K peak\nPool %.1f mm wide   |   Filler %.1f mm³\nVolume balance %.3f mm³   |   %.0f solver Hz"%[solver.elapsed,(solver.torch_x-Solver.START)/25.4,solver.max_temp,solver.pool_width,solver.deposited,absf(solver.volume()-solver.deposited),sim_rate]
+func make_hud():
+ var layer=CanvasLayer.new();add_child(layer)
+ var root=Control.new();layer.add_child(root);root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);root.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ var left=panel(root);left.position=Vector2(22,18)
+ var stack=VBoxContainer.new();left.add_child(stack);stack.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ label(stack,"SELF MADE  /  WELD LAB 01",12,Color("#dfca91"))
+ label(stack,"304L  •  Bead on plate",20)
+ telemetry=label(stack,"",15,Color("#bfc9c6"))
+ var right=panel(root);right.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT);right.offset_left=-242;right.offset_right=-22;right.offset_top=18
+ var controls=VBoxContainer.new();right.add_child(controls)
+ label(controls,"MECHANIZED GTAW",12,Color("#dfca91"))
+ label(controls,"160 A   /   12 V\n7.1 in/min travel\n1.2 mm filler",15)
+ filler_button=button(controls,"Filler: ON",16)
+ filler_button.pressed.connect(func():solver.filler=not solver.filler;filler_button.text="Filler: ON" if solver.filler else "Filler: OFF")
+ var temp_btn=button(controls,"Thermal view",16)
+ temp_btn.pressed.connect(func():thermal=not thermal;surface_mat.set_shader_parameter("thermal_view",thermal);temp_btn.text="Optical view" if thermal else "Thermal view")
+ var bottom=panel(root);bottom.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);bottom.offset_left=-290;bottom.offset_right=290;bottom.offset_top=-72;bottom.offset_bottom=-18
+ var row=HBoxContainer.new();bottom.add_child(row)
+ run_button=button(row,"Pause",17);run_button.pressed.connect(func():paused=not paused;run_button.text="Resume" if paused else "Pause")
+ var restart=button(row,"New plate",17);restart.pressed.connect(func():solver.reset();accum=0.0;paused=false;run_button.text="Pause";update_visuals())
+ var stop=button(row,"Arc off",17);stop.pressed.connect(func():solver.stopped=true;solver.heat_on=false)
+ view_button=button(row,"Top view",17);view_button.pressed.connect(func():
+  if not overhead and not overview:overhead=true;view_button.text="Garage view"
+  elif overhead:overhead=false;overview=true;view_button.text="Track arc"
+  else:overview=false;view_button.text="Top view"
+  update_visuals())
+ label(row,"Approximate solver",13,Color("#bfc9c6"))
+func _process(dt:float):
+ if smoke or visual or field==null:return
+ report_time+=dt
+ if not paused:
+  accum=minf(accum+dt,.12)
+  var steps=0
+  while accum>=Solver.DT and steps<5:
+   solver.advance();accum-=Solver.DT;steps+=1;frame_steps+=1
+ if report_time>=1.0:
+  sim_rate=float(frame_steps)/report_time;frame_steps=0;report_time=0.0
+ upload_time+=dt
+ if upload_time>=.04:
+  upload_time=0.0;update_visuals()
+func capture(folder:String):
+ if folder.is_empty():get_tree().quit(1);return
+ DirAccess.make_dir_recursive_absolute(folder)
+ for shot in range(6):
+  match shot:
+   0:overview=true
+   1:
+    overview=false
+    for i in range(105):solver.advance()
+   2:
+    for i in range(180):solver.advance()
+   3:overhead=true
+   4:thermal=true;surface_mat.set_shader_parameter("thermal_view",true)
+   5:
+    thermal=false;surface_mat.set_shader_parameter("thermal_view",false);solver.stopped=true;solver.heat_on=false
+    for i in range(420):solver.advance()
+  update_visuals()
+  for i in range(10):await get_tree().process_frame
+  await RenderingServer.frame_post_draw
+  var img=get_viewport().get_texture().get_image()
+  if img==null or img.save_png(folder.path_join("weld-"+str(shot+1)+".png"))!=OK:get_tree().quit(2);return
+  print("WELD CAPTURE ",shot+1," pool=",solver.pool_cells," volume=",solver.volume())
+ print("WELD LAB VISUAL PASS")
+ get_tree().quit()
+func paint(c: Color,rough: float=.7,metal: float=0.0)->StandardMaterial3D:
+ var m=StandardMaterial3D.new();m.albedo_color=c;m.roughness=rough;m.metallic=metal;return m
+func tex(slug: String,key: String)->Texture2D:
+ var graded="res://assets/generated/"+slug+"/graded.png"
+ if key=="color" and ResourceLoader.exists(graded):return load(graded)
+ for ext in ["jpg","png"]:
+  var path="res://assets/generated/"+slug+"/"+key+"."+ext
+  if ResourceLoader.exists(path):return load(path)
+ error_count+=1;push_error("Missing material "+slug+"/"+key);return null
+# Environmental materials are intentionally matte and color-led.
+# Only broad wood/siding/roof patterns survive; no photo-normal maps.
+func surface(slug: String,tint: Color,tile: float)->StandardMaterial3D:
+ var palette={
+  "concrete_floor":Color("#a9adb1"),"painted_plaster_wall":Color("#dfd6c5"),
+  "asphalt_floor":Color("#515963"),"grass_path_3":Color("#6d944e"),
+  "wood_table":Color("#a37d51"),"white_planks_clean":Color("#a9c0af"),
+  "roof_slates_03":Color("#444e58")}
+ var m=paint(palette.get(slug,tint),.88)
+ if slug in ["wood_table","white_planks_clean","roof_slates_03"]:
+  m.albedo_texture=tex(slug,"color");m.uv1_triplanar=true;m.uv1_scale=Vector3.ONE*tile
+  m.albedo_color=Color("#dfdcd0") if slug!="roof_slates_03" else Color("#b2bfca")
+ return m
+# Imported models retain their authored geometry, atlas and material slots.
+# The matte world pass removes photo-normal/metallic response without losing windows.
+func stylize_import(root:Node3D,world:bool):
+ var shared={}
+ for node in root.find_children("*","MeshInstance3D",true,false):
+  if node.mesh==null:continue
+  for k in range(node.mesh.get_surface_count()):
+   var original=node.get_active_material(k)
+   if not original is StandardMaterial3D:continue
+   if not shared.has(original):
+    var m=original.duplicate() as StandardMaterial3D
+    m.normal_enabled=false;m.roughness_texture=null;m.metallic_texture=null
+    if m.transparency==BaseMaterial3D.TRANSPARENCY_DISABLED:
+     m.roughness=.83 if world else .56
+     m.metallic=0.0 if world else minf(m.metallic,.55)
+     m.albedo_color=m.albedo_color.lerp(Color.WHITE,.06)
+    shared[original]=m
+   node.set_surface_override_material(k,shared[original])
+func box_part(name_: String,p: Vector3,s: Vector3,m: Material,solid: bool=false)->MeshInstance3D:
+ var n=MeshInstance3D.new();n.name=name_;var mesh=BoxMesh.new();mesh.size=s;n.mesh=mesh;n.material_override=m;add_child(n);n.position=p
+ if solid:
+  var b=StaticBody3D.new();n.add_child(b);var sh=CollisionShape3D.new();var shape=BoxShape3D.new();shape.size=s;sh.shape=shape;b.add_child(sh)
+ return n
+func lighting():
+ env=Environment.new();env.background_mode=Environment.BG_SKY
+ var sky=Sky.new();sky_mat=ProceduralSkyMaterial.new();sky.sky_material=sky_mat;env.sky=sky
+ env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
+ env.tonemap_mode=Environment.TONE_MAPPER_FILMIC
+ env.tonemap_exposure=1.0;env.tonemap_white=3.0
+ # Atmospheric perspective softens the horizon without expensive volumetrics.
+ env.fog_enabled=true;env.fog_density=.008;env.fog_sky_affect=.45
+ env.adjustment_enabled=true;env.adjustment_saturation=1.16;env.adjustment_contrast=1.04
+ var we=WorldEnvironment.new();we.environment=env;add_child(we)
+ sun=DirectionalLight3D.new();sun.rotation_degrees=Vector3(-36,32,0);sun.shadow_enabled=true;sun.shadow_blur=2.0;sun.directional_shadow_max_distance=65.0;add_child(sun)
+ var probe=ReflectionProbe.new();probe.size=Vector3(W+.5,H+.5,D+.5);probe.position=Vector3(0,H/2,0);probe.interior=true;probe.box_projection=true;add_child(probe)
+func architecture():
+ var slab=surface("concrete_floor",Color("#ece8e0"),.65)
+ var wall=surface("painted_plaster_wall",Color("#fff2df"),.65)
+ var road=surface("asphalt_floor",Color("#b4b2ab"),.5)
+ var trim=paint(Color("#d7d4c9"))
+ var dark=paint(Color("#3b413b"),.48,.15)
+ var green=surface("grass_path_3",Color.WHITE,.72)
+ var wood=surface("wood_table",Color("#c5c2b6"),1.0)
+ var steel=paint(Color("#5d645e"),.43,.3)
+ var light=paint(Color("#f9ecd1"),.32);light.emission_enabled=true;light.emission=Color("#fff0ce");light.emission_energy_multiplier=1.5
+ box_part("Slab",Vector3(0,-.10,0),Vector3(W,.2,D),slab,true)
+ # Driveway and apron are continuous profiled meshes in site.gd.
+ box_part("Ground",Vector3(0,GROUND_Y-.10,14),Vector3(125,.2,105),green,true)
+ box_part("Back wall",Vector3(0,H/2,-D/2),Vector3(W,H,.16),wall,true)
+ box_part("Left wall",Vector3(-W/2,H/2,0),Vector3(.16,H,D),wall,true)
+ # Real window opening in right wall, not a painted rectangle.
+ var wx=W/2;var wz=-.75;var ww=1.55;var sill=1.03;var wh=1.15
+ box_part("Window sill wall",Vector3(wx,sill/2,wz),Vector3(.16,sill,ww),wall,true)
+ box_part("Window header",Vector3(wx,(H+sill+wh)/2,wz),Vector3(.16,H-sill-wh,ww),wall,true)
+ for segment in [[-D/2,wz-ww/2],[wz+ww/2,D/2]]:
+  box_part("Side wall",Vector3(wx,H/2,(segment[0]+segment[1])/2),Vector3(.16,H,segment[1]-segment[0]),wall,true)
+ for z in [wz-ww/2,wz,wz+ww/2]:
+  box_part("Window jamb",Vector3(wx-.10,sill+wh/2,z),Vector3(.12,wh+.1,.065),trim,true)
+ for y in [sill,sill+wh]:
+  box_part("Window trim",Vector3(wx-.10,y,wz),Vector3(.22,.065,ww+.13),trim,true)
+ var sash=paint(Color("#9ba5a7"),.35,.15)
+ for z in [wz-ww*.25,wz+ww*.25]:
+  for y in [sill+.045,sill+wh-.045]:box_part("Sash rail",Vector3(wx-.03,y,z),Vector3(.075,.055,ww*.5-.06),sash)
+  var glass=paint(Color(.68,.82,.92,.10),.12)
+  glass.transparency=BaseMaterial3D.TRANSPARENCY_ALPHA
+  var pane=box_part("Glazing",Vector3(wx+.005,sill+wh/2,z),Vector3(.012,wh-.12,ww*.5-.075),glass,true)
+  pane.cast_shadow=GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+ box_part("Window sill",Vector3(wx-.10,sill-.025,wz),Vector3(.29,.045,ww+.16),trim)
+ box_part("Ceiling",Vector3(0,H+.085,0),Vector3(W,.17,D),wall,true)
+ # Open 16-foot garage door; panel sections stored horizontally under ceiling.
+ var opening=U.ft(16)
+ for sign_ in [-1,1]:
+  box_part("Door pier",Vector3(sign_*(W+opening)/4,H/2,D/2),Vector3((W-opening)/2,H,.18),wall,true)
+  box_part("Door jamb",Vector3(sign_*opening/2,1.13,D/2-.12),Vector3(.09,2.26,.13),trim,true)
+  # Sectional track geometry is built from the same path as the door.
+ box_part("Door header",Vector3(0,(H+2.25)/2,D/2),Vector3(opening,H-2.25,.18),wall,true)
+ door_track=Door.new();add_child(door_track)
+ door_track.build(opening,H,D/2,trim,dark,steel)
+ pose_door(1.0)
+ for x in [-W/2+.09,W/2-.09]:
+  box_part("Base trim",Vector3(x,.055,0),Vector3(.045,.11,D-.16),trim)
+ box_part("Back base trim",Vector3(0,.055,-D/2+.09),Vector3(W-.16,.11,.045),trim)
+ # Architectural details, with the old blockout bench removed.
+ var joint=paint(Color("#686b68"),.94)
+ for x in [-W/4,W/4]:box_part("Slab joint",Vector3(x,.001,0),Vector3(.007,.002,D-.20),joint)
+ box_part("Cross joint",Vector3(0,.001,0),Vector3(W-.20,.002,.007),joint)
+ for x in [-2.55,-.65,1.65]:
+  box_part("Outlet cover",Vector3(x,1.12,-D/2+.097),Vector3(.075,.12,.025),trim)
+  for y in [1.093,1.144]:
+   for dx in [-.012,.012]:box_part("Outlet slot",Vector3(x+dx,y,-D/2+.112),Vector3(.005,.019,.004),dark)
+ box_part("Service conduit",Vector3(2.85,1.55,-D/2+.115),Vector3(.026,2.15,.027),steel)
+ box_part("Switch plate",Vector3(2.85,1.20,-D/2+.133),Vector3(.075,.12,.02),trim)
+ switch_mesh=box_part("Switch",Vector3(2.85,1.20,-D/2+.15),Vector3(.018,.044,.02),dark)
+ # A restrained industrial lighting layout with fixture housings.
+ for z in [-1.60,1.28]:
+  box_part("Fixture body",Vector3(0,H-.10,z),Vector3(2.05,.12,.18),dark)
+  fixture_meshes.append(box_part("Diffuser",Vector3(0,H-.17,z),Vector3(1.96,.04,.14),light))
+  var l=OmniLight3D.new();l.position=Vector3(0,H-.25,z);l.omni_range=5.4;l.light_color=Color("#ffead3");l.shadow_enabled=true;l.light_size=.23;l.shadow_blur=1.6;add_child(l);bulbs.append(l)
+ window_fill=OmniLight3D.new();window_fill.position=Vector3(W/2-.35,1.75,-.75);window_fill.omni_range=4.4;window_fill.light_color=Color("#c5dfff");add_child(window_fill)
+ work_light=SpotLight3D.new();work_light.position=Vector3(-1.7,2.35,-D/2+.68);work_light.rotation_degrees=Vector3(-78,0,0);work_light.spot_range=3.1;work_light.spot_angle=50;work_light.light_color=Color("#fff1d9");work_light.shadow_enabled=true;work_light.shadow_blur=1.6;add_child(work_light)
+ box_part("Task fixture",Vector3(-1.7,2.45,-D/2+.62),Vector3(1.34,.08,.14),dark)
+ fixture_meshes.append(box_part("Task diffuser",Vector3(-1.7,2.40,-D/2+.62),Vector3(1.25,.025,.10),light))
+ box_part("Threshold",Vector3(0,-.045,D/2+.14),Vector3(U.ft(16),.09,.36),slab,true)
+ box_part("Side path",Vector3(W/2+.65,ROAD_Y-.04,0),Vector3(.95,.08,D+1.1),slab,true)
+func mesh_bounds(node: Node3D,root: Node3D)->AABB:
+ var combined=AABB();var first=true
+ for n in node.find_children("*","MeshInstance3D",true,false):
+  var b: AABB=root.global_transform.affine_inverse()*n.global_transform*n.get_aabb()
+  if first:combined=b;first=false
+  else:combined=combined.merge(b)
+ return combined
+func imported_prop(slug: String,p: Vector3,height: float,angle: float,solid: bool,length_based:bool=false) -> Node3D:
+ var path="res://assets/generated/"+slug+"/model.gltf"
+ if not ResourceLoader.exists(path):
+  error_count+=1;push_error("Missing model "+slug);return null
+ var packed=load(path) as PackedScene
+ if packed==null:error_count+=1;return null
+ var pivot=Node3D.new();pivot.name=slug;add_child(pivot)
+ var model=packed.instantiate() as Node3D;pivot.add_child(model)
+ stylize_import(model,false)
+ var b=mesh_bounds(model,pivot)
+ if b.size.y<.00001:error_count+=1;push_error("Invalid bounds "+slug);return null
+ # Long tools are oriented flat before scaling: longest axis X, thinnest Y.
+ if length_based:
+  var axes=[Vector3.RIGHT,Vector3.UP,Vector3.BACK]
+  var dims=[b.size.x,b.size.y,b.size.z]
+  var longest=0;var thinnest=0
+  for k in range(1,3):
+   if dims[k]>dims[longest]:longest=k
+   if dims[k]<dims[thinnest]:thinnest=k
+  if longest==thinnest:thinnest=(longest+1)%3
+  var x:Vector3=axes[longest];var y:Vector3=axes[thinnest]
+  var rot=Basis(x,y,x.cross(y)).transposed()
+  model.transform=Transform3D(rot,Vector3.ZERO)*model.transform
+  b=mesh_bounds(model,pivot)
+ var scale_factor=height/(b.size.x if length_based else b.size.y)
+ model.scale*=scale_factor
+ model.position*=scale_factor
+ model.position-=Vector3(b.get_center().x,b.position.y,b.get_center().z)*scale_factor
+ pivot.position=p;pivot.rotation.y=deg_to_rad(angle)
+ if solid:
+  var body=StaticBody3D.new();pivot.add_child(body);var col=CollisionShape3D.new();body.add_child(col)
+  var sh=BoxShape3D.new();sh.size=b.size*scale_factor;col.shape=sh;col.position.y=height/2
+ imported+=1
+ pivot.set_meta("size",b.size*scale_factor)
+ print("IMPORTED ",slug," dimensions ",b.size*scale_factor," meters")
+ return pivot
+func ui_style(c:Color,edge:Color=Color.TRANSPARENT)->StyleBoxFlat:
+ var s=StyleBoxFlat.new();s.bg_color=c;s.set_corner_radius_all(12);s.set_border_width_all(1);s.border_color=edge
+ s.content_margin_left=14;s.content_margin_right=14;s.content_margin_top=10;s.content_margin_bottom=10
+ return s
+func label(parent:Control,txt:String,size_:int,tint:Color=Color("#f0ebde"))->Label:
+ var l=Label.new();parent.add_child(l);l.text=txt;l.add_theme_font_size_override("font_size",size_);l.add_theme_color_override("font_color",tint);l.mouse_filter=Control.MOUSE_FILTER_IGNORE;return l
+func button(parent:Control,txt:String,size_:int=17)->Button:
+ var b=Button.new();parent.add_child(b);b.text=txt;b.focus_mode=Control.FOCUS_NONE;b.add_theme_font_size_override("font_size",size_)
+ b.add_theme_color_override("font_color",Color("#f0ebde"));b.add_theme_stylebox_override("normal",ui_style(Color("#242e2be6"),Color("#85958a66")))
+ b.add_theme_stylebox_override("hover",ui_style(Color("#3c5043"),Color("#b8c6a1")));b.add_theme_stylebox_override("pressed",ui_style(Color("#576749"),Color("#dfca91")))
+ return b
+func panel(parent:Control)->PanelContainer:
+ var n=PanelContainer.new();parent.add_child(n);n.mouse_filter=Control.MOUSE_FILTER_IGNORE;n.add_theme_stylebox_override("panel",ui_style(Color("#19221fe8"),Color("#8b9b8060")));return n

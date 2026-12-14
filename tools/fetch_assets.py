@@ -44,7 +44,7 @@ def select(data,aliases,formats,slug):
     raise RuntimeError(f"{slug}: no supported map {aliases}; available keys {list(data)}")
 
 TEXTURES=("concrete_floor","painted_plaster_wall","asphalt_floor","wood_table","grass_path_3","white_planks_clean","roof_slates_03")
-MODELS=("metal_tool_chest","tool_cart","steel_frame_shelves_02","ratchet_wrench","painted_wooden_table","bench_vice_01","boombox","clipboard","small_oil_can_01","old_tyre","cardboard_box_01","cleaner_tin_01")
+MODELS=("metal_tool_chest","tool_cart","steel_frame_shelves_02")
 MAPS=((("diffuse","diff","albedo","color"),"color"),(("nor_gl","normal_gl"),"normal"),(("rough","roughness"),"rough"))
 
 def self_test():
