@@ -389,7 +389,7 @@ func build_setup():
  setup_notice=txt(v,"0.035 in (0.889 mm) filler • units shown explicitly",14,Color("#afc1d0"))
  r=row(v)
  key(r,"LOAD TO CONTROLLER",func():arm_program(),Color("#44484a"),42)
- key(r,"CANCEL",func():show_page("LIVE"))
+ key(r,"CANCEL",func():cancel_edit())
  refresh_program_picker()
 
 func build_live():
@@ -457,8 +457,7 @@ func build_live():
  key(r,"THERMAL",func():toggle_thermal(),Color("#44484a"),24)
  r=row(pendant);txt(r,"SHADE",11);shade=number(r,0,6,1,0)
  shade.value_changed.connect(func(v:float):lab.shade_level=int(v))
- key(pendant,"QUALITY / ECO",func():
-  if not test_mode:lab.set_eco(not lab.eco_mode),Color("#44484a"),24)
+ key(pendant,"QUALITY / ECO",func():toggle_quality(),Color("#44484a"),24)
  monitor_panel=region(live,.59,.195,.23,.70)
  var right=stack(monitor_panel)
  monitor_panel.visible=false
@@ -572,6 +571,10 @@ func open_setup():
  program_name.text=active_program
  choose_module(4)
  show_page("SETUP")
+
+func cancel_edit():
+ show_page("LIVE")
+ if live_values.is_empty():apply_program()
 
 func read_editor():
  for k in editor:
@@ -700,6 +703,8 @@ func cycle_view():
  elif lab.overhead:lab.overhead=false;lab.overview=true
  else:lab.overview=false
  lab.reset_camera()
+func toggle_quality():
+ if not test_mode:lab.set_eco(not lab.eco_mode)
 func toggle_thermal():
  lab.thermal=not lab.thermal
  if lab.surface_mat!=null:lab.surface_mat.set_shader_parameter("thermal_view",lab.thermal)
@@ -787,12 +792,18 @@ func select_program(i:int):
  program_name.text=name_;setup_notice.text="Loaded "+name_;refresh_profile()
 
 func save_program():
- read_editor();saved[active_program]=settings.duplicate(true)
+ var draft:Dictionary={}
+ for k in editor:
+  if editor[k] is SpinBox:draft[k]=editor[k].value
+  else:draft[k]=editor[k].button_pressed
+ var name_:String=program_name.text.strip_edges()
+ if name_.is_empty():name_="Untitled weld"
+ saved[name_]=draft
  if not test_mode:
   var f=FileAccess.open(SAVE_PATH,FileAccess.WRITE)
   if f==null:setup_notice.text="Save failed";return
   f.store_string(JSON.stringify(saved))
- refresh_program_picker();setup_notice.text="Saved "+active_program
+ refresh_program_picker();setup_notice.text="Saved "+name_
 
 func validate_controls()->bool:
  if mode!="HOME" or lab.solver.heat_on:return false
