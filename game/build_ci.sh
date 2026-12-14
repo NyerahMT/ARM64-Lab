@@ -39,6 +39,7 @@ grep -F "WELD LAB SMOKE PASS" "$OUT/smoke.log"
 grep -F "WELD MASS PASS" "$OUT/smoke.log"
 grep -F "WELD SOLIDIFICATION PASS" "$OUT/smoke.log"
 grep -F "WELD THERMAL PASS" "$OUT/smoke.log"
+grep -F "WELD TRAVEL PASS" "$OUT/smoke.log"
 if grep -E 'SCRIPT ERROR|Parse Error' "$OUT/import.log" "$OUT/smoke.log"; then exit 1; fi
 echo "::endgroup::"
 echo "::group::Export native Xcode project"

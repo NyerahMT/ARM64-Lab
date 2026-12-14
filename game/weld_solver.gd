@@ -43,7 +43,28 @@ var rejected:float=0.0
 var max_temp:float=AMBIENT
 var pool_width:float=0.0
 var pool_cells:int=0
-var retired:int=1
+# Active thermal interval is reversible; never discard enthalpy or bead.
+var active_lo:int=NX
+var active_hi:int=0
+var travel_hold:bool=false
+var jog_target:float=START
+var jog_pending:bool=false
+const JOG_MM:float=.635
+const JOG_RATE:float=6.35
+func speed_ipm()->float:return travel*60.0/25.4
+func set_speed_ipm(value:float):
+ travel=clampf(value,.5,20.0)*25.4/60.0
+func jog(direction:int):
+ travel_hold=true
+ if not jog_pending:jog_target=torch_x
+ jog_target=clampf(jog_target+float(direction)*JOG_MM,START,END)
+ jog_pending=absf(jog_target-torch_x)>.00001
+func resume_travel():
+ jog_pending=false;jog_target=torch_x;travel_hold=false
+func column_cold(x:int)->bool:
+ for z in range(1,NZ-1):
+  if temp[index(x,z)]>AMBIENT+1.0:return false
+ return true
 func _init():
  reset()
 func reset():
@@ -51,7 +72,7 @@ func reset():
   var arr=PackedFloat32Array();arr.resize(N)
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
- elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;retired=1
+ elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;active_lo=NX;active_hi=0;travel_hold=false;jog_target=START;jog_pending=false
 func index(x:int,z:int)->int:return z*NX+x
 func kelvin(e:float)->float:
  if e<=HS:return AMBIENT+e/CAP
@@ -60,23 +81,23 @@ func kelvin(e:float)->float:
 func phase(e:float)->float:return clampf((e-HS)/(HL-HS),0.0,1.0)
 func advance():
  elapsed+=DT
- if heat_on and elapsed>PREHEAT:
+ if stopped:heat_on=false
+ if jog_pending:
+  torch_x=move_toward(torch_x,jog_target,JOG_RATE*DT)
+  if absf(torch_x-jog_target)<.00001:jog_pending=false
+ elif heat_on and not travel_hold and elapsed>PREHEAT:
   torch_x=minf(END,torch_x+travel*DT)
   if torch_x>=END:heat_on=false
- if stopped:heat_on=false
  var cx=int(torch_x/DX)
- var lo=maxi(1,cx-62)
- var hi=mini(NX-2,cx+23)
- # Retire only cold columns; retain solidified geometry and thermal history.
- while retired<lo:
-  var cold=true
-  for z in range(1,NZ-1):
-   if temp[index(retired,z)]>450.0:cold=false;break
-  if not cold:break
-  for z in range(1,NZ-1):
-   var i=index(retired,z);enthalpy[i]=0;temp[i]=AMBIENT;liquid[i]=0
-  retired+=1
- lo=retired
+ var target_lo=maxi(1,cx-13)
+ var target_hi=mini(NX-2,cx+13)
+ # Expand around either direction of travel, retain the entire warm wake.
+ # Prune only nearly ambient columns, without resetting any saved state.
+ active_lo=mini(active_lo,target_lo);active_hi=maxi(active_hi,target_hi)
+ while active_lo<target_lo and column_cold(active_lo):active_lo+=1
+ while active_hi>target_hi and column_cold(active_hi):active_hi-=1
+ var lo=active_lo
+ var hi=active_hi
  var a=DIFF*CAP/(DX*DX)
  var power=current*voltage*efficiency if heat_on else 0.0
  # Integrate the Gaussian over the finite grid to conserve input energy.
@@ -209,4 +230,39 @@ func validate()->bool:
  if auto.pool_cells<4 or absf(auto.volume())>.02 or auto.deposited!=0:return false
  print("WELD MASS PASS filler volume error=",mass_error," mm3; autogenous net volume=",auto.volume())
  print("WELD THERMAL PASS effective-layer enthalpy, moving Gaussian, liquid fraction and cooling")
+ # Jog and feed are independent; hold leaves the arc heating.
+ var j=get_script().new()
+ j.set_speed_ipm(12.0)
+ if absf(j.speed_ipm()-12.0)>.001:return false
+ for n in range(180):j.advance()
+ var x0:float=j.torch_x
+ var e0:float=j.energy_in
+ j.travel_hold=true
+ for n in range(12):j.advance()
+ if absf(j.torch_x-x0)>.00001 or j.energy_in<=e0:return false
+ j.jog(-1)
+ for n in range(8):j.advance()
+ if absf(j.torch_x-(x0-JOG_MM))>.0001 or j.jog_pending:return false
+ j.jog(1)
+ for n in range(8):j.advance()
+ if absf(j.torch_x-x0)>.0001:return false
+ j.resume_travel()
+ for n in range(60):j.advance()
+ if absf(j.torch_x-x0-12.0*25.4/60.0)>.001:return false
+ j.stopped=true;j.heat_on=false;j.jog(-1)
+ var old_energy:float=j.energy_in
+ var before:float=j.torch_x
+ for n in range(8):j.advance()
+ if absf(j.torch_x-before+JOG_MM)>.0001 or absf(j.energy_in-old_energy)>.0001:return false
+ if absf(j.volume()-j.deposited)>maxf(.02,j.deposited*.002):return false
+ # Revisit a retired-side region without resetting stored bead/thermal history.
+ var revisit=get_script().new()
+ revisit.travel_hold=true;revisit.torch_x=55.0
+ for n in range(120):revisit.advance()
+ var old_peak:float=revisit.peak[revisit.index(65,17)]
+ revisit.jog_target=25.0;revisit.jog_pending=true
+ for n in range(300):revisit.advance()
+ if absf(revisit.torch_x-25.0)>.001 or revisit.peak[revisit.index(65,17)]<old_peak:return false
+ if absf(revisit.volume()-revisit.deposited)>maxf(.02,revisit.deposited*.002):return false
+ print("WELD TRAVEL PASS speed conversion, hold heating, forward/reverse 0.025 in jog, arc-off jog, revisit and volume")
  return true

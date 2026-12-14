@@ -54,6 +54,20 @@ var frame_steps=0
 var report_time=0.0
 var smoke=false
 var visual=false
+var speed_readout:Label
+var hold_button:Button
+var shade_readout:Label
+var shade_level:int=0
+var shade_slider:HSlider
+var jog_direction:int=0
+var jog_elapsed:float=0.0
+var touch_points:Dictionary={}
+var mouse_orbit:bool=false
+var orbit_yaw:float=0.0
+var orbit_pitch:float=0.0
+var camera_zoom:float=1.0
+var camera_pan=Vector3.ZERO
+var baseline_exposure:float=.82
 func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
@@ -262,12 +276,11 @@ func update_visuals():
  surface_mat.set_shader_parameter("arc_b",torch.to_global(tip))
  surface_mat.set_shader_parameter("wire_visible",solver.filler)
  surface_mat.set_shader_parameter("arc_active",solver.heat_on)
- if overview:
-  camera.position=ORIGIN+Vector3(.65,.55,.95);camera.look_at(ORIGIN+Vector3(0,.035,0),Vector3.UP)
- elif overhead:
-  camera.position=p+Vector3(-.013,.11,.0005);camera.look_at(p+Vector3(-.013,0,0),Vector3.FORWARD)
- else:
-  camera.position=p+Vector3(-.014,.038,.074);camera.look_at(p+Vector3(-.014,.001,0),Vector3.UP)
+ update_camera(p)
+ apply_shade()
+ if is_instance_valid(speed_readout):
+  speed_readout.text="%.1f IPM  |  %s"%[solver.speed_ipm(),"HOLD" if solver.travel_hold else ("AUTO" if solver.heat_on else "IDLE")]
+ if is_instance_valid(hold_button):hold_button.text="Travel: HOLD" if solver.travel_hold else "Travel: AUTO"
  if is_instance_valid(reflection_cam):
   var pos=camera.global_position;pos.y=2.0*PLATE_Y-pos.y
   var forward=-camera.global_basis.z;forward.y=-forward.y
@@ -276,6 +289,86 @@ func update_visuals():
   surface_mat.set_shader_parameter("local_reflection_enabled",not overview)
  if is_instance_valid(telemetry):
   telemetry.text="%.1f s   |   %.2f in   |   %.0f K peak\nPool %.1f mm wide   |   Filler %.1f mm³\nVolume balance %.3f mm³   |   %.0f solver Hz"%[solver.elapsed,(solver.torch_x-Solver.START)/25.4,solver.max_temp,solver.pool_width,solver.deposited,absf(solver.volume()-solver.deposited),sim_rate]
+func update_camera(p:Vector3):
+ var target:Vector3
+ var offset:Vector3
+ if overview:
+  target=ORIGIN+Vector3(0,.035,0);offset=Vector3(.65,.515,.95)
+ elif overhead:
+  target=p+Vector3(-.013,0,0);offset=Vector3(0,.11,.001)
+ else:
+  target=p+Vector3(-.014,.001,0);offset=Vector3(0,.037,.074)
+ var radius=offset.length()*camera_zoom
+ var yaw=atan2(offset.x,offset.z)+orbit_yaw
+ var pitch=clampf(asin(offset.y/offset.length())+orbit_pitch,deg_to_rad(8.0),deg_to_rad(86.0))
+ target+=camera_pan
+ var direction=Vector3(sin(yaw)*cos(pitch),sin(pitch),cos(yaw)*cos(pitch))
+ camera.position=target+direction*radius
+ camera.look_at(target,Vector3.UP)
+func reset_camera():
+ orbit_yaw=0;orbit_pitch=0;camera_zoom=1.0;camera_pan=Vector3.ZERO
+func rotate_camera(delta:Vector2):
+ orbit_yaw-=delta.x*.006
+ orbit_pitch=clampf(orbit_pitch+delta.y*.004,-1.30,1.30)
+func zoom_camera(ratio:float):
+ if ratio>0.0:camera_zoom=clampf(camera_zoom/ratio,.30,3.0)
+func pan_camera(delta:Vector2):
+ var scale=(camera.position-(ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0))).length()*.0012
+ if overview:scale=.0012*camera_zoom
+ var right:Vector3=camera.global_basis.x
+ var forward:Vector3=-camera.global_basis.z;forward.y=0
+ if forward.length_squared()>.00001:forward=forward.normalized()
+ camera_pan+=(-right*delta.x+forward*delta.y)*scale
+ camera_pan.y=0.0
+ var cap=.8 if overview else .10
+ camera_pan=camera_pan.limit_length(cap)
+func apply_shade():
+ # Artistic camera exposure, not a certified optical shade calibration.
+ # Thermal visualization retains its baseline exposure.
+ var effective=0 if thermal else shade_level
+ env.tonemap_exposure=baseline_exposure*pow(2.0,-.65*float(effective))
+ if is_instance_valid(shade_readout):
+  shade_readout.text="Lens: Clear" if shade_level==0 else "Lens: Shade %d (sim)"%(shade_level+7)
+func begin_jog(direction:int):
+ if paused:return
+ jog_direction=direction;jog_elapsed=-.28
+ solver.jog(direction)
+func end_jog(direction:int):
+ if jog_direction==direction:jog_direction=0
+func _notification(what:int):
+ if what==NOTIFICATION_APPLICATION_FOCUS_OUT:
+  touch_points.clear();mouse_orbit=false;jog_direction=0
+func _input(event:InputEvent):
+ # Release tracked touches even if they end over a HUD control.
+ if event is InputEventScreenTouch and not event.pressed:
+  touch_points.erase(event.index)
+ if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_LEFT and not event.pressed:mouse_orbit=false
+func _unhandled_input(event:InputEvent):
+ if smoke or visual or not is_instance_valid(camera):return
+ if event is InputEventScreenTouch:
+  if event.pressed:touch_points[event.index]=event.position
+  else:touch_points.erase(event.index)
+ elif event is InputEventScreenDrag:
+  if not touch_points.has(event.index):return
+  var previous:Vector2=touch_points[event.index]
+  if touch_points.size()==1:
+   rotate_camera(event.position-previous)
+  else:
+   var other=Vector2.ZERO
+   for key in touch_points:
+    if key!=event.index:other=touch_points[key];break
+   var old_distance=previous.distance_to(other)
+   var new_distance=event.position.distance_to(other)
+   if old_distance>5.0 and new_distance>5.0:zoom_camera(new_distance/old_distance)
+   pan_camera((event.position-previous)*.5)
+  touch_points[event.index]=event.position
+  get_viewport().set_input_as_handled()
+ elif event is InputEventMouseButton:
+  if event.button_index==MOUSE_BUTTON_LEFT:mouse_orbit=event.pressed
+  elif event.pressed and event.button_index==MOUSE_BUTTON_WHEEL_UP:zoom_camera(1.12)
+  elif event.pressed and event.button_index==MOUSE_BUTTON_WHEEL_DOWN:zoom_camera(1.0/1.12)
+ elif event is InputEventMouseMotion and mouse_orbit:rotate_camera(event.relative)
+ elif event is InputEventMagnifyGesture:zoom_camera(event.factor)
 func make_hud():
  var layer=CanvasLayer.new();add_child(layer)
  var root=Control.new();layer.add_child(root);root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);root.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -287,33 +380,66 @@ func make_hud():
  var right=panel(root);right.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT);right.offset_left=-242;right.offset_right=-22;right.offset_top=18
  var controls=VBoxContainer.new();right.add_child(controls)
  label(controls,"MECHANIZED GTAW",12,Color("#dfca91"))
- label(controls,"160 A   /   12 V\n7.1 in/min travel\n1.2 mm filler",15)
+ label(controls,"160 A / 12 V  ·  1.2 mm filler",13)
+ speed_readout=label(controls,"7.1 IPM",16,Color("#dfca91"))
+ var speed=HSlider.new();controls.add_child(speed)
+ speed.min_value=.5;speed.max_value=20.0;speed.step=.1;speed.value=solver.speed_ipm()
+ speed.custom_minimum_size=Vector2(170,26);speed.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ speed.value_changed.connect(func(value:float):solver.set_speed_ipm(value))
+ var speed_row=HBoxContainer.new();controls.add_child(speed_row)
+ var slower=button(speed_row,"− 0.5",13);slower.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ var faster=button(speed_row,"+ 0.5",13);faster.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ slower.pressed.connect(func():speed.value-=.5)
+ faster.pressed.connect(func():speed.value+=.5)
+ hold_button=button(controls,"Travel: AUTO",15)
+ hold_button.pressed.connect(func():
+  jog_direction=0
+  if solver.travel_hold:solver.resume_travel()
+  else:solver.travel_hold=true)
+ var jog_row=HBoxContainer.new();controls.add_child(jog_row)
+ var reverse=button(jog_row,"◀ Jog",14);reverse.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ var forward_jog=button(jog_row,"Jog ▶",14);forward_jog.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ reverse.button_down.connect(func():begin_jog(-1))
+ forward_jog.button_down.connect(func():begin_jog(1))
+ reverse.button_up.connect(func():end_jog(-1))
+ forward_jog.button_up.connect(func():end_jog(1))
+ label(controls,"0.025 in / tap  ·  hold to repeat",11)
+ shade_readout=label(controls,"Lens: Clear",15,Color("#dfca91"))
+ shade_slider=HSlider.new();controls.add_child(shade_slider)
+ shade_slider.min_value=0;shade_slider.max_value=6;shade_slider.step=1
+ shade_slider.custom_minimum_size=Vector2(170,26)
+ shade_slider.value_changed.connect(func(value:float):shade_level=int(value);apply_shade())
  filler_button=button(controls,"Filler: ON",16)
  filler_button.pressed.connect(func():solver.filler=not solver.filler;filler_button.text="Filler: ON" if solver.filler else "Filler: OFF")
  var temp_btn=button(controls,"Thermal view",16)
  temp_btn.pressed.connect(func():thermal=not thermal;surface_mat.set_shader_parameter("thermal_view",thermal);temp_btn.text="Optical view" if thermal else "Thermal view")
- var bottom=panel(root);bottom.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);bottom.offset_left=-290;bottom.offset_right=290;bottom.offset_top=-72;bottom.offset_bottom=-18
+ var bottom=panel(root);bottom.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM);bottom.offset_left=-340;bottom.offset_right=340;bottom.offset_top=-72;bottom.offset_bottom=-18
  var row=HBoxContainer.new();bottom.add_child(row)
- run_button=button(row,"Pause",17);run_button.pressed.connect(func():paused=not paused;run_button.text="Resume" if paused else "Pause")
- var restart=button(row,"New plate",17);restart.pressed.connect(func():solver.reset();accum=0.0;paused=false;run_button.text="Pause";update_visuals())
+ run_button=button(row,"Pause",17);run_button.pressed.connect(func():paused=not paused;jog_direction=0;run_button.text="Resume" if paused else "Pause")
+ var restart=button(row,"New plate",17);restart.pressed.connect(func():solver.reset();accum=0.0;paused=false;jog_direction=0;run_button.text="Pause";update_visuals())
  var stop=button(row,"Arc off",17);stop.pressed.connect(func():solver.stopped=true;solver.heat_on=false)
  view_button=button(row,"Top view",17);view_button.pressed.connect(func():
   if not overhead and not overview:overhead=true;view_button.text="Garage view"
   elif overhead:overhead=false;overview=true;view_button.text="Track arc"
   else:overview=false;view_button.text="Top view"
-  update_visuals())
+  reset_camera();update_visuals())
+ var reset_view=button(row,"Reset view",14);reset_view.pressed.connect(func():reset_camera();update_visuals())
  var mute=button(row,"Sound",15)
  mute.pressed.connect(func():audio_muted=not audio_muted;mute.text="Muted" if audio_muted else "Sound")
  var credits=button(controls,"Credits",14)
  credits.pressed.connect(func():
   var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Workshop HDRI: Poly Haven, CC0\nMetal009: ambientCG, CC0\nTIG welder, welding table, screen, stock rack, helmet: vinish.dev, CC BY 4.0\nhttps://vinish.dev/free-3d-models/metal-shop-and-welding\nModels scaled and placed.\nDC arc/gas: original synthetic audio.\nWeld-camera references: Xiris (not bundled)."
   root.add_child(dialog);dialog.confirmed.connect(dialog.queue_free);dialog.canceled.connect(dialog.queue_free);dialog.popup_centered(Vector2i(640,330)))
- label(row,"Lab 01",13,Color("#bfc9c6"))
+ label(stack,"Drag: orbit  ·  Pinch: zoom  ·  Two fingers: pan",12,Color("#bfc9c6"))
 func _process(dt:float):
  if smoke or visual or field==null:return
  update_audio(dt)
  report_time+=dt
  if not paused:
+  if jog_direction!=0:
+   jog_elapsed+=dt
+   if jog_elapsed>=.12:
+    solver.jog(jog_direction);jog_elapsed=0.0
   accum=minf(accum+dt,.12)
   var steps=0
   while accum>=Solver.DT and steps<5:
@@ -328,12 +454,30 @@ func shader_check():
  # draw the reflected viewport before starting the longer capture suite.
  for i in range(3):await get_tree().process_frame
  await RenderingServer.frame_post_draw
+ if not validate_camera_controls():push_error("WELD LAB FAIL camera controls");get_tree().quit(1);return
  print("WELD SHADER PREFLIGHT FRAME")
  get_tree().quit()
+func validate_camera_controls()->bool:
+ var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0)
+ reset_camera();update_camera(p)
+ var original:Vector3=camera.position
+ var d0:float=original.distance_to(p+Vector3(-.014,.001,0))
+ zoom_camera(2.0);update_camera(p)
+ var d1:float=camera.position.distance_to(p+Vector3(-.014,.001,0))
+ if absf(d1/d0-.5)>.001:return false
+ rotate_camera(Vector2(50,10));var before:Vector3=camera.position;update_camera(p)
+ if before.distance_to(camera.position)<.001:return false
+ shade_level=3;apply_shade()
+ if env.tonemap_exposure>=baseline_exposure:return false
+ thermal=true;apply_shade()
+ if absf(env.tonemap_exposure-baseline_exposure)>.001:return false
+ thermal=false;shade_level=0;reset_camera();update_visuals()
+ print("WELD CAMERA PASS zoom, orbit, shade and thermal isolation")
+ return true
 func capture(folder:String):
  if folder.is_empty():get_tree().quit(1);return
  DirAccess.make_dir_recursive_absolute(folder)
- for shot in range(6):
+ for shot in range(8):
   match shot:
    0:overview=true
    1:
@@ -346,6 +490,11 @@ func capture(folder:String):
    5:
     thermal=false;surface_mat.set_shader_parameter("thermal_view",false);solver.stopped=true;solver.heat_on=false
     for i in range(420):solver.advance()
+   6:
+    overhead=false;reset_camera();zoom_camera(2.0);rotate_camera(Vector2(45,-12));shade_level=2;shade_slider.value=2
+   7:
+    reset_camera();shade_level=0;shade_slider.value=0;solver.jog(-1)
+    for i in range(8):solver.advance()
   update_visuals()
   for i in range(10):await get_tree().process_frame
   await RenderingServer.frame_post_draw
