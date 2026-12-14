@@ -1,6 +1,8 @@
 extends RefCounted
 # Reduced-order bead-on-plate model. All solver lengths in mm, time s,
 # enthalpy J/mm^2, temperature K. Effective heated layer, not penetration CFD.
+const Fine=preload("res://weld_free_surface.gd")
+const WIRE_ENTRY_MM:float=1.4
 const NX:int=201
 const NZ:int=35
 const DX:float=0.85
@@ -23,12 +25,8 @@ const PREHEAT:float=1.3
 var enthalpy:PackedFloat32Array
 var temp:PackedFloat32Array
 var liquid:PackedFloat32Array
-var height:PackedFloat32Array
 var peak:PackedFloat32Array
-var potential:PackedFloat32Array
-var flow_x:PackedFloat32Array
-var flow_z:PackedFloat32Array
-const FLOW_MEMORY:float=.76
+var surface=Fine.new()
 var elapsed:float=0
 var torch_x:float=START
 var current:float=160.0
@@ -71,7 +69,8 @@ func column_cold(x:int)->bool:
 func _init():
  reset()
 func reset():
- for a in ["enthalpy","temp","liquid","height","peak","potential","flow_x","flow_z"]:
+ surface.reset()
+ for a in ["enthalpy","temp","liquid","peak"]:
   var arr=PackedFloat32Array();arr.resize(N)
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
@@ -132,97 +131,34 @@ func advance():
  max_temp=AMBIENT;pool_cells=0
  var min_z=NZ
  var max_z=-1
+ var fine_min_x=NX;var fine_max_x=-1;var fine_min_z=NZ;var fine_max_z=-1
  for z in range(1,NZ-1):
   for x in range(lo,hi+1):
    var i=index(x,z)
    var t=kelvin(enthalpy[i]);temp[i]=t;peak[i]=maxf(peak[i],t)
    liquid[i]=phase(enthalpy[i])
    max_temp=maxf(max_temp,t)
+   if liquid[i]>Fine.LIQ:
+    fine_min_x=mini(fine_min_x,x);fine_max_x=maxi(fine_max_x,x)
+    fine_min_z=mini(fine_min_z,z);fine_max_z=maxi(fine_max_z,z)
    if liquid[i]>.50:
     pool_cells+=1;min_z=mini(min_z,z);max_z=maxi(max_z,z)
  pool_width=float(max_z-min_z+1)*DX if pool_cells>0 else 0.0
- # Continuous filler enters only the molten region; unretained feed is reported.
- if heat_on and elapsed>PREHEAT and filler:
-  var volume=PI*wire_diameter*wire_diameter*.25*wire_feed*DT
-  var fx=torch_x-1.4
-  var wsum=0.0
-  for z in range(1,NZ-1):
-   var pz=(float(z)-(NZ-1)*.5)*DX
-   for x in range(maxi(lo,cx-7),mini(hi,cx+4)+1):
-    var i=index(x,z)
-    if liquid[i]<.55:continue
-    var px=float(x)*DX-fx
-    wsum+=liquid[i]*exp(-(px*px+pz*pz)/3.2)
-  if wsum>0.00001:
-   var retained=0.0
-   for z in range(1,NZ-1):
-    var pz=(float(z)-(NZ-1)*.5)*DX
-    for x in range(maxi(lo,cx-7),mini(hi,cx+4)+1):
-     var i=index(x,z)
-     if liquid[i]<.55:continue
-     var px=float(x)*DX-fx
-     var dh=volume*liquid[i]*exp(-(px*px+pz*pz)/3.2)/(wsum*DX*DX)
-     dh=minf(dh,maxf(0.0,3.8-height[i]))
-     height[i]+=dh;retained+=dh*DX*DX
-   deposited+=retained;rejected+=volume-retained
-  else:rejected+=volume
- # Height potential approximates hydrostatic leveling, capillary curvature,
- # arc pressure and outward thermocapillary forcing. Persistent edge flux
- # adds damped inertia; forcing is an artistic reduced-order approximation.
- for z in range(1,NZ-1):
-  var pz=(float(z)-(NZ-1)*.5)*DX
-  for x in range(lo,hi+1):
-   var i=index(x,z)
-   if liquid[i]<.02:continue
-   var px=float(x)*DX-torch_x
-   var pressure=0.0
-   if heat_on:
-    # Bounded oscillatory pressure, and a localized continuous-wire disturbance.
-    # These drive conservative real height transport, not a painted ripple.
-    pressure=(.38+.11*sin(TAU*5.1*elapsed)+.045*sin(TAU*8.3*elapsed))*exp(-(px*px+pz*pz)/4.8)
-    if filler and elapsed>PREHEAT:
-     var wx=px+1.4
-     pressure+=(.10+.085*sin(TAU*6.7*elapsed))*exp(-(wx*wx+pz*pz)/1.5)
-   var curvature=(height[i-1]+height[i+1]+height[i-NX]+height[i+NX]-4.0*height[i])/(DX*DX)
-   potential[i]=height[i]-.30*curvature+pressure+.0010*(temp[i]-TS)
- # Pairwise flux conserves volume, and a frozen cell cannot be moved.
- for z in range(1,NZ-1):
-  for x in range(lo,hi+1):
-   var i=index(x,z)
-   if liquid[i]<.02:
-    flow_x[i]=0.0;flow_z[i]=0.0;continue
-   if x<hi:flow_x[i]=transfer(i,i+1,flow_x[i])
-   else:flow_x[i]=0.0
-   if z<NZ-2:flow_z[i]=transfer(i,i+NX,flow_z[i])
-   else:flow_z[i]=0.0
-func transfer(i:int,j:int,previous:float)->float:
- var mobility=minf(liquid[i],liquid[j])
- if mobility<.02:return 0.0
- var drive=(potential[i]-potential[j])*4.2*mobility*DT
- # Decay at the freeze front. Carry only flux actually transported last step.
- var memory=FLOW_MEMORY*sqrt(mobility)
- var delta=clampf(previous*memory+drive*(1.0-memory),-.065,.065)
- if delta>0:
-  delta=minf(delta,minf(height[i]+.92,3.8-height[j]))
- else:
-  delta=-minf(-delta,minf(height[j]+.92,3.8-height[i]))
- height[i]-=delta;height[j]+=delta
- return delta
-func volume()->float:
- var v=0.0
- for q in height:v+=q
- return v*DX*DX
-func surface_range()->Vector2:
- var low=0.0;var high=0.0
- for q in height:
-  low=minf(low,q);high=maxf(high,q)
- return Vector2(low,high)
+ # Independently resolved free surface; no coarse height displacement.
+ var bounds=Rect2i()
+ if fine_max_x>=fine_min_x and fine_max_z>=fine_min_z:
+  bounds=Rect2i(fine_min_x,fine_min_z,fine_max_x-fine_min_x+1,fine_max_z-fine_min_z+1)
+ var volume_in=PI*wire_diameter*wire_diameter*.25*wire_feed*DT if heat_on and elapsed>PREHEAT and filler else 0.0
+ surface.advance(liquid,temp,bounds,torch_x,torch_x+WIRE_ENTRY_MM,volume_in,heat_on,current,DT)
+ deposited+=surface.last_retained;rejected+=surface.last_rejected
+func volume()->float:return surface.volume()
+func surface_range()->Vector2:return surface.surface_range()
 func image()->Image:
  # Half-float state eliminates visible 8-bit height quantization (~20 microns).
  # Normalize channels exactly as before; conversion is native engine code.
  var pixels=PackedFloat32Array();pixels.resize(N*4)
  for i in range(N):
-  pixels[i*4]=clampf((height[i]+1.0)/5.0,0.0,1.0)
+  pixels[i*4]=0.0
   pixels[i*4+1]=clampf((temp[i]-AMBIENT)/2500.0,0.0,1.0)
   pixels[i*4+2]=liquid[i]
   pixels[i*4+3]=clampf((peak[i]-AMBIENT)/2500.0,0.0,1.0)
@@ -242,9 +178,9 @@ func validate()->bool:
  t.stopped=true
  for n in range(420):t.advance()
  if t.pool_cells!=0 or t.energy_in!=power_energy:return false
- var frozen=t.height.duplicate()
+ var frozen=t.surface.height.duplicate()
  for n in range(30):t.advance()
- if frozen!=t.height or t.surface_range().y<.05:return false
+ if frozen!=t.surface.height or t.surface_range().y<.05:return false
  print("WELD SOLIDIFICATION PASS frozen surface remains; volume=",t.volume()," mm3")
  var auto=get_script().new();auto.filler=false
  for n in range(200):auto.advance()
@@ -286,22 +222,12 @@ func validate()->bool:
  if absf(revisit.torch_x-25.0)>.001 or revisit.peak[revisit.index(65,17)]<old_peak:return false
  if absf(revisit.volume()-revisit.deposited)>maxf(.02,revisit.deposited*.002):return false
  print("WELD TRAVEL PASS speed conversion, hold heating, forward/reverse 0.025 in jog, arc-off jog, revisit and volume")
- var motion=get_script().new()
- var m0:int=motion.index(20,17)
- var m1:int=motion.index(21,17)
- motion.liquid[m0]=1.0;motion.liquid[m1]=1.0
- motion.height[m0]=.6;motion.potential[m0]=.6
- var v0:float=motion.volume()
- var flux:float=motion.transfer(m0,m1,0.0)
- motion.potential[m0]=0.0;motion.potential[m1]=0.0
- var follow:float=motion.transfer(m0,m1,flux)
- if flux<=0.0 or follow<=0.0 or follow>=flux:return false
- motion.liquid[m1]=0.0
- var solid_height:float=motion.height[m1]
- if motion.transfer(m0,m1,follow)!=0.0 or motion.height[m1]!=solid_height:return false
- if absf(motion.volume()-v0)>.0001:return false
- var state:Image=motion.image()
- if state.get_format()!=Image.FORMAT_RGBAH:return false
- if absf(state.get_pixel(20,17).r*5.0-1.0-motion.height[m0])>.003:return false
- print("WELD INERTIA PASS damped carry, freeze gate, conservative transfer and half-float state")
+ var motion=Fine.new()
+ if not motion.validate():return false
+ # Resolution and independent state checks. The bead remains fine even after
+ # the thermal pool travels away. Compare volume against the real height sum.
+ if Fine.NX!=801 or Fine.NZ!=137 or absf(Fine.DX-.2125)>.00001:return false
+ if t.surface.height.size()!=Fine.N or t.surface_range().y<.05:return false
+ if absf(t.volume()-t.deposited)>maxf(.02,t.deposited*.002):return false
+ print("WELD FINE SURFACE PASS ",Fine.NX,"x",Fine.NZ," spacing=",Fine.DX," mm; persistent frozen height")
  return true

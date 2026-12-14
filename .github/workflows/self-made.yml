@@ -56,6 +56,7 @@ jobs:
           grep -F "WELD THERMAL PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "WELD TRAVEL PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "WELD INERTIA PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "WELD FINE SURFACE PASS" "$RUNNER_TEMP/visual/smoke.log"
           xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path game --rendering-method mobile --resolution 640x295 --audio-driver Dummy -- --visual --shader-check 2>&1 | tee "$RUNNER_TEMP/visual/shader-check.log"
           grep -F "WELD SHADER PREFLIGHT FRAME" "$RUNNER_TEMP/visual/shader-check.log"
           grep -F "WELD CAMERA PASS" "$RUNNER_TEMP/visual/shader-check.log"
