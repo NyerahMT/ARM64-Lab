@@ -54,6 +54,9 @@ jobs:
           grep -F "WELD MASS PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "WELD SOLIDIFICATION PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "WELD THERMAL PASS" "$RUNNER_TEMP/visual/smoke.log"
+          xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path game --rendering-method mobile --resolution 640x295 --audio-driver Dummy -- --visual --shader-check 2>&1 | tee "$RUNNER_TEMP/visual/shader-check.log"
+          grep -F "WELD SHADER PREFLIGHT FRAME" "$RUNNER_TEMP/visual/shader-check.log"
+          if grep -Ei 'SHADER ERROR|Shader compilation failed|SCRIPT ERROR|Parse Error|WELD LAB FAIL' "$RUNNER_TEMP/visual/shader-check.log"; then exit 1; fi
           xvfb-run -a -s "-screen 0 1280x720x24" "$G" --path game --rendering-method mobile --resolution 1280x590 --audio-driver Dummy -- --visual --visual-dir="$RUNNER_TEMP/visual" 2>&1 | tee "$RUNNER_TEMP/visual/render.log"
           grep -F "WELD LAB VISUAL PASS" "$RUNNER_TEMP/visual/render.log"
           grep -F "WELD HDRI PASS" "$RUNNER_TEMP/visual/render.log"

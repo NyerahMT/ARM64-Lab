@@ -86,8 +86,8 @@ void fragment(){
   float fresnel=.30+.70*pow(1.0-clamp(dot(normalize(NORMAL),normalize(VIEW)),0.0,1.0),3.0);
   EMISSION+=liquid*fresnel*(w*vec3(.76,.79,.80)*.55+e*vec3(.36,.40,.44)*.35+a*vec3(.74,.82,1.0)*.45);
   if(local_reflection_enabled){
-   vec3 flat=normalize((VIEW_MATRIX*vec4(0.0,1.0,0.0,0.0)).xyz);
-   vec2 shift=clamp((NORMAL-flat).xy*.13,vec2(-.10),vec2(.10));
+   vec3 plane_normal_view=normalize((VIEW_MATRIX*vec4(0.0,1.0,0.0,0.0)).xyz);
+   vec2 shift=clamp((NORMAL-plane_normal_view).xy*.13,vec2(-.10),vec2(.10));
    vec2 uv=clamp(vec2(1.0-SCREEN_UV.x,SCREEN_UV.y)+shift,vec2(.002),vec2(.998));
    vec4 reflected=texture(local_reflection,uv);
    EMISSION+=reflected.rgb*reflected.a*liquid*fresnel*.72;

@@ -27,3 +27,6 @@ Run #21 acquired all six GLBs, then failed before rendering because the HDRI API
 
 ### Godot 4.5.1 environment enum repair
 Run #22 passed asset acquisition (including HDRI and PBR maps) and renderer preparation, then failed script parsing because REFLECTED_SOURCE_SKY is not a Godot enum. Use documented Environment.REFLECTION_SOURCE_SKY. No rendering features removed; shader/runtime/iOS validation still required.
+
+### Shader identifier repair
+Run #23 passed all 12 asset downloads, five instantiated workshop models, HDRI, PBR binding, mass conservation, solidification and thermal regressions. Mobile shader compilation failed at line 89 because `flat` is a reserved interpolation qualifier. Rename to `plane_normal_view` and run a short actual mobile-renderer preflight before six-view capture. Preserve all optical features. Shader and device validation pending.

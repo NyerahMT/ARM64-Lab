@@ -65,6 +65,9 @@ func _ready():
  if error_count!=0 or imported!=3:push_error("WELD LAB FAIL garage assets");get_tree().quit(1);return
  camera=Camera3D.new();add_child(camera);camera.fov=36;camera.near=.002;camera.far=35;camera.make_current()
  make_reflection();make_audio();make_hud();update_visuals()
+ if "--shader-check" in args:
+  call_deferred("shader_check")
+  return
  if visual:
   var folder=""
   for arg in args:
@@ -320,6 +323,13 @@ func _process(dt:float):
  upload_time+=dt
  if upload_time>=.04:
   upload_time=0.0;update_visuals()
+func shader_check():
+ # Force the actual mobile renderer to compile the active material and
+ # draw the reflected viewport before starting the longer capture suite.
+ for i in range(3):await get_tree().process_frame
+ await RenderingServer.frame_post_draw
+ print("WELD SHADER PREFLIGHT FRAME")
+ get_tree().quit()
 func capture(folder:String):
  if folder.is_empty():get_tree().quit(1);return
  DirAccess.make_dir_recursive_absolute(folder)
