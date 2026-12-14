@@ -15,3 +15,6 @@ Garage shell and original authored welding table/torch/fixture; Poly Haven CC0 e
 
 ## Acceptance
 First objective: convincing 6-inch bead grown only by solidifying the puddle. Compare against real footage and coupon measurements before calling it accurate. Next: better thermal depth, contact-line dynamics, inertia/capillary waves, filler energy, calibrated optical response. Robot kinematics and gameplay deliberately deferred.
+
+## V0.12.1 optical pass
+User device feedback: thermal field promising at 60 solver Hz; optical view lacks realism, visible domain rectangle and incorrect filler approach. Full plate now uses one material and continuous mesh with doubled render sampling (solver resolution unchanged). Corrected wire contact to sampled surface, open ceramic cup and pointed tungsten, reduced arc/ambient washout, brushed surface and restrained incandescence. Analytic local reflected-ray segment tests approximate wire, electrode and arc glints on molten surface; not full ray tracing or validated appearance. Existing thermal visualization and solver retained. Device visual acceptance pending.

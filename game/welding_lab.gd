@@ -29,6 +29,10 @@ var torch:Node3D
 var arc:Node3D
 var arc_light:OmniLight3D
 var wire:MeshInstance3D
+var wire_tip=Vector3(-.0014,0,0)
+var wire_base=Vector3(-.034,.026,.009)
+var arc_shell:MeshInstance3D
+var arc_core:MeshInstance3D
 var telemetry:Label
 var run_button:Button
 var filler_button:Button
@@ -65,13 +69,14 @@ func pose_door(amount:float):
 func light_lab():
  sky_mat.sky_top_color=Color("#526479");sky_mat.sky_horizon_color=Color("#adb2bb")
  sky_mat.ground_bottom_color=Color("#343638");sky_mat.ground_horizon_color=Color("#818587")
- env.ambient_light_color=Color("#cbd2df");env.ambient_light_energy=.52;env.fog_enabled=false
+ env.ambient_light_color=Color("#cbd2df");env.ambient_light_energy=.30;env.fog_enabled=false
+ env.tonemap_exposure=.82
  sun.light_energy=.48
  for l in bulbs:l.light_energy=1.1
  window_fill.light_energy=.60;work_light.light_energy=.80
  # Narrow bright bars create recognizable specular reflections in the liquid.
- var key=OmniLight3D.new();add_child(key);key.position=ORIGIN+Vector3(-.22,.28,.18);key.light_energy=.45;key.omni_range=.85
- var fill=OmniLight3D.new();add_child(fill);fill.position=ORIGIN+Vector3(.10,.22,-.18);fill.light_color=Color("#d4e4ff");fill.light_energy=.32;fill.omni_range=.70
+ var key=OmniLight3D.new();add_child(key);key.position=ORIGIN+Vector3(-.22,.28,.18);key.light_energy=.20;key.omni_range=.85
+ var fill=OmniLight3D.new();add_child(fill);fill.position=ORIGIN+Vector3(.10,.22,-.18);fill.light_color=Color("#d4e4ff");fill.light_energy=.14;fill.omni_range=.70
 func build_bench():
  var frame=paint(Color("#384141"),.65,.35)
  var steel=paint(Color("#686e71"),.47,.68)
@@ -86,61 +91,105 @@ func build_bench():
  box_part("Travel rail",ORIGIN+Vector3(0,.17,-.24),Vector3(.65,.055,.06),frame)
  for x in [-.31,.31]:box_part("Rail support",ORIGIN+Vector3(x,.071,-.24),Vector3(.05,.19,.05),frame)
 func build_plate():
- var steel=paint(Color("#777f85"),.42,.72)
+ var steel=paint(Color("#666c70"),.38,.72)
  var width=.3048;var depth=.2032;var thickness=.0254
  var length=Solver.LENGTH*.001;var strip=Solver.WIDTH*.001
- # Full plate bottom; split top so negative surface height is not hidden.
  box_part("304L plate",ORIGIN+Vector3(0,-thickness*.5-.001,0),Vector3(width,thickness-.002,depth),steel)
- for side in [-1,1]:
-  box_part("Plate side",ORIGIN+Vector3(0,-.0015,side*(depth+strip)*.25),Vector3(width,.003,(depth-strip)*.5),steel)
-  box_part("Plate end",ORIGIN+Vector3(side*(width+length)*.25,-.0015,0),Vector3((width-length)*.5,.003,strip),steel)
+ # One continuous material and mesh across the full plate.
  var verts=PackedVector3Array();var normals=PackedVector3Array();var uv=PackedVector2Array();var indices=PackedInt32Array()
- for z in range(Solver.NZ):
-  for x in range(Solver.NX):
-   var u=float(x)/float(Solver.NX-1);var v=float(z)/float(Solver.NZ-1)
-   verts.append(Vector3((u-.5)*length,0,(v-.5)*strip));normals.append(Vector3.UP)
-   uv.append(Vector2((float(x)+.5)/Solver.NX,(float(z)+.5)/Solver.NZ))
- for z in range(Solver.NZ-1):
-  for x in range(Solver.NX-1):
-   var i=z*Solver.NX+x
-   indices.append_array(PackedInt32Array([i,i+1,i+Solver.NX,i+1,i+Solver.NX+1,i+Solver.NX]))
+ var xs=PackedFloat32Array();var zs=PackedFloat32Array()
+ xs.append(-width*.5);zs.append(-depth*.5)
+ for x in range((Solver.NX-1)*2+1):xs.append((float(x)/float((Solver.NX-1)*2)-.5)*length)
+ for z in range((Solver.NZ-1)*2+1):zs.append((float(z)/float((Solver.NZ-1)*2)-.5)*strip)
+ xs.append(width*.5);zs.append(depth*.5)
+ for zz in zs:
+  for xx in xs:
+   verts.append(Vector3(xx,0,zz));normals.append(Vector3.UP)
+   uv.append(Vector2(((xx/length+.5)*(Solver.NX-1)+.5)/Solver.NX,((zz/strip+.5)*(Solver.NZ-1)+.5)/Solver.NZ))
+ var cols=xs.size()
+ for zi in range(zs.size()-1):
+  for xi in range(cols-1):
+   var i=zi*cols+xi
+   indices.append_array(PackedInt32Array([i,i+1,i+cols,i+1,i+cols+1,i+cols]))
  var arrays=[];arrays.resize(Mesh.ARRAY_MAX);arrays[Mesh.ARRAY_VERTEX]=verts;arrays[Mesh.ARRAY_NORMAL]=normals;arrays[Mesh.ARRAY_TEX_UV]=uv;arrays[Mesh.ARRAY_INDEX]=indices
  var mesh=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
- mesh.custom_aabb=AABB(Vector3(-length*.5,-.002,-strip*.5),Vector3(length,.007,strip))
- var n=MeshInstance3D.new();n.name="Persistent weld surface";n.mesh=mesh;add_child(n);n.position=ORIGIN
+ mesh.custom_aabb=AABB(Vector3(-width*.5,-.002,-depth*.5),Vector3(width,.007,depth))
+ var n=MeshInstance3D.new();n.name="Continuous plate and weld surface";n.mesh=mesh;add_child(n);n.position=ORIGIN
  field=ImageTexture.create_from_image(solver.image())
  surface_mat=ShaderMaterial.new();surface_mat.shader=Surface;surface_mat.set_shader_parameter("field",field);n.material_override=surface_mat
+ print("WELD OPTICAL SURFACE ",verts.size()," vertices; full plate, shared state texture")
 func cylinder(parent:Node3D,p:Vector3,top:float,bottom:float,length:float,m:Material)->MeshInstance3D:
  var mesh=CylinderMesh.new();mesh.top_radius=top;mesh.bottom_radius=bottom;mesh.height=length;mesh.radial_segments=24
  var n=MeshInstance3D.new();n.mesh=mesh;n.material_override=m;parent.add_child(n);n.position=p;return n
 func emissive(c:Color,e:float)->StandardMaterial3D:
  var m=paint(c,.25);m.emission_enabled=true;m.emission=c;m.emission_energy_multiplier=e;return m
+func cup_mesh()->ArrayMesh:
+ var profile=[Vector2(.0048,.010),Vector2(.0061,.010),Vector2(.0064,.011),Vector2(.0058,.029),Vector2(.0047,.034),Vector2(.0037,.034),Vector2(.0038,.012),Vector2(.0048,.010)]
+ var st=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
+ for k in range(profile.size()-1):
+  for j in range(48):
+   var a=TAU*float(j)/48.0;var b=TAU*float(j+1)/48.0
+   var p:Vector2=profile[k];var q:Vector2=profile[k+1]
+   var v0=Vector3(cos(a)*p.x,p.y,sin(a)*p.x);var v1=Vector3(cos(b)*p.x,p.y,sin(b)*p.x)
+   var v2=Vector3(cos(a)*q.x,q.y,sin(a)*q.x);var v3=Vector3(cos(b)*q.x,q.y,sin(b)*q.x)
+   for v in [v0,v2,v1,v1,v2,v3]:st.add_vertex(v)
+ st.generate_normals()
+ return st.commit()
+func aim_segment(n:MeshInstance3D,a:Vector3,b:Vector3):
+ var d=b-a
+ var mesh=n.mesh as CylinderMesh;mesh.height=d.length()
+ n.position=(a+b)*.5
+ var up=d.normalized()
+ var x=up.cross(Vector3.FORWARD).normalized()
+ if x.length_squared()<.001:x=up.cross(Vector3.RIGHT).normalized()
+ n.basis=Basis(x,up,x.cross(up).normalized())
+func sample_height(x:float,z:float)->float:
+ var xx=clampi(roundi(x/Solver.DX),0,Solver.NX-1)
+ var zz=clampi(roundi(z/Solver.DX+(Solver.NZ-1)*.5),0,Solver.NZ-1)
+ return solver.height[zz*Solver.NX+xx]*.001
 func build_torch():
  torch=Node3D.new();add_child(torch)
- var ceramic=paint(Color("#a56d66"),.56)
+ var ceramic=paint(Color("#a57568"),.43)
+ ceramic.cull_mode=BaseMaterial3D.CULL_DISABLED
  var body=paint(Color("#292c30"),.42,.15)
  var metal=paint(Color("#b8b8af"),.36,.78)
- cylinder(torch,Vector3(0,.022,0),.005,.006,.024,ceramic)
+ var cup=MeshInstance3D.new();cup.mesh=cup_mesh();cup.material_override=ceramic;torch.add_child(cup)
  cylinder(torch,Vector3(0,.045,0),.011,.010,.025,body)
- cylinder(torch,Vector3(0,.006,0),.0012,.0007,.008,metal)
+ cylinder(torch,Vector3(0,.013,0),.0012,.0012,.017,metal)
+ cylinder(torch,Vector3(0,.0043,0),.0012,.00013,.0026,metal)
  cylinder(torch,Vector3(0,.075,0),.008,.008,.040,body)
  var bracket=BoxMesh.new();bracket.size=Vector3(.035,.032,.24)
  var n=MeshInstance3D.new();n.mesh=bracket;n.material_override=body;torch.add_child(n);n.position=Vector3(0,.11,-.12)
  arc=Node3D.new();torch.add_child(arc)
- cylinder(arc,Vector3(0,.0019,0),.0009,.0022,.0038,emissive(Color("#c8dfff"),3.0))
- cylinder(arc,Vector3(0,.0014,0),.00045,.00085,.0028,emissive(Color("#fff3d2"),5.5))
- arc_light=OmniLight3D.new();arc.add_child(arc_light);arc_light.position=Vector3(0,.007,0);arc_light.omni_range=.095;arc_light.light_energy=.19;arc_light.light_color=Color("#b4d4ff")
- wire=cylinder(torch,Vector3(-.012,.010,.004),.0006,.0006,.026,metal);wire.rotation.z=-1.05
+ arc_shell=cylinder(arc,Vector3.ZERO,.00045,.00145,.003,emissive(Color("#9cb7e9"),.65))
+ arc_core=cylinder(arc,Vector3.ZERO,.00016,.00065,.003,emissive(Color("#fff0c9"),1.55))
+ arc_light=OmniLight3D.new();arc.add_child(arc_light);arc_light.position=Vector3(0,.007,0);arc_light.omni_range=.045;arc_light.light_energy=.012;arc_light.light_color=Color("#d3dded")
+ wire=cylinder(torch,Vector3.ZERO,.0006,.0006,.026,metal)
+ var guide=cylinder(torch,Vector3.ZERO,.0021,.0021,.024,body)
+ aim_segment(guide,wire_base,wire_base+(wire_base-wire_tip).normalized()*.022)
 func update_visuals():
  field.update(solver.image())
  var p=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0)
- torch.position=p;arc.visible=solver.heat_on;arc_light.visible=solver.heat_on;wire.visible=solver.filler
+ torch.position=p;arc.visible=solver.heat_on;arc_light.visible=solver.heat_on
+ wire_tip=Vector3(-.0014,sample_height(solver.torch_x-1.4,0.0)+.00012,0)
+ aim_segment(wire,wire_tip,wire_base);wire.visible=solver.filler
+ var foot=Vector3(0,sample_height(solver.torch_x,0.0)+.00008,0)
+ var tip=Vector3(0,maxf(.003,foot.y+.0006),0)
+ aim_segment(arc_shell,foot,tip);aim_segment(arc_core,foot,tip)
+ surface_mat.set_shader_parameter("wire_a",torch.to_global(wire_tip))
+ surface_mat.set_shader_parameter("wire_b",torch.to_global(wire_base))
+ surface_mat.set_shader_parameter("electrode_a",torch.to_global(Vector3(0,.003,0)))
+ surface_mat.set_shader_parameter("electrode_b",torch.to_global(Vector3(0,.022,0)))
+ surface_mat.set_shader_parameter("arc_a",torch.to_global(foot))
+ surface_mat.set_shader_parameter("arc_b",torch.to_global(tip))
+ surface_mat.set_shader_parameter("wire_visible",solver.filler)
+ surface_mat.set_shader_parameter("arc_active",solver.heat_on)
  if overview:
   camera.position=ORIGIN+Vector3(.65,.55,.95);camera.look_at(ORIGIN+Vector3(0,.035,0),Vector3.UP)
  elif overhead:
   camera.position=p+Vector3(-.013,.11,.0005);camera.look_at(p+Vector3(-.013,0,0),Vector3.FORWARD)
  else:
-  camera.position=p+Vector3(.014,.052,.081);camera.look_at(p+Vector3(-.015,.002,0),Vector3.UP)
+  camera.position=p+Vector3(-.014,.038,.074);camera.look_at(p+Vector3(-.014,.001,0),Vector3.UP)
  if is_instance_valid(telemetry):
   telemetry.text="%.1f s   |   %.2f in   |   %.0f K peak\nPool %.1f mm wide   |   Filler %.1f mm³\nVolume balance %.3f mm³   |   %.0f solver Hz"%[solver.elapsed,(solver.torch_x-Solver.START)/25.4,solver.max_temp,solver.pool_width,solver.deposited,absf(solver.volume()-solver.deposited),sim_rate]
 func make_hud():
