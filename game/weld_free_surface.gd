@@ -22,7 +22,8 @@ const G:float=9.80665
 const DX_M:float=DX*.001
 const ARC_SIGMA_M:float=.0014
 const MU0:float=1.25663706212e-6
-const SUBSTEPS:int=3
+const SUBSTEPS:int=4
+const WIRE_SIN:float=10.0/sqrt(13.6*13.6+10.0*10.0)
 # Effective shallow molten depth, not a penetration prediction.
 var gamma_slope:float=DGAMMA_DT
 var arc_peak_pa:float=0.0
@@ -54,7 +55,7 @@ func coarse_sample(data:PackedFloat32Array,x:int,z:int)->float:
  var a=lerpf(data[iz*CX+ix],data[iz*CX+jx],u-ix)
  var b=lerpf(data[jz*CX+ix],data[jz*CX+jx],u-ix)
  return lerpf(a,b,v-iz)
-func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float):
+func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float,wire_radius:float=.6):
  last_retained=0.0;last_rejected=feed_volume
  var active=Rect2i()
  if bounds.has_area():
@@ -77,7 +78,8 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  arc_peak_pa=MU0*current*current/(8.0*PI*PI*ARC_SIGMA_M*ARC_SIGMA_M) if heat_on else 0.0
  arc_center_mm=torch_x
  var weight_sum:float=0.0
- var footprint_sum:float=0.0
+ var footprint_radius:float=2.0*wire_radius
+ var footprint_r2:float=footprint_radius*footprint_radius
  for z in range(active.position.y,active.end.y):
   var pz=(float(z)-(NZ-1)*.5)*DX
   for x in range(active.position.x,active.end.x):
@@ -95,15 +97,18 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
     # The projected wire and its short melt meniscus have finite area.
     # A partially frozen contact cannot concentrate the entire feed volume
     # into a single liquid cell: integrate actual liquid overlap.
-    var r2=(px*.592)*(px*.592)+pz*pz
-    if r2<1.44:
-     var kernel=pow(maxf(0.0,1.0-r2/1.44),2.0)
-     footprint_sum+=kernel
-     weights[i]=kernel*smoothstep(LIQ,.85,phase[i])
+    var r2=(px*WIRE_SIN)*(px*WIRE_SIN)+pz*pz
+    if r2<footprint_r2:
+     var kernel=pow(maxf(0.0,1.0-r2/footprint_r2),2.0)
+     # Contact efficiency is not the liquid volume fraction. A connected
+     # molten bridge can accept the wire while its surroundings are mushy.
+     weights[i]=kernel*smoothstep(LIQ,.50,phase[i])
      weight_sum+=weights[i]
- # Integral of (1-r^2/R^2)^2 over an ellipse is pi R^2/(3 sin(theta)).
- # Use the full projected area, including portions outside active bounds.
- var full_weight=maxf(footprint_sum,PI*1.44/(3.0*.592*AREA))
+ # Kernel integral on the projected physical wire cross-section.
+ # Normalize over the available wet region only when it can accommodate
+ # at least this reference support. Tiny isolated patches still reject feed.
+ var min_support=PI*wire_radius*wire_radius/(3.0*WIRE_SIN*AREA)
+ var full_weight=maxf(weight_sum,min_support)
  if weight_sum>0.00001 and full_weight>0.00001:
   for z in range(active.position.y,active.end.y):
    for x in range(active.position.x,active.end.x):

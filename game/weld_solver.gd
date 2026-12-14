@@ -175,7 +175,11 @@ func advance():
   bounds=Rect2i(fine_min_x,fine_min_z,fine_max_x-fine_min_x+1,fine_max_z-fine_min_z+1)
  var volume_in=PI*wire_diameter*wire_diameter*.25*wire_feed*DT if heat_on and elapsed>PREHEAT and filler else 0.0
  var contact=wire_contact_mm().x if volume_in>0.0 else WIRE_ENTRY_MM
- surface.advance(liquid,temp,bounds,torch_x,torch_x+contact,volume_in,heat_on,current,DT)
+ # The descending wire feeds a finite meniscus, not a point at the
+ # advancing edge. Use the centroid halfway from the axis to the
+ # pool-facing edge of its projected cross-section as a source closure.
+ var transfer_x=contact-wire_diameter*.25/Fine.WIRE_SIN
+ surface.advance(liquid,temp,bounds,torch_x,torch_x+transfer_x,volume_in,heat_on,current,DT,wire_diameter*.5)
  deposited+=surface.last_retained;rejected+=surface.last_rejected
  # Energy to raise ambient filler to liquidus and melt it. Charge the
  # effective thermal layer at the actual contact, conserving sink energy.
@@ -186,12 +190,12 @@ func advance():
   var nodes:Array[int]=[]
   var fractions:Array[float]=[]
   var total:float=0.0
-  var wx=clampi(roundi((torch_x+contact)/DX),1,NX-2)
+  var wx=clampi(roundi((torch_x+transfer_x)/DX),1,NX-2)
   var wz=floori(float(NZ)*.5)
   for z in range(maxi(1,wz-2),mini(NZ-2,wz+2)+1):
    for x in range(maxi(1,wx-3),mini(NX-2,wx+3)+1):
     var wi=index(x,z)
-    var px=(float(x)*DX-torch_x-contact)*.592
+    var px=(float(x)*DX-torch_x-transfer_x)*Fine.WIRE_SIN
     var pz=float(z-wz)*DX
     var r2=px*px+pz*pz
     if r2>=2.25 or liquid[wi]<Fine.LIQ:continue
@@ -291,6 +295,10 @@ func validate()->bool:
   print("WELD SHAPE FAIL range=",ext," slope=",slope," wire J=",steady.wire_energy);return false
  var requested:float=steady.deposited+steady.rejected
  var capture:float=steady.deposited/maxf(requested,.000001)
+ var expected:float=PI*steady.wire_diameter*steady.wire_diameter*.25*steady.wire_feed*(steady.elapsed-PREHEAT)
+ print("WELD CONTACT METRICS range=",ext," max slope=",slope," capture=",capture," retained=",steady.deposited," rejected=",steady.rejected," requested=",requested)
+ if absf(requested-expected)>.25:
+  print("WELD SHAPE FAIL feed accounting expected=",expected," requested=",requested);return false
  if capture<.65:
   print("WELD SHAPE FAIL filler capture=",capture," deposited=",steady.deposited," rejected=",steady.rejected);return false
  print("WELD SHAPE PASS range=",ext," max slope=",slope," wire heating J=",steady.wire_energy," capture=",capture)
