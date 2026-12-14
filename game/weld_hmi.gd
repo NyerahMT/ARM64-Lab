@@ -8,9 +8,39 @@ const CHANNELS=[
  ["travel","TRAVEL","IPM",.5,20.0,.1,7.1,Color("#367951")],
  ["feed","FILLER FEED","IPM",0.0,60.0,.5,23.6,Color("#287b80")],
  ["width","OSC WIDTH","mm",0.0,6.0,.1,2.0,Color("#75609b")],
- ["frequency","OSC SPEED","Hz",.1,2.0,.05,.65,Color("#75609b")]
+ ["osc_speed","OSC SPEED","mm/s",.1,20.0,.1,2.6,Color("#75609b")]
 ]
+const MODULES=[
+ ["POWER SUPPLY",["current"]],
+ ["AVC / HEIGHT",["voltage","avc"]],
+ ["TRAVEL AXIS",["travel","length"]],
+ ["FILLER FEED",["feed","filler"]],
+ ["OSCILLATION",["width","osc_speed","left_hold","right_hold","osc"]],
+ ["SEQUENCE",["preheat"]]
+]
+const EXTRA={
+ "preheat":["PREHEAT","s",.2,5.0,.1],
+ "length":["WELD LENGTH","mm",10.0,152.0,1.0],
+ "left_hold":["LEFT HOLD","s",0.0,2.0,.05],
+ "right_hold":["RIGHT HOLD","s",0.0,2.0,.05],
+ "avc":["AVC ENABLE","",0,1,1],
+ "osc":["OSC ENABLE","",0,1,1],
+ "filler":["FILLER ENABLE","",0,1,1]
+}
 var lab
+var module_list:VBoxContainer
+var param_list:VBoxContainer
+var detail_title:Label
+var detail_info:Label
+var profile:Profile
+var edit_rows:Dictionary={}
+var selected_module:int=-1
+var selected_param:String=""
+var monitor_panel:PanelContainer
+var live_details:PanelContainer
+var live_detail_title:Label
+var live_detail_spin:SpinBox
+var live_channel:String=""
 var mode:String="HOME"
 var stage:String="READY"
 var live:Control
@@ -45,6 +75,35 @@ var active_program:String="Bead on plate"
 var shade:SpinBox
 var manual_axis:String="TRAVEL"
 
+class Profile extends Control:
+ var points:PackedVector2Array=PackedVector2Array()
+ var x_label:String=""
+ var y_label:String=""
+ var low:float=0.0
+ var high:float=1.0
+ var duration:float=1.0
+ func update_profile(p:PackedVector2Array,x:String,y:String,lo:float,hi:float,seconds:float):
+  points=p;x_label=x;y_label=y;low=lo;high=hi;duration=seconds;queue_redraw()
+ func _draw():
+  draw_rect(Rect2(Vector2.ZERO,size),Color("#e0e2df"))
+  var area=Rect2(48,20,maxf(10.0,size.x-64),maxf(10.0,size.y-55))
+  var font=ThemeDB.fallback_font
+  for i in range(5):
+   var f=float(i)/4.0
+   var yy=area.position.y+area.size.y*(1.0-f)
+   var xx=area.position.x+area.size.x*f
+   draw_line(Vector2(area.position.x,yy),Vector2(area.end.x,yy),Color("#b7bbb7"),1.0)
+   draw_line(Vector2(xx,area.position.y),Vector2(xx,area.end.y),Color("#b7bbb7"),1.0)
+   draw_string(font,Vector2(4,yy+4),"%.2f"%lerpf(low,high,f),HORIZONTAL_ALIGNMENT_LEFT,-1,11,Color("#363a38"))
+   draw_string(font,Vector2(xx-10,area.end.y+15),"%.1f"%(duration*f),HORIZONTAL_ALIGNMENT_LEFT,-1,11,Color("#363a38"))
+  draw_rect(area,Color("#5e6660"),false,1.0)
+  draw_string(font,Vector2(5,13),y_label,HORIZONTAL_ALIGNMENT_LEFT,-1,11,Color("#363a38"))
+  draw_string(font,Vector2(area.get_center().x-30,size.y-4),x_label,HORIZONTAL_ALIGNMENT_LEFT,-1,11,Color("#363a38"))
+  if points.size()<2:return
+  var path=PackedVector2Array()
+  for p in points:path.append(area.position+Vector2(p.x/maxf(duration,.001)*area.size.x,(1.0-(p.y-low)/maxf(high-low,.001))*area.size.y))
+  draw_polyline(path,Color("#303b36"),2.0,true)
+
 class Trend extends Control:
  var samples:Array[Vector3]=[]
  func add_sample(v:Vector3):
@@ -73,15 +132,16 @@ func initialize(owner_lab,testing:bool=false):
  settings["avc"]=true;settings["osc"]=false;settings["filler"]=true
  settings["preheat"]=Solver.PREHEAT
  settings["length"]=120.0
+ settings["left_hold"]=0.0;settings["right_hold"]=0.0
  if not test_mode:load_programs()
  build_home();build_setup();build_live();build_review()
  lab.solver.heat_on=false;lab.solver.stopped=true;lab.paused=true
  show_page("HOME")
  event_log("Simulator ready. Select a program.")
 
-func style(color:Color,edge:Color=Color("#465564"),padding:float=6.0)->StyleBoxFlat:
+func style(color:Color,edge:Color=Color("#676b6d"),padding:float=3.0)->StyleBoxFlat:
  var s=StyleBoxFlat.new()
- s.bg_color=color;s.border_color=edge;s.set_border_width_all(1);s.set_corner_radius_all(3)
+ s.bg_color=color;s.border_color=edge;s.set_border_width_all(1);s.set_corner_radius_all(0)
  s.content_margin_left=padding;s.content_margin_right=padding;s.content_margin_top=padding;s.content_margin_bottom=padding
  return s
 
@@ -94,31 +154,31 @@ func region(parent:Control,x:float,y:float,w:float,h:float,opaque:bool=true)->Pa
  var p=PanelContainer.new();parent.add_child(p)
  p.anchor_left=x;p.anchor_top=y;p.anchor_right=x+w;p.anchor_bottom=y+h
  p.offset_left=4;p.offset_top=4;p.offset_right=-4;p.offset_bottom=-4
- p.add_theme_stylebox_override("panel",style(Color("#202a35") if opaque else Color("#202a35e8")))
+ p.add_theme_stylebox_override("panel",style(Color("#292d30") if opaque else Color("#292d30ee")))
  return p
 
 func stack(parent:Control)->VBoxContainer:
- var v=VBoxContainer.new();parent.add_child(v);v.add_theme_constant_override("separation",5);return v
+ var v=VBoxContainer.new();parent.add_child(v);v.add_theme_constant_override("separation",3);return v
 
 func row(parent:Control)->HBoxContainer:
- var h=HBoxContainer.new();parent.add_child(h);h.add_theme_constant_override("separation",5);return h
+ var h=HBoxContainer.new();parent.add_child(h);h.add_theme_constant_override("separation",3);return h
 
-func txt(parent:Control,value:String,sz:int=15,color:Color=Color("#e5ebef"))->Label:
+func txt(parent:Control,value:String,sz:int=13,color:Color=Color("#e5ebef"))->Label:
  var l=Label.new();parent.add_child(l);l.text=value;l.add_theme_font_size_override("font_size",sz);l.add_theme_color_override("font_color",color)
  l.mouse_filter=Control.MOUSE_FILTER_IGNORE
  return l
 
-func key(parent:Control,value:String,action:Callable,color:Color=Color("#35434f"),height:float=33.0)->Button:
+func key(parent:Control,value:String,action:Callable,color:Color=Color("#44484a"),height:float=27.0)->Button:
  var b=Button.new();parent.add_child(b);b.text=value;b.custom_minimum_size.y=height;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL
- b.focus_mode=Control.FOCUS_NONE;b.add_theme_font_size_override("font_size",15)
+ b.focus_mode=Control.FOCUS_NONE;b.add_theme_font_size_override("font_size",12)
  b.add_theme_stylebox_override("normal",style(color));b.add_theme_stylebox_override("hover",style(color.lightened(.12)))
- b.add_theme_stylebox_override("pressed",style(color.darkened(.18),Color("#e9bb65")))
- b.add_theme_stylebox_override("disabled",style(Color("#28313a")))
+ b.add_theme_stylebox_override("pressed",style(color.darkened(.18),Color("#d5d7d6")))
+ b.add_theme_stylebox_override("disabled",style(Color("#303234")))
  b.pressed.connect(action)
  return b
 
 func background(p:Control):
- var bg=ColorRect.new();p.add_child(bg);bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);bg.color=Color("#131b24")
+ var bg=ColorRect.new();p.add_child(bg);bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);bg.color=Color("#1c1f21")
 
 func header(p:Control,title:String)->HBoxContainer:
  var h=row(region(p,0,0,1,.105))
@@ -129,22 +189,81 @@ func header(p:Control,title:String)->HBoxContainer:
 func build_home():
  home=page();background(home);header(home,"WELDING SIMULATOR")
  var v=stack(region(home,.12,.18,.76,.69))
- txt(v,"MECHANIZED GTAW",28,Color("#e5bb68"))
+ txt(v,"MECHANIZED GTAW",28,Color("#c8cbca"))
  txt(v,"Select an operating mode. The arc remains off until START.",17)
  var r=row(v)
- key(r,"NEW WELD",func():open_setup(),Color("#35664b"),72)
- key(r,"PROGRAMS",func():open_setup(),Color("#365e83"),72)
+ key(r,"NEW WELD",func():open_setup(),Color("#44484a"),72)
+ key(r,"PROGRAMS",func():open_setup(),Color("#44484a"),72)
  r=row(v)
- key(r,"MANUAL CONTROL",func():enter_manual(),Color("#35434f"),72)
- key(r,"LAST RESULT",func():show_review(),Color("#35434f"),72)
+ key(r,"MANUAL CONTROL",func():enter_manual(),Color("#44484a"),72)
+ key(r,"LAST RESULT",func():show_review(),Color("#44484a"),72)
  txt(v,"304L stainless  •  Bead on plate  •  0.035 in filler",17)
  txt(v,"Program setup, live control and review use the same physical simulation.",14,Color("#a5b6c6"))
 
 func number(parent:Control,minimum:float,maximum:float,step:float,value:float)->SpinBox:
  var s=SpinBox.new();parent.add_child(s);s.min_value=minimum;s.max_value=maximum;s.step=step;s.value=value
- s.custom_minimum_size=Vector2(90,32);s.size_flags_horizontal=Control.SIZE_EXPAND_FILL
- s.get_line_edit().add_theme_font_size_override("font_size",16)
+ s.custom_minimum_size=Vector2(70,24);s.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ s.get_line_edit().add_theme_font_size_override("font_size",13)
  return s
+
+func spec(k:String)->Array:
+ for c in CHANNELS:
+  if c[0]==k:return [c[1],c[2],c[3],c[4],c[5]]
+ return EXTRA[k]
+
+func editor_value(k:String)->float:
+ if editor[k] is SpinBox:return editor[k].value
+ return 1.0 if editor[k].button_pressed else 0.0
+
+func refresh_profile():
+ if selected_param.is_empty() or not is_instance_valid(profile):return
+ var k=selected_param
+ var config=spec(k)
+ var duration=maxf(.1,editor_value("preheat")+editor_value("length")/maxf(.001,editor_value("travel")*25.4/60.0))
+ var pre=editor_value("preheat")
+ var value=editor_value(k)
+ var lo:float=0.0
+ var hi:float=maxf(1.0,value*1.2)
+ var points=PackedVector2Array()
+ if selected_module==4:
+  var width=editor_value("width");var speed=editor_value("osc_speed")
+  var left=editor_value("left_hold");var right=editor_value("right_hold")
+  duration=Solver.oscillation_period(width,speed,left,right)*2.0
+  lo=-maxf(.5,width*.6);hi=-lo
+  for i in range(241):
+   var t=duration*float(i)/240.0
+   points.append(Vector2(t,Solver.oscillation_position(t,width,speed,left,right) if editor_value("osc")>0.0 else 0.0))
+  profile.update_profile(points,"Time (s)","Cross position (mm)",lo,hi,duration)
+  detail_info.text="Full cycle %.2f s   |   Traverse %.2f s   |   L %.2f s / R %.2f s"%[duration*.5,width/maxf(.01,speed),left,right]
+  return
+ if k=="length":
+  hi=maxf(1.0,value*1.1)
+  points=PackedVector2Array([Vector2(0,0),Vector2(pre,0),Vector2(duration,value)])
+ elif k=="preheat":
+  hi=1.1
+  points=PackedVector2Array([Vector2(0,1),Vector2(pre,1),Vector2(pre,0),Vector2(duration,0)])
+ elif k in ["travel","feed","filler"]:
+  points=PackedVector2Array([Vector2(0,0),Vector2(pre,0),Vector2(pre,value),Vector2(duration,value),Vector2(duration,0)])
+ else:
+  points=PackedVector2Array([Vector2(0,value),Vector2(duration,value),Vector2(duration,0)])
+ profile.update_profile(points,"Time (s)",str(config[0])+" "+str(config[1]),lo,hi,duration)
+ detail_info.text="Program command profile   |   Total %.1f s   |   Preheat %.1f s"%[duration,pre]
+
+func choose_module(index:int):
+ selected_module=index;selected_param=""
+ for n in param_list.get_children():param_list.remove_child(n);n.queue_free()
+ for k in MODULES[index][1]:
+  var channel:String=k
+  var config=spec(channel)
+  key(param_list,str(config[0]),func():choose_parameter(channel))
+ choose_parameter(MODULES[index][1][0])
+
+func choose_parameter(channel:String):
+ selected_param=channel
+ for k in edit_rows:edit_rows[k].visible=k==channel
+ var config=spec(channel)
+ detail_title.text=MODULES[selected_module][0]+" / "+str(config[0])
+ refresh_profile()
 
 func build_setup():
  setup=page();background(setup)
@@ -157,62 +276,79 @@ func build_setup():
  program_picker=OptionButton.new();r.add_child(program_picker);program_picker.custom_minimum_size.x=190
  program_picker.item_selected.connect(func(i:int):select_program(i))
  key(r,"SAVE",func():save_program())
- var grid=GridContainer.new();v.add_child(grid);grid.columns=3;grid.add_theme_constant_override("h_separation",8)
- for c in CHANNELS:
-  var panel=PanelContainer.new();grid.add_child(panel);panel.size_flags_horizontal=Control.SIZE_EXPAND_FILL
-  panel.add_theme_stylebox_override("panel",style(Color("#283644"),c[7]))
-  var cell=stack(panel);txt(cell,c[1]+"   "+c[2],14,c[7].lightened(.45))
-  editor[c[0]]=number(cell,c[3],c[4],c[5],settings[c[0]])
- r=row(v)
- txt(r,"Preheat (s)",15);editor["preheat"]=number(r,.2,5.0,.1,settings["preheat"])
- txt(r,"Length (mm)",15);editor["length"]=number(r,10.0,152.0,1.0,settings["length"])
- r=row(v)
- for item in [["avc","AVC"],["osc","Oscillation"],["filler","Filler"]]:
-  var check=CheckButton.new();r.add_child(check);check.text=item[1];check.button_pressed=settings[item[0]];editor[item[0]]=check
+ var body=row(v);body.size_flags_vertical=Control.SIZE_EXPAND_FILL
+ var mp=PanelContainer.new();body.add_child(mp);mp.custom_minimum_size.x=170;mp.add_theme_stylebox_override("panel",style(Color("#34383a")))
+ module_list=stack(mp);txt(module_list,"MODULES",13)
+ for idx in range(MODULES.size()):
+  var module_index:int=idx
+  key(module_list,MODULES[idx][0],func():choose_module(module_index))
+ var pp=PanelContainer.new();body.add_child(pp);pp.custom_minimum_size.x=155;pp.add_theme_stylebox_override("panel",style(Color("#34383a")))
+ param_list=stack(pp)
+ var dp=PanelContainer.new();body.add_child(dp);dp.size_flags_horizontal=Control.SIZE_EXPAND_FILL;dp.add_theme_stylebox_override("panel",style(Color("#34383a")))
+ var detail=stack(dp);detail_title=txt(detail,"PARAMETER PROFILE",15)
+ profile=Profile.new();detail.add_child(profile);profile.custom_minimum_size.y=145;profile.size_flags_vertical=Control.SIZE_EXPAND_FILL
+ detail_info=txt(detail,"",12)
+ for m in MODULES:
+  for k in m[1]:
+   var config=spec(k)
+   var line=row(detail);edit_rows[k]=line
+   txt(line,str(config[0])+"   "+str(config[1]),14)
+   if k in ["avc","osc","filler"]:
+    var check=CheckButton.new();line.add_child(check);check.text="Enabled";check.button_pressed=settings[k];editor[k]=check
+    check.toggled.connect(func(_on:bool):refresh_profile())
+   else:
+    var spin=number(line,config[2],config[3],config[4],settings[k]);editor[k]=spin
+    spin.value_changed.connect(func(_v:float):refresh_profile())
+   line.visible=false
+ choose_module(4)
  setup_notice=txt(v,"0.035 in (0.889 mm) filler • units shown explicitly",14,Color("#afc1d0"))
  r=row(v)
- key(r,"LOAD TO CONTROLLER",func():arm_program(),Color("#35664b"),42)
+ key(r,"LOAD TO CONTROLLER",func():arm_program(),Color("#44484a"),42)
  key(r,"CANCEL",func():go_home())
  refresh_program_picker()
 
 func build_live():
  live=page()
- var top=stack(region(live,0,0,1,.205))
+ var top=stack(region(live,0,0,1,.15))
  var h=row(top)
- txt(h,"SELF MADE  /  OPERATOR",19,Color("#e5bb68"))
+ txt(h,"SELF MADE  /  OPERATOR",19,Color("#c8cbca"))
  machine_state=txt(h,"READY",19,Color("#d9e5ef"));machine_state.size_flags_horizontal=Control.SIZE_EXPAND_FILL
- key(h,"HOME",func():go_home(),Color("#35434f"),28)
- key(h,"SETUP",func():open_setup(),Color("#35434f"),28)
+ key(h,"HOME",func():go_home(),Color("#44484a"),28)
+ key(h,"PROGRAM",func():open_setup(),Color("#44484a"),24)
+ key(h,"METERS",func():monitor_panel.visible=not monitor_panel.visible,Color("#44484a"),24)
  var strip=row(top)
  for c in CHANNELS:
   var p=PanelContainer.new();strip.add_child(p);p.size_flags_horizontal=Control.SIZE_EXPAND_FILL
-  p.add_theme_stylebox_override("panel",style(c[7],c[7].lightened(.25),4))
+  p.add_theme_stylebox_override("panel",style(Color("#34383a"),Color("#777b7d"),2))
   var v=stack(p);v.add_theme_constant_override("separation",1)
-  txt(v,c[1]+"  "+c[2],12)
-  meters[c[0]]=txt(v,"Actual —",15)
-  var spin=number(v,c[3],c[4],c[5],settings[c[0]])
-  overrides[c[0]]=spin
   var channel:String=c[0]
-  spin.value_changed.connect(func(value:float):set_parameter(channel,value))
- var left=stack(region(live,0,.21,.205,.61))
- txt(left,"WELD SEQUENCE",14,Color("#e5bb68"))
+  key(v,c[1]+" "+c[2],func():open_override(channel),Color("#44484a"),20)
+  meters[c[0]]=txt(v,"—",12)
+  # Keep actual setpoint editors in a single on-demand panel.
+  overrides[c[0]]=number(v,c[3],c[4],c[5],settings[c[0]])
+  overrides[c[0]].visible=false
+  overrides[c[0]].value_changed.connect(func(value:float):set_parameter(channel,value))
+ var left=stack(region(live,0,.155,.15,.74))
+ txt(left,"WELD SEQUENCE",14,Color("#c8cbca"))
  var r=row(left)
- start_button=key(r,"START",func():start_run(),Color("#277144"),42)
- stop_button=key(r,"STOP",func():stop_run(),Color("#983b3e"),42)
- estop_button=key(left,"E-STOP",func():toggle_emergency(),Color("#9c4431"),35)
+ start_button=key(r,"START",func():start_run(),Color("#31583e"),32)
+ stop_button=key(r,"STOP",func():stop_run(),Color("#743538"),32)
+ estop_button=key(left,"E-STOP",func():toggle_emergency(),Color("#743538"),29)
  hold_button=key(left,"TRAVEL HOLD",func():toggle_hold())
  avc_button=key(left,"AVC",func():toggle_avc())
  osc_button=key(left,"OSCILLATION",func():toggle_osc())
  filler_button=key(left,"FILLER",func():toggle_filler())
- txt(left,"MANUAL AXIS",14,Color("#e5bb68"))
+ txt(left,"MANUAL AXIS",14,Color("#c8cbca"))
  var selector=OptionButton.new();left.add_child(selector)
  for item in ["TRAVEL","TORCH Z","FILLER X","FILLER Z"]:selector.add_item(item)
  selector.item_selected.connect(func(i:int):manual_axis=selector.get_item_text(i))
  r=row(left)
  key(r,"− JOG",func():jog_axis(-1))
  key(r,"+ JOG",func():jog_axis(1))
- var right=stack(region(live,.795,.21,.205,.61))
- txt(right,"PROCESS MONITOR",14,Color("#e5bb68"))
+ monitor_panel=region(live,.805,.155,.195,.74)
+ var right=stack(monitor_panel)
+ monitor_panel.visible=false
+ txt(right,"PROCESS MONITOR",14,Color("#c8cbca"))
  readout=txt(right,"",14);readout.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
  txt(right,"TREND  A / V / IPM",13)
  graph=Trend.new();right.add_child(graph);graph.custom_minimum_size.y=70;graph.size_flags_vertical=Control.SIZE_EXPAND_FILL
@@ -221,25 +357,45 @@ func build_live():
  key(r,"THERMAL",func():toggle_thermal())
  r=row(right);txt(r,"SHADE",13);shade=number(r,0,6,1,0)
  shade.value_changed.connect(func(v:float):lab.shade_level=int(v))
- var bottom=stack(region(live,0,.825,1,.175))
+ var bottom=stack(region(live,0,.90,1,.10))
  r=row(bottom)
- txt(r,"EVENT LOG",13,Color("#e5bb68"))
- key(r,"RESET VIEW",func():lab.reset_camera(),Color("#35434f"),26)
- key(r,"SOUND",func():lab.audio_muted=not lab.audio_muted,Color("#35434f"),26)
- key(r,"REVIEW",func():show_review(),Color("#35434f"),26)
- log_view=txt(bottom,"",13,Color("#b9c9d7"))
+ txt(r,"EVENT LOG",13,Color("#c8cbca"))
+ key(r,"RESET VIEW",func():lab.reset_camera(),Color("#44484a"),26)
+ key(r,"SOUND",func():lab.audio_muted=not lab.audio_muted,Color("#44484a"),26)
+ key(r,"REVIEW",func():show_review(),Color("#44484a"),26)
+ log_view=txt(bottom,"",11,Color("#b9c9d7"))
+ live_details=region(live,.68,.155,.32,.22)
+ var detail=stack(live_details)
+ var dh=row(detail)
+ live_detail_title=txt(dh,"OVERRIDE",14);live_detail_title.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ key(dh,"CLOSE",func():live_details.visible=false)
+ live_detail_spin=number(detail,0,250,.1,0)
+ live_detail_spin.value_changed.connect(func(value:float):
+  if live_channel.is_empty():return
+  overrides[live_channel].set_value_no_signal(value)
+  set_parameter(live_channel,value))
+ live_details.visible=false
+
+func open_override(channel:String):
+ live_channel=""
+ var c=spec(channel)
+ live_detail_title.text=str(c[0])+"  ("+str(c[1])+")"
+ live_detail_spin.min_value=c[2];live_detail_spin.max_value=c[3];live_detail_spin.step=c[4]
+ live_detail_spin.set_value_no_signal(settings[channel])
+ live_channel=channel
+ live_details.visible=true
 
 func build_review():
  review=page();background(review)
  var h=header(review,"WELD REVIEW")
  key(h,"HOME",func():go_home())
  var v=stack(region(review,.16,.16,.68,.70))
- txt(v,"LAST SIMULATION RESULT",24,Color("#e5bb68"))
+ txt(v,"LAST SIMULATION RESULT",24,Color("#c8cbca"))
  review_text=txt(v,"No result yet.",19)
  review_text.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
- key(v,"INSPECT PLATE",func():show_page("LIVE"),Color("#365e83"),44)
- key(v,"EDIT PROGRAM",func():open_setup(),Color("#35434f"),44)
- key(v,"NEW RUN",func():arm_program(),Color("#35664b"),44)
+ key(v,"INSPECT PLATE",func():show_page("LIVE"),Color("#44484a"),44)
+ key(v,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),44)
+ key(v,"NEW RUN",func():arm_program(),Color("#44484a"),44)
 
 func show_page(next:String):
  mode=next
@@ -250,7 +406,7 @@ func event_log(message:String):
  if log_lines.size()>40:log_lines.pop_front()
  if is_instance_valid(log_view):
   var lines=PackedStringArray()
-  for i in range(maxi(0,log_lines.size()-3),log_lines.size()):lines.append(log_lines[i])
+  for i in range(maxi(0,log_lines.size()-1),log_lines.size()):lines.append(log_lines[i])
   log_view.text="\n".join(lines)
 
 func halt():
@@ -270,6 +426,7 @@ func open_setup():
   if editor[k] is SpinBox:editor[k].set_value_no_signal(settings[k])
   else:editor[k].set_pressed_no_signal(settings[k])
  program_name.text=active_program
+ choose_module(4)
  show_page("SETUP")
 
 func read_editor():
@@ -286,6 +443,7 @@ func apply_program():
   overrides[k].set_value_no_signal(settings[k])
  lab.solver.preheat_seconds=settings["preheat"];lab.solver.program_end=Solver.START+settings["length"]
  lab.solver.avc_enabled=settings["avc"];lab.solver.weave_enabled=settings["osc"];lab.solver.filler=settings["filler"]
+ lab.solver.weave_left_hold=settings["left_hold"];lab.solver.weave_right_hold=settings["right_hold"]
 
 func arm_program():
  if mode=="SETUP":read_editor()
@@ -356,7 +514,7 @@ func set_parameter(channel:String,value:float):
   "travel":s.set_speed_ipm(value)
   "feed":s.wire_feed=value*25.4/60.0
   "width":s.weave_width=value
-  "frequency":s.weave_frequency=value
+  "osc_speed":s.weave_speed=value
 
 func cycle_view():
  if not lab.overhead and not lab.overview:lab.overhead=true
@@ -386,7 +544,7 @@ func tick(dt:float):
  meters["travel"].text="Actual %.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.elapsed>s.preheat_seconds else 0.0)
  meters["feed"].text="Actual %.1f"%(s.wire_actual_feed*60.0/25.4)
  meters["width"].text="Set %.1f"%s.weave_width
- meters["frequency"].text="Set %.2f"%s.weave_frequency
+ meters["osc_speed"].text="Set %.1f"%s.weave_speed
  avc_button.text="AVC: "+("ON" if s.avc_enabled else "OFF")
  osc_button.text="OSC: "+("ON" if s.weave_enabled else "OFF")
  filler_button.text="FILLER: "+("ON" if s.filler else "OFF")
@@ -418,11 +576,13 @@ func select_program(i:int):
  if not values is Dictionary:return
  for c in CHANNELS:
   if values.has(c[0]) and (values[c[0]] is float or values[c[0]] is int):editor[c[0]].value=clampf(float(values[c[0]]),c[3],c[4])
- for k in ["preheat","length"]:
+ if not values.has("osc_speed") and values.has("frequency"):
+  editor["osc_speed"].value=2.0*editor["width"].value*float(values["frequency"])
+ for k in ["preheat","length","left_hold","right_hold"]:
   if values.has(k) and (values[k] is float or values[k] is int):editor[k].value=float(values[k])
  for k in ["avc","osc","filler"]:
   if values.has(k) and values[k] is bool:editor[k].button_pressed=values[k]
- program_name.text=name_;setup_notice.text="Loaded "+name_
+ program_name.text=name_;setup_notice.text="Loaded "+name_;refresh_profile()
 
 func save_program():
  read_editor();saved[active_program]=settings.duplicate(true)
@@ -437,10 +597,18 @@ func validate_controls()->bool:
  open_setup()
  editor["current"].value=145.0;editor["voltage"].value=13.0;editor["travel"].value=6.0;editor["feed"].value=18.0
  editor["length"].value=50.0;editor["preheat"].value=.8
+ choose_module(4);choose_parameter("left_hold")
+ editor["width"].value=4.0;editor["osc_speed"].value=5.0
+ editor["left_hold"].value=.3;editor["right_hold"].value=.5;editor["osc"].button_pressed=true
+ refresh_profile()
+ if selected_param!="left_hold" or absf(profile.duration-4.8)>.001:return false
+ if absf(Solver.oscillation_position(.4,4.0,5.0,.3,.5)-2.0)>.001 or absf(Solver.oscillation_position(.8,4.0,5.0,.3,.5)-2.0)>.001:return false
  program_name.text="Regression";save_program();editor["current"].value=90.0;select_program(1)
  if editor["current"].value!=145.0:return false
  arm_program()
  if stage!="READY" or lab.solver.heat_on or absf(lab.solver.current-145.0)>.001 or absf(lab.solver.wire_feed-7.62)>.001:return false
+ if absf(lab.solver.weave_speed-5.0)>.001 or absf(lab.solver.weave_left_hold-.3)>.001 or absf(lab.solver.weave_right_hold-.5)>.001:return false
+ print("WELD PROFILE PASS module navigation, shared oscillator graph, dwell and program persistence")
  start_run()
  if stage!="PREHEAT" or not lab.solver.heat_on or absf(lab.solver.preheat_seconds-.8)>.001:return false
  set_parameter("current",155.0)

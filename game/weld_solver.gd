@@ -61,6 +61,9 @@ var weave_enabled:bool=false
 var weave_phase:float=0.0
 var weave_width:float=2.0
 var weave_frequency:float=.65
+var weave_speed:float=0.0 # mm/s; zero selects legacy frequency-derived traverse speed
+var weave_left_hold:float=0.0
+var weave_right_hold:float=0.0
 var wire_length:float=WIRE_NOMINAL_LENGTH
 var wire_commanded:float=0.0
 var wire_blocked:float=0.0
@@ -288,6 +291,21 @@ func advance_wire(commanded:float)->float:
  rod_state="TRANSFER" if wet else "STUB"
  if not wet:return 0.0
  return minf(commanded,blocked_length*wire_area())
+# Piecewise linear oscillator; both graph and motion use these functions.
+# Dwell is time at the physical end of each traverse, not an extra pause in travel.
+static func oscillation_period(width:float,speed:float,left_hold:float,right_hold:float)->float:
+ return maxf(.001,2.0*width/maxf(speed,.01)+left_hold+right_hold)
+static func oscillation_position(seconds:float,width:float,speed:float,left_hold:float,right_hold:float)->float:
+ if width<=.0001:return 0.0
+ var traverse=width/maxf(speed,.01)
+ var t=fposmod(seconds+left_hold+traverse*.5,oscillation_period(width,speed,left_hold,right_hold))
+ if t<left_hold:return -width*.5
+ t-=left_hold
+ if t<traverse:return -width*.5+width*t/traverse
+ t-=traverse
+ if t<right_hold:return width*.5
+ t-=right_hold
+ return width*.5-width*t/traverse
 func advance():
  elapsed+=DT
  if stopped:heat_on=false
@@ -298,8 +316,13 @@ func advance():
   torch_x=minf(program_end,torch_x+travel*DT)
   if torch_x>=program_end:heat_on=false
  if weave_enabled and heat_on and elapsed>preheat_seconds and not travel_hold:
-  weave_phase=fposmod(weave_phase+TAU*weave_frequency*DT,TAU)
-  torch_z=sin(weave_phase)*weave_width*.5
+  if weave_speed<=0.0 and weave_left_hold<=0.0 and weave_right_hold<=0.0:
+   weave_phase=fposmod(weave_phase+TAU*weave_frequency*DT,TAU)
+   torch_z=sin(weave_phase)*weave_width*.5
+  else:
+   var sweep=weave_speed if weave_speed>0.0 else maxf(.01,2.0*weave_width*weave_frequency)
+   weave_phase=fposmod(weave_phase+DT,oscillation_period(weave_width,sweep,weave_left_hold,weave_right_hold))
+   torch_z=oscillation_position(weave_phase,weave_width,sweep,weave_left_hold,weave_right_hold)
  elif not weave_enabled:
   torch_z=move_toward(torch_z,0.0,DT*3.0)
  update_avc(DT)
