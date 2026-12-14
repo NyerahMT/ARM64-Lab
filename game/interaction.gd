@@ -7,9 +7,12 @@ var player:CharacterBody3D
 var tool:Node3D
 var tool_area:Area3D
 var carrying=false
+var home:Transform3D
+var home_parent:Node3D
 var areas:Array[Area3D]=[]
 func setup(c:Camera3D,p:CharacterBody3D,t:Node3D):
  camera=c;player=p;tool=t
+ if tool!=null:home=tool.global_transform;home_parent=tool.get_parent()
 func register(id:String,parent:Node3D,offset:Vector3,size:Vector3):
  if parent==null:return
  var area=Area3D.new();area.name="Interact_"+id;area.collision_layer=2;area.collision_mask=0;area.monitoring=false;area.monitorable=false
@@ -32,7 +35,7 @@ func pickup()->bool:
  if carrying or not is_instance_valid(tool):return false
  carrying=true
  tool.reparent(camera,false)
- tool.position=Vector3(.23,-.23,-.60);tool.rotation=Vector3(-.25,.3,-.4)
+ tool.position=Vector3(.21,-.17,-.43);tool.rotation=Vector3(-.52,-.35,.42)
  tool_area.set_deferred("collision_layer",0)
  return true
 func placement()->Dictionary:
@@ -50,13 +53,21 @@ func place()->bool:
  tool.global_position=hit.position+Vector3.UP*.012;tool.global_rotation=Vector3(0,camera.global_rotation.y,0)
  carrying=false;tool_area.set_deferred("collision_layer",2)
  return true
+func restore_home():
+ if not carrying:return
+ tool.reparent(home_parent,true);tool.global_transform=home
+ carrying=false;tool_area.set_deferred("collision_layer",2)
 func validate()->bool:
  if areas.size()!=4 or tool==null or tool_area==null:return false
- var home=tool.global_transform
+ var dimensions:Vector3=tool.get_meta("size")
+ if absf(dimensions.x-.2286)>.001 or dimensions.y>dimensions.x*.35 or dimensions.z>dimensions.x*.65:
+  print("TOOL SCALE FAIL ",dimensions);return false
+ var original=tool.global_transform
  if not pickup() or not carrying or tool.get_parent()!=camera:return false
  # Restore the tool without a camera-dependent placement ray in the fixture.
- tool.reparent(get_parent(),true);tool.global_transform=home
- carrying=false;tool_area.set_deferred("collision_layer",2)
+ restore_home()
+ if tool.global_position.distance_to(original.origin)>.001:return false
+ print("TOOL SCALE PASS length=",dimensions.x," m; 9-inch ratchet")
  # Actual target and occlusion ray: a point in front of the light switch.
  var target:Area3D=areas[1];var center=target.global_position
  var hit=query(center+Vector3(0,0,.65),center-Vector3(0,0,.03),3,true)

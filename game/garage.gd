@@ -12,7 +12,8 @@ var audio: Node3D
 var wrench: Node3D
 var wrench_home: Vector3
 var door_panels:Array[Node3D]=[]
-var door_body:StaticBody3D
+const Door=preload("res://sectional_door.gd")
+var door_track:Node3D
 var door_fraction=1.0
 var door_target=1.0
 var lights_on=true
@@ -206,15 +207,10 @@ func architecture():
  for sign_ in [-1,1]:
   box_part("Door pier",Vector3(sign_*(W+opening)/4,H/2,D/2),Vector3((W-opening)/2,H,.18),wall,true)
   box_part("Door jamb",Vector3(sign_*opening/2,1.13,D/2-.12),Vector3(.09,2.26,.13),trim,true)
-  box_part("Door track",Vector3(sign_*(opening/2+.06),H-.14,D/2-1.20),Vector3(.05,.07,2.35),steel)
+  # Sectional track geometry is built from the same path as the door.
  box_part("Door header",Vector3(0,(H+2.25)/2,D/2),Vector3(opening,H-2.25,.18),wall,true)
- # Five moving sectional panels; collision is enabled only once closed.
- for i in range(5):
-  var panel=box_part("Sectional panel",Vector3.ZERO,Vector3(opening,.44,.065),trim)
-  door_panels.append(panel)
-  var seam=MeshInstance3D.new();var seam_mesh=BoxMesh.new();seam_mesh.size=Vector3(opening-.08,.018,.012);seam.mesh=seam_mesh;seam.material_override=dark;panel.add_child(seam);seam.position=Vector3(0,-.205,.039)
- door_body=StaticBody3D.new();door_body.name="ClosedDoorCollision";add_child(door_body);door_body.position=Vector3(0,1.10,D/2-.14)
- var door_col=CollisionShape3D.new();var door_shape=BoxShape3D.new();door_shape.size=Vector3(opening,2.20,.09);door_col.shape=door_shape;door_col.disabled=true;door_body.add_child(door_col)
+ door_track=Door.new();add_child(door_track)
+ door_track.build(opening,H,D/2,trim,dark,steel)
  pose_door(1.0)
  for x in [-W/2+.09,W/2-.09]:
   box_part("Base trim",Vector3(x,.055,0),Vector3(.045,.11,D-.16),trim)
@@ -353,7 +349,7 @@ func mesh_bounds(node: Node3D,root: Node3D)->AABB:
   if first:combined=b;first=false
   else:combined=combined.merge(b)
  return combined
-func imported_prop(slug: String,p: Vector3,height: float,angle: float,solid: bool) -> Node3D:
+func imported_prop(slug: String,p: Vector3,height: float,angle: float,solid: bool,length_based:bool=false) -> Node3D:
  var path="res://assets/generated/"+slug+"/model.gltf"
  if not ResourceLoader.exists(path):
   error_count+=1;push_error("Missing model "+slug);return null
@@ -364,8 +360,22 @@ func imported_prop(slug: String,p: Vector3,height: float,angle: float,solid: boo
  stylize_import(model,false)
  var b=mesh_bounds(model,pivot)
  if b.size.y<.00001:error_count+=1;push_error("Invalid bounds "+slug);return null
- var scale_factor=height/b.size.y
+ # Long tools are oriented flat before scaling: longest axis X, thinnest Y.
+ if length_based:
+  var axes=[Vector3.RIGHT,Vector3.UP,Vector3.BACK]
+  var dims=[b.size.x,b.size.y,b.size.z]
+  var longest=0;var thinnest=0
+  for k in range(1,3):
+   if dims[k]>dims[longest]:longest=k
+   if dims[k]<dims[thinnest]:thinnest=k
+  if longest==thinnest:thinnest=(longest+1)%3
+  var x:Vector3=axes[longest];var y:Vector3=axes[thinnest]
+  var rot=Basis(x,y,x.cross(y)).transposed()
+  model.transform=Transform3D(rot,Vector3.ZERO)*model.transform
+  b=mesh_bounds(model,pivot)
+ var scale_factor=height/(b.size.x if length_based else b.size.y)
  model.scale*=scale_factor
+ model.position*=scale_factor
  model.position-=Vector3(b.get_center().x,b.position.y,b.get_center().z)*scale_factor
  pivot.position=p;pivot.rotation.y=deg_to_rad(angle)
  if solid:
@@ -373,7 +383,7 @@ func imported_prop(slug: String,p: Vector3,height: float,angle: float,solid: boo
   var sh=BoxShape3D.new();sh.size=b.size*scale_factor;col.shape=sh;col.position.y=height/2
  imported+=1
  pivot.set_meta("size",b.size*scale_factor)
- print("IMPORTED ",slug," dimensions ",U.length_label(b.size.x*scale_factor)," x ",U.length_label(height))
+ print("IMPORTED ",slug," dimensions ",b.size*scale_factor," meters")
  return pivot
 func props():
  var bench=imported_prop("painted_wooden_table",Vector3(-1.65,0,-D/2+.80),U.inch(36),0,true)
@@ -383,7 +393,7 @@ func props():
  var span=minf(size.x*.29,.76)
  imported_prop("bench_vice_01",bench.position+Vector3(-span,top,.08),U.inch(7.5),0,true)
  imported_prop("metal_tool_chest",bench.position+Vector3(span,top,-.08),U.inch(24),0,true)
- wrench=imported_prop("ratchet_wrench",bench.position+Vector3(0,top,.17),U.inch(1.0),20,false)
+ wrench=imported_prop("ratchet_wrench",bench.position+Vector3(0,top,.17),U.inch(9.0),20,false,true)
  if wrench!=null:wrench_home=wrench.position
  imported_prop("tool_cart",Vector3(2.65,0,1.8),U.inch(35),-90,true)
  imported_prop("steel_frame_shelves_02",Vector3(-W/2+.50,0,.60),U.inch(76),90,true)
@@ -462,26 +472,18 @@ func look(delta: Vector2):
 func is_inside()->bool:
  return is_instance_valid(player) and absf(player.position.x)<W/2 and absf(player.position.z)<D/2
 func pose_door(amount:float):
- # Section centers travel up the jamb, then back along the ceiling.
- for k in range(door_panels.size()):
-  var panel=door_panels[k]
-  var closed_y=.22+k*.44
-  var open_z=D/2-.28-(4-k)*.44
-  panel.position=Vector3(0,lerpf(closed_y,H-.24,amount),lerpf(D/2-.14,open_z,amount))
-  panel.rotation.x=-PI*.5*amount
+ door_track.pose(amount)
 func update_door(dt:float):
  if not is_instance_valid(player):return
- # Never close on a player in the opening.
- if door_target<.5 and absf(player.position.z-D/2)<.60 and absf(player.position.x)<U.ft(8)+.35:
+ # Door moves through the opening and overhead; reverse if the player
+ # enters its closing sweep. Each panel has its own moving collision.
+ if door_target<.5 and absf(player.position.z-D/2)<.80 and absf(player.position.x)<U.ft(8)+.35:
   door_target=1.0
  if is_equal_approx(door_fraction,door_target):return
  door_fraction=move_toward(door_fraction,door_target,dt/2.3)
  pose_door(door_fraction)
- var shape=door_body.get_child(0) as CollisionShape3D
- shape.set_deferred("disabled",door_fraction>.001)
 func toggle_door():
  door_target=0.0 if door_target>.5 else 1.0
- if door_target>.5:(door_body.get_child(0) as CollisionShape3D).set_deferred("disabled",true)
  audio.effect("door",Vector3(0,1.5,D/2))
 func toggle_lights():
  lights_on=not lights_on
@@ -494,7 +496,9 @@ func make_interactions():
  interaction.register("lathe",machine,Vector3(0,1.05,.47),Vector3(2.25,1.14,.23))
  interaction.register("lights",self,Vector3(2.85,1.20,-D/2+.24),Vector3(.32,.40,.20))
  interaction.register("door",self,Vector3(U.ft(8)+.14,1.27,D/2-.22),Vector3(.26,.42,.31))
- interaction.register("wrench",wrench,Vector3(0,.045,0),Vector3(.23,.13,.23))
+ if wrench!=null:
+  var tool_size:Vector3=wrench.get_meta("size")
+  interaction.register("wrench",wrench,Vector3(0,tool_size.y/2,0),tool_size+Vector3(.06,.08,.06))
  # A distinct wall-mounted garage-door control.
  var button_mat=paint(Color("#343c41"))
  box_part("Garage door control",Vector3(U.ft(8)+.14,1.27,D/2-.14),Vector3(.105,.18,.035),button_mat)
@@ -544,6 +548,8 @@ func world_smoke():
  # Let Jolt register collision objects; verify the actual step controller.
  await get_tree().physics_frame
  await get_tree().physics_frame
+ if not door_track.validate():
+  push_error("WORLD REGRESSION FAIL: sectional door geometry");get_tree().quit(1);return
  if not interaction.validate() or not audio.validate():
   push_error("WORLD REGRESSION FAIL: interaction or audio");get_tree().quit(1);return
  if not machine.validate():
@@ -607,12 +613,16 @@ func capture(folder: String):
   push_error("WORLD REGRESSION FAIL: rendered grass");get_tree().quit(1);return
  for mode in [false,true]:
   set_night(mode)
-  for shot in [0,1,2,3,4,5,6,7,8,9]:
-   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0),Vector3(1.9,.10,-.35),Vector3(1.9,.10,-.35),Vector3(6.5,.02,11.8),Vector3(8.0,.02,1.0)]
-   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4),Vector3(1.5,1.18,-2.67),Vector3(1.5,1.18,-2.67),Vector3(0,.25,19.0),Vector3(9.0,.4,-5.0)]
+  for shot in [0,1,2,3,4,5,6,7,8,9,10,11,12,13]:
+   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0),Vector3(1.9,.10,-.35),Vector3(1.9,.10,-.35),Vector3(6.5,.02,11.8),Vector3(8.0,.02,1.0),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(-1.65,.02,-1.05)]
+   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4),Vector3(1.5,1.18,-2.67),Vector3(1.5,1.18,-2.67),Vector3(0,.25,19.0),Vector3(9.0,.4,-5.0),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),wrench.global_position]
    player.position=positions[shot];player.rotation=Vector3.ZERO;camera.rotation=Vector3.ZERO
    camera.look_at(targets[shot],Vector3.UP)
+   pose_door(0.0 if shot==10 else .5 if shot==11 else 1.0)
    set_inspection(shot==6 or shot==7)
+   if shot==13:
+    interaction.pickup()
+    refresh_prompt()
    if shot==7:
     machine.set_preview(true);readout.text="BORE PREVIEW / 4.030 in • .015 in per side"
    lawn.refresh(player.position,true)
@@ -625,5 +635,6 @@ func capture(folder: String):
    if img==null or img.save_png(folder.path_join(name_))!=OK:
     push_error("SCREENSHOT FAILED");get_tree().quit(2);return
    print("CAPTURE ",name_," ",img.get_size())
+   if shot==13:interaction.restore_home()
  print("SELF MADE VISUAL CAPTURE PASS")
  get_tree().quit()

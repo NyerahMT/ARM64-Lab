@@ -40,3 +40,6 @@ Continuous crowned road, tapered shoulders, flared graded driveway, panel joints
 
 ## V0.8: first physical interaction and sound pass
 Dedicated Interact button (E on desktop), crosshair-directed 2.65 m reach and wall occlusion; garage light switch, animated sectional door with occupied-opening protection, wrench carry and horizontal-surface placement, lathe inspection. Preview comparison appears only in work view. Original generated WAV ambience and Foley: crossfaded day/night and indoor/outdoor beds, localized electrical hum, surface-specific distance-triggered footsteps, switch, metal and door sounds. No recorded sound library, music or cutting simulation yet. Automated asset/interaction tests do not establish audible quality or iOS playback; validate on device.
+
+## V0.8.1: tool scale and sectional door correction
+Normalize the ratchet by its longest dimension to nine inches and rotate its thin axis vertically; use bounds-derived interaction volume and a closer carry pose. Replace independent panel interpolation with rigid connected segments on a vertical/quarter-circle/horizontal analytic track, real track mesh and per-panel moving collision. Tests check tool dimensions and 41 door poses, and captures include closed, mid-travel, open and held-tool views. No new game systems; actual device motion and tool readability remain manual review gates.
