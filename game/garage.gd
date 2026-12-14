@@ -12,6 +12,8 @@ var work_button: Button
 var readout: Label
 var world_hud: Control
 const Walk=preload("res://walking.gd")
+const Site=preload("res://site.gd")
+var site: Node3D
 const GROUND_Y=-.075
 const ROAD_Y=-.04
 const EYE=5.0*U.FOOT+8.0*U.INCH
@@ -53,6 +55,7 @@ func _ready():
  property()
  props()
  make_machine()
+ site.shop_details()
  controller()
  make_lawn()
  if not smoke:make_hud()
@@ -152,7 +155,7 @@ func architecture():
  var steel=paint(Color("#5d645e"),.43,.3)
  var light=paint(Color("#f9ecd1"),.32);light.emission_enabled=true;light.emission=Color("#fff0ce");light.emission_energy_multiplier=1.5
  box_part("Slab",Vector3(0,-.10,0),Vector3(W,.2,D),slab,true)
- box_part("Driveway",Vector3(0,ROAD_Y-.09,(D/2+16.1)/2),Vector3(W,.18,16.1-D/2),road,true)
+ # Driveway and apron are continuous profiled meshes in site.gd.
  box_part("Ground",Vector3(0,GROUND_Y-.10,14),Vector3(125,.2,105),green,true)
  box_part("Back wall",Vector3(0,H/2,-D/2),Vector3(W,H,.16),wall,true)
  box_part("Left wall",Vector3(-W/2,H/2,0),Vector3(.16,H,D),wall,true)
@@ -283,15 +286,13 @@ func property():
  # Source GLB inspected: root translation +1.8, base min -1.8,
  # road local Y=0 and local Z=[14.175,20.175]. Align the road datum,
  # not the bottom of the terrain block. Imported road is visual only.
- box_part("Residential street",Vector3(0,ROAD_Y-.075-.012,19.1),Vector3(118,.15,6.0),road,true)
- for side in [-1,1]:
-  var width=(118-W)/2
-  box_part("Sidewalk",Vector3(side*(W/2+width/2),ROAD_Y+.025-.06,15.5),Vector3(width,.12,1.2),slab,true)
- box_part("Home path",Vector3(-7.6,ROAD_Y-.06,8.0),Vector3(1.1,.12,14),slab,true)
+ site=Site.new();site.name="GroundAndLife";property_root.add_child(site)
+ site.build(W,D,GROUND_Y,ROAD_Y)
  place_scene("ranch-house",Vector3(-14.5,GROUND_Y,3.5),0,true)
  var row=place_scene("suburban-house-row",Vector3(0,ROAD_Y-1.8,36.275),180,false)
  # Use actual tree meshes from the authored backdrop, not procedural trees.
  if row!=null:
+  site.adapt_neighborhood(row)
   var trees:Array[Node3D]=[]
   for n in row.find_children("*","Node3D",true,false):
    if not str(n.name).to_lower().contains("tree"):continue
@@ -302,7 +303,7 @@ func property():
     ancestor=ancestor.get_parent()
    if not nested:trees.append(n)
   if not trees.is_empty():
-   var points=[Vector3(-6.6,-.10,-7.0),Vector3(10.0,-.10,-6.2),Vector3(-22.5,-.10,10.0),Vector3(13.5,-.10,12.3)]
+   var points=[Vector3(-6.6,-.10,-7.0),Vector3(13.5,-.10,-9.2),Vector3(-25.5,-.10,10.0),Vector3(13.5,-.10,12.3),Vector3(27.0,-.10,1.0),Vector3(30.0,-.10,-12.0),Vector3(-30.0,-.10,-9.0),Vector3(6.5,-.10,-15.0)]
    for t in range(points.size()):
     var source=trees[t%trees.size()]
     var copy=source.duplicate() as Node3D;property_root.add_child(copy);copy.position=Vector3(points[t].x,GROUND_Y,points[t].z);copy.rotation.y=t*1.3;copy.scale=source.global_transform.basis.get_scale()
@@ -430,11 +431,13 @@ func make_lawn():
  # house footprint includes its authored driveway and foundation.
  var excludes:Array[Rect2]=[
   Rect2(-W/2-.20,-D/2-.20,W+.40,D+.40),
-  Rect2(-W/2-.04,D/2-.04,W+.08,16.1-D/2+.04),
+  Rect2(-W/2-.42,D/2-.04,W+.84,16.3-D/2+.04),
   Rect2(W/2+.15,-D/2-.57,1.0,D+1.14),
   Rect2(-23.6,-4.3,18.2,15.5),
   Rect2(-8.18,1.0,1.16,14.1),
-  Rect2(-39,14.85,78,8.25)]
+  Rect2(-39,14.65,78,8.65),
+  Rect2(5.8,-8.0,6.6,6.0),
+  Rect2(-5.7,4.0,1.6,2.0)]
  lawn.build(Rect2(-38,-23,76,38),excludes,GROUND_Y)
  lawn.refresh(player.position,true)
 func world_smoke():
@@ -449,6 +452,8 @@ func world_smoke():
  if not lawn.validate():
   push_error("WORLD REGRESSION FAIL: lawn placement");get_tree().quit(1);return
  var space=get_world_3d().direct_space_state
+ if not site.validate(space,player.get_rid()):
+  push_error("WORLD REGRESSION FAIL: profiled site");get_tree().quit(1);return
  for pt in [Vector2(0,19.1),Vector2(5,19.1),Vector2(0,12.0),Vector2(5,15.5)]:
   var q=PhysicsRayQueryParameters3D.create(Vector3(pt.x,6,pt.y),Vector3(pt.x,-1,pt.y))
   q.exclude=[player.get_rid()]
@@ -486,12 +491,12 @@ func capture(folder: String):
   push_error("WORLD REGRESSION FAIL: rendered grass");get_tree().quit(1);return
  for mode in [false,true]:
   set_night(mode)
-  for shot in [0,1,2,3,4,5,6,7]:
-   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0),Vector3(1.9,.10,-.35),Vector3(1.9,.10,-.35)]
-   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4),Vector3(1.5,1.18,-2.67),Vector3(1.5,1.18,-2.67)]
+  for shot in [0,1,2,3,4,5,6,7,8,9]:
+   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0),Vector3(1.9,.10,-.35),Vector3(1.9,.10,-.35),Vector3(6.5,.02,11.8),Vector3(8.0,.02,1.0)]
+   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4),Vector3(1.5,1.18,-2.67),Vector3(1.5,1.18,-2.67),Vector3(0,.25,19.0),Vector3(9.0,.4,-5.0)]
    player.position=positions[shot];player.rotation=Vector3.ZERO;camera.rotation=Vector3.ZERO
    camera.look_at(targets[shot],Vector3.UP)
-   set_inspection(shot>=6)
+   set_inspection(shot==6 or shot==7)
    if shot==7:
     machine.set_preview(true);readout.text="BORE PREVIEW / 4.030 in • .015 in per side"
    lawn.refresh(player.position,true)

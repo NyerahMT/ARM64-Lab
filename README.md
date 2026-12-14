@@ -34,3 +34,6 @@ Review of all twelve V0.4 renders identified pale, widely separated grass clumps
 
 ## V0.6: approved two-layer art direction
 See ART_DIRECTION.md. Matte world surfaces, simplified imported material response, lower grass geometry density; original industrial lathe visual study with chamfered castings, controls, ways, chuck, carriage and dimensioned bore comparison. Inspection camera and exact dimension state; comparison overlay exaggerates only difference. Sixteen rendered views. No working machining simulation yet.
+
+## V0.7: grounded, lived-in property
+Continuous crowned road, tapered shoulders, flared graded driveway, panel joints and sidewalk; authored neighborhood bins and mailbox reused, a designated future construction pad, simple utility and landscaping details, pegboard, consumables and shop storage. Keep the lathe visual prototype and collision regression unchanged. New grade-ray tests and twenty screenshot angles. Visual acceptance and device performance remain manual gates.
