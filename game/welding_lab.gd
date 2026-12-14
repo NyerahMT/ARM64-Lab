@@ -45,6 +45,12 @@ var wire_base=Vector3(.015,.010,0)
 var arc_shell:MeshInstance3D
 var plasma_mat:ShaderMaterial
 var wire_end:MeshInstance3D
+var rod_ball:MeshInstance3D
+var fall_ball:MeshInstance3D
+var spatter_nodes:Array[MeshInstance3D]=[]
+var rod_readout:Label
+var rod_parts:Array[Node3D]=[]
+var rod_part_origins:Array[Vector3]=[]
 var torch_parts:int=0
 var telemetry:Label
 var run_button:Button
@@ -329,6 +335,7 @@ func build_torch():
    var fastener=cylinder(torch,Vector3(x,y,-.181),.003,.003,.004,dark_steel);fastener.rotation.x=PI*.5
  # Hollow guide tip and coaxial feed path. Wire approaches the leading
  # edge; the support is separate from the feed conduit.
+ var rod_start_child= torch.get_child_count()
  var feed_axis=(wire_base-Vector3(WIRE_ENTRY_MM*.001,0,0)).normalized()
  var guide_end=wire_base+feed_axis*.023
  var guide=cylinder(torch,Vector3.ZERO,.0026,.0018,.023,brass);aim_segment(guide,wire_base,guide_end)
@@ -342,14 +349,19 @@ func build_torch():
  var support=cylinder(torch,Vector3.ZERO,.0027,.0027,.025,dark_steel)
  aim_segment(support,guide_end+Vector3(0,.002,-.003),Vector3(.024,.075,-.047))
  torch_box("Adjustable guide slide",Vector3(.021,.077,-.049),Vector3(.013,.016,.020),dark_steel)
+ for k in range(rod_start_child,torch.get_child_count()):
+  var part= torch.get_child(k) as Node3D
+  if part!=null:rod_parts.append(part);rod_part_origins.append(part.position)
  # Hoses sweep from rear connectors to the moving carriage cable support.
  for k in range(3):
   var x=float(k-1)*.005
   var hose_mat=rubber if k!=1 else paint(Color("#344955"),.63)
   tube_path([Vector3(x,.108,0),Vector3(x,.124,-.006),Vector3(x,.139,-.028),Vector3(x,.148,-.055),Vector3(x,.156,-.095),Vector3(x,.191,-.150),Vector3(x,.205,-.204)],.0026,hose_mat)
  torch_box("Hose retention saddle",Vector3(0,.202,-.203),Vector3(.026,.008,.026),body)
- wire=cylinder(torch,Vector3.ZERO,.0006,.0006,.026,metal);wire.name="Continuous filler"
+ wire=cylinder(torch,Vector3.ZERO,.0006,.0006,.026,metal);wire.name="Finite TIG filler rod"
  wire_end=cylinder(torch,Vector3.ZERO,.0006,.00042,.00055,metal);wire_end.name="Short tapered filler melt contact"
+ rod_ball=make_rod_drop(torch,metal)
+ fall_ball=make_rod_drop(self,metal)
  arc=Node3D.new();arc.name="Transparent plasma";torch.add_child(arc)
  arc_shell=MeshInstance3D.new();arc_shell.name="Emission volume proxy"
  var proxy=BoxMesh.new();proxy.size=Vector3.ONE;arc_shell.mesh=proxy
@@ -358,6 +370,11 @@ func build_torch():
  arc_light=OmniLight3D.new();arc.add_child(arc_light);arc_light.position=Vector3(0,.006,0);arc_light.omni_range=.031;arc_light.light_energy=.010;arc_light.light_color=Color("#d9e4ff")
  torch_parts=torch.find_children("*","MeshInstance3D",true,false).size()
  print("WELD TORCH PASS ",torch_parts," meshes; hollow ceramic, gas lens, tapered tungsten, feeder, carriage and hoses")
+func make_rod_drop(parent:Node3D,material:Material)->MeshInstance3D:
+ var n=MeshInstance3D.new()
+ var ball=SphereMesh.new();ball.radius=1.0;ball.height=2.0;ball.radial_segments=16;ball.rings=8
+ n.mesh=ball;n.material_override=material;parent.add_child(n);n.visible=false
+ return n
 func make_reflection():
  # The shader intersects reflected rays with the actual local wire and
  # electrode segments; the scene HDRI remains the broad environment source.
@@ -396,9 +413,29 @@ func update_visuals():
  wire_tip=Vector3(contact.x*.001,contact.y*.001,0)
  # Single continuous cylinder terminates at the solved intersection.
  # Hide the overlapping tapered cap, which previously looked detached.
- aim_segment(wire,wire_tip,wire_base)
+ var raised_base=wire_base+Vector3(0,solver.rod_height*.001,0)
+ for k in range(rod_parts.size()):rod_parts[k].position=rod_part_origins[k]+Vector3(0,solver.rod_height*.001,0)
+ aim_segment(wire,wire_tip,raised_base)
  wire.visible=solver.filler
  wire_end.visible=false
+ rod_ball.visible=solver.rod_attached>.00001
+ if rod_ball.visible:
+  var r:float=solver.rod_radius_mm(solver.rod_attached)*.001
+  rod_ball.scale=Vector3.ONE*r
+  rod_ball.position=wire_tip-Vector3(0,r*.55,0)
+ fall_ball.visible=solver.rod_falling>.00001
+ if fall_ball.visible:
+  fall_ball.scale=Vector3.ONE*solver.rod_radius_mm(solver.rod_falling)*.001
+  fall_ball.position=ORIGIN+Vector3((solver.rod_drop_position.x-Solver.LENGTH*.5)*.001,solver.rod_drop_position.y*.001,solver.rod_drop_position.z*.001)
+ while spatter_nodes.size()>solver.rod_drops.size():
+  var old:MeshInstance3D=spatter_nodes.pop_back();old.queue_free()
+ while spatter_nodes.size()<solver.rod_drops.size():
+  var hit:Vector4=solver.rod_drops[spatter_nodes.size()]
+  var n=make_rod_drop(self,wire.material_override)
+  var r:float=solver.rod_radius_mm(hit.w)*.001
+  n.scale=Vector3(r,r*.65,r)
+  n.position=ORIGIN+Vector3((hit.x-Solver.LENGTH*.5)*.001,hit.y*.001+r*.35,hit.z*.001)
+  n.visible=true;spatter_nodes.append(n)
  var foot=Vector3(0,sample_height(solver.torch_x,solver.torch_z)-solver.avc_offset*.001+.00006,0)
  var tip=Vector3(0,ELECTRODE_TIP,0)
  var gap=maxf(tip.y-foot.y,.0003)
@@ -409,7 +446,7 @@ func update_visuals():
  plasma_mat.set_shader_parameter("phase_time",solver.elapsed)
  plasma_mat.set_shader_parameter("strength",1.65)
  surface_mat.set_shader_parameter("wire_a",torch.to_global(wire_tip))
- surface_mat.set_shader_parameter("wire_b",torch.to_global(wire_base))
+ surface_mat.set_shader_parameter("wire_b",torch.to_global(raised_base))
  surface_mat.set_shader_parameter("electrode_a",torch.to_global(Vector3(0,ELECTRODE_TIP,0)))
  surface_mat.set_shader_parameter("electrode_b",torch.to_global(Vector3(0,.022,0)))
  surface_mat.set_shader_parameter("arc_a",torch.to_global(foot))
@@ -419,13 +456,14 @@ func update_visuals():
  update_camera(p)
  apply_shade()
  if is_instance_valid(process_readout):process_readout.text="%.0f A / %.1f V  ·  %.2f mm gap"%[solver.current,solver.voltage,solver.arc_gap]
+ if is_instance_valid(rod_readout):rod_readout.text="Rod Z %+.1f mm  |  %s"%[solver.rod_height,solver.rod_state]
  if is_instance_valid(avc_button):avc_button.text="AVC: %s  ·  %.2f mm"%["ON" if solver.avc_enabled else "OFF",solver.avc_offset]
  if is_instance_valid(weave_button):weave_button.text="Weave: ON" if solver.weave_enabled else "Weave: OFF"
  if is_instance_valid(speed_readout):
   speed_readout.text="%.1f IPM  |  %s"%[solver.speed_ipm(),"HOLD" if solver.travel_hold else ("AUTO" if solver.heat_on else "IDLE")]
  if is_instance_valid(hold_button):hold_button.text="Travel: HOLD" if solver.travel_hold else "Travel: AUTO"
  if is_instance_valid(telemetry):
-  telemetry.text="%.1f s   |   %.2f in   |   %.0f K peak\nPool %.1f mm wide   |   Filler %.1f mm³\nVolume balance %.3f mm³   |   %.0f solver Hz\nWire %.1f mm/s  |  %s"%[solver.elapsed,(solver.torch_x-Solver.START)/25.4,solver.max_temp,solver.pool_width,solver.deposited,measured_balance,sim_rate,solver.wire_actual_feed,"CONTACT" if solver.wire_in_contact else "FREE"]
+  telemetry.text="%.1f s   |   %.2f in   |   %.0f K peak\nPool %.1f mm wide   |   Filler %.1f mm³\nVolume balance %.3f mm³   |   %.0f solver Hz\nRod %.1f mm/s  |  %.0f K  |  %.1f N"%[solver.elapsed,(solver.torch_x-Solver.START)/25.4,solver.max_temp,solver.pool_width,solver.deposited,measured_balance,sim_rate,solver.wire_actual_feed,solver.rod_temperature,solver.rod_force]
 func update_camera(p:Vector3):
  var target:Vector3
  var offset:Vector3
@@ -550,6 +588,12 @@ func make_hud():
  shade_slider.min_value=0;shade_slider.max_value=6;shade_slider.step=1
  shade_slider.custom_minimum_size=Vector2(170,26)
  shade_slider.value_changed.connect(func(value:float):shade_level=int(value);apply_shade())
+ rod_readout=label(controls,"Rod Z +0.0 mm",13)
+ var rod_row=HBoxContainer.new();controls.add_child(rod_row)
+ var rod_down=button(rod_row,"Rod −",13);rod_down.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ var rod_up=button(rod_row,"Rod +",13);rod_up.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ rod_down.pressed.connect(func():solver.rod_height=clampf(solver.rod_height-.5,-3.0,5.0))
+ rod_up.pressed.connect(func():solver.rod_height=clampf(solver.rod_height+.5,-3.0,5.0))
  filler_button=button(controls,"Filler: ON",16)
  filler_button.pressed.connect(func():solver.filler=not solver.filler;filler_button.text="Filler: ON" if solver.filler else "Filler: OFF")
  var temp_btn=button(controls,"Thermal view",16)

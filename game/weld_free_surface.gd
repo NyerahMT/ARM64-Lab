@@ -56,7 +56,7 @@ func coarse_sample(data:PackedFloat32Array,x:int,z:int)->float:
  var a=lerpf(data[iz*CX+ix],data[iz*CX+jx],u-ix)
  var b=lerpf(data[jz*CX+ix],data[jz*CX+jx],u-ix)
  return lerpf(a,b,v-iz)
-func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float,wire_radius:float=.6,torch_z:float=0.0):
+func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float,wire_radius:float=.6,torch_z:float=0.0,rod_force_n:float=0.0):
  last_retained=0.0;last_rejected=feed_volume
  var active=Rect2i()
  if bounds.has_area():
@@ -95,6 +95,12 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
    surface_tension[i]=maxf(.6,GAMMA_L+gamma_slope*(thermal[i]-1723.0))
    var ax=(float(x)*DX-torch_x)*.001
    arc_pressure[i]=arc_peak_pa*exp(-(ax*ax+pz*pz*.000001)/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
+   # Finite contact load displaces liquid through the same conservative
+   # pressure solver. Solid cells stay immobile; no fictitious gouging.
+   if rod_force_n>0.0 and phase[i]>LIQ:
+    var rx=(float(x)*DX-wire_x)*.001
+    var radius_m=maxf(wire_radius*.001,.0002)
+    arc_pressure[i]+=rod_force_n/(TAU*radius_m*radius_m)*exp(-(rx*rx+pz*pz*.000001)/(2.0*radius_m*radius_m))
    if feed_volume>0.0:
     var px=float(x)*DX-wire_x
     # The projected wire and its short melt meniscus have finite area.
