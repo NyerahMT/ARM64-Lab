@@ -96,10 +96,12 @@ def reward(t,i,r):
         if u>=0:out+=min(1,u/.012)*math.exp(-u*9)*(math.sin(TAU*f*u)+.14*math.sin(TAU*f*2*u))
     return out
 write("reward",.70,reward,.42,False,66)
+scrub_noise=smooth_noise(.28)
+write("scrub",.28,lambda t,i,r: scrub_noise(r)*math.sin(math.pi*t/.28)**2*(.7+.3*math.sin(TAU*24*t)),.38,False,82)
 (root/"manifest.json").write_text(json.dumps(records,indent=2))
 for rec in records:
     with wave.open(str(root/(rec["name"]+".wav")),"rb") as w:
         assert w.getframerate()==R and w.getnchannels()==1 and w.getsampwidth()==2
         assert w.getnframes()==round(R*rec["seconds"])
-assert len(records)==19
+assert len(records)==20
 print("AUDIO GENERATION PASS",len(records),"original WAV assets")

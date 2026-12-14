@@ -2,7 +2,7 @@ extends Node3D
 # World beds are mixed by location; discrete sounds originate in 3D.
 # Source WAVs are original generated assets, transferred with the build.
 const ROOT="res://assets/generated/audio/"
-const NAMES=["wind","birds","crickets","hum","step_concrete_0","step_concrete_1","step_concrete_2","step_grass_0","step_grass_1","step_grass_2","step_gravel_0","step_gravel_1","step_gravel_2","switch","metal","door","traffic","dog","reward","rain_out","rain_roof","radio_blues"]
+const NAMES=["wind","birds","crickets","hum","step_concrete_0","step_concrete_1","step_concrete_2","step_grass_0","step_grass_1","step_grass_2","step_gravel_0","step_gravel_1","step_gravel_2","switch","metal","door","traffic","dog","reward","rain_out","rain_roof","radio_blues","scrub"]
 var streams:Dictionary={}
 var beds:Dictionary={}
 var fx:Array[AudioStreamPlayer3D]=[]

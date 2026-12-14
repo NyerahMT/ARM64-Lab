@@ -39,6 +39,8 @@ grep -F "INTERACTION PASS" "$OUT/smoke.log"
 grep -F "AUDIO PASS" "$OUT/smoke.log"
 grep -F "NIGHT PROJECT PASS" "$OUT/smoke.log"
 grep -F "NIGHT SCENE PASS" "$OUT/smoke.log"
+grep -F "CUSTOMER LOOP PASS" "$OUT/smoke.log"
+grep -F "CUSTOMER STATION PASS" "$OUT/smoke.log"
 grep -F "PLAYER PRESENCE PASS" "$OUT/smoke.log"
 if grep -E 'SCRIPT ERROR|Parse Error' "$OUT/import.log" "$OUT/smoke.log"; then exit 1; fi
 echo "::endgroup::"

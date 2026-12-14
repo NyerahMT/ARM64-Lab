@@ -57,6 +57,8 @@ jobs:
           grep -F "AUDIO PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "NIGHT PROJECT PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "NIGHT SCENE PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "CUSTOMER LOOP PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "CUSTOMER STATION PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "PLAYER PRESENCE PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "LAWN PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "MACHINE STUDY PASS" "$RUNNER_TEMP/visual/smoke.log"

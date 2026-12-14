@@ -9,7 +9,7 @@ func material(c:String,rough:float=.85)->StandardMaterial3D:
  var m=StandardMaterial3D.new();m.albedo_color=Color(c);m.roughness=rough;return m
 func box(parent:Node3D,title:String,p:Vector3,size:Vector3,m:Material)->MeshInstance3D:
  var n=MeshInstance3D.new();n.name=title;var mesh=BoxMesh.new();mesh.size=size;n.mesh=mesh;n.material_override=m;parent.add_child(n);n.position=p;details+=1;return n
-func sign(parent:Node3D,txt:String,p:Vector3,pixel:float,c:Color)->Label3D:
+func make_sign(parent:Node3D,txt:String,p:Vector3,pixel:float,c:Color)->Label3D:
  var n=Label3D.new();parent.add_child(n);n.text=txt;n.position=p;n.pixel_size=pixel;n.font_size=40;n.modulate=c;n.outline_size=0;n.horizontal_alignment=HORIZONTAL_ALIGNMENT_CENTER
  return n
 func rain_zone(center:Vector3,half:Vector3,amount_:int,smoke:bool):
@@ -59,17 +59,17 @@ func make_note(p:Vector3)->Node3D:
  box(note,"Worn note backing",Vector3.ZERO,Vector3(.34,.43,.012),material("#7a6548"))
  box(note,"Shop note paper",Vector3(0,0,.009),Vector3(.30,.38,.006),material("#e7d6af"))
  box(note,"Paper clip",Vector3(0,.18,.017),Vector3(.09,.025,.014),material("#606668"))
- sign(note,"NIGHT ONE\n\ncheck the block\nlook at bores\nfind measuring tools\nno guessing",Vector3(0,.005,.014),.00069,Color("#3d4039"))
+ make_sign(note,"NIGHT ONE\n\ncheck the block\nlook at bores\nfind measuring tools\nno guessing",Vector3(0,.005,.014),.00069,Color("#3d4039"))
  return note
 func add_history(p:Vector3):
  var ink=material("#3a4642");var paper=material("#d3ba86")
  # Original fictional posters, not licensed racing-team graphics.
  box(self,"Faded race poster",p+Vector3(.43,2.07,.012),Vector3(.52,.39,.014),ink)
- sign(self,"COUNTY DRAGS\nSATURDAY NIGHT\nRUN WHAT YOU BRUNG",p+Vector3(.43,2.07,.022),.00090,Color("#d7c39a"))
+ make_sign(self,"COUNTY DRAGS\nSATURDAY NIGHT\nRUN WHAT YOU BRUNG",p+Vector3(.43,2.07,.022),.00090,Color("#d7c39a"))
  box(self,"Old calendar",p+Vector3(2.95,1.85,.012),Vector3(.34,.40,.014),paper)
- sign(self,"DECEMBER\nS M T W T F S\n   1 2 3 4 5\n6 7 8 9 10 11 12\n13 14 15 16 17 18 19\n20 21 22 23 24 25 26\n27 28 29 30 31",p+Vector3(2.95,1.85,.022),.00048,Color("#494136"))
+ make_sign(self,"DECEMBER\nS M T W T F S\n   1 2 3 4 5\n6 7 8 9 10 11 12\n13 14 15 16 17 18 19\n20 21 22 23 24 25 26\n27 28 29 30 31",p+Vector3(2.95,1.85,.022),.00048,Color("#494136"))
  box(self,"Old shop plaque",p+Vector3(-2.74,2.28,.012),Vector3(.41,.13,.016),material("#66594a"))
- sign(self,"MEASURE TWICE",p+Vector3(-2.74,2.28,.022),.00076,Color("#e5d1a0"))
+ make_sign(self,"MEASURE TWICE",p+Vector3(-2.74,2.28,.022),.00076,Color("#e5d1a0"))
 func add_task_lamp(at:Vector3):
  lamp=SpotLight3D.new();add_child(lamp);lamp.position=Vector3(at.x,2.52,at.z+.24);lamp.rotation_degrees=Vector3(-81,0,0);lamp.spot_range=3.0;lamp.spot_angle=44;lamp.light_color=Color("#ffd6a0");lamp.light_energy=1.65;lamp.shadow_enabled=true
  box(self,"Project task fixture",lamp.position+Vector3.UP*.065,Vector3(.74,.075,.15),material("#444a43"))
