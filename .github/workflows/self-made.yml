@@ -37,8 +37,13 @@ jobs:
           python3 -u tools/generate_audio.py 2>&1 | tee "$RUNNER_TEMP/visual/audio.log"
       - name: Prepare renderer
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri python3-pil ffmpeg
+          # Only Ubuntu's official signed archives are required. Avoid unrelated
+          # runner-preinstalled repositories (Microsoft returned HTTP 403).
+          set -euo pipefail
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          apt_opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          sudo apt-get "${apt_opts[@]}" update -qq
+          sudo apt-get "${apt_opts[@]}" install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri python3-pil ffmpeg
           /usr/bin/python3 tools/grade_surfaces.py
           python3 -u tools/fetch_night_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/night-assets.log"
           grep -F "NIGHT ASSETS PASS" "$RUNNER_TEMP/visual/night-assets.log"
