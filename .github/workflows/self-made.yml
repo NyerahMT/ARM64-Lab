@@ -19,8 +19,9 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: game/assets/generated
-          key: self-made-assets-v5
+          key: self-made-assets-v10
           restore-keys: |
+            self-made-assets-v5
             self-made-assets-v4
             self-made-assets-v3
       - name: Download licensed assets
@@ -34,12 +35,14 @@ jobs:
       - name: Prepare renderer
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri python3-pil
+          sudo apt-get install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri python3-pil ffmpeg
           /usr/bin/python3 tools/grade_surfaces.py
+          python3 -u tools/fetch_night_assets.py 2>&1 | tee "$RUNNER_TEMP/visual/night-assets.log"
+          grep -F "NIGHT ASSETS PASS" "$RUNNER_TEMP/visual/night-assets.log"
           curl -fsSL --retry 3 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o /tmp/godot.zip
           unzip -q /tmp/godot.zip -d /tmp/godot
           mkdir -p "$RUNNER_TEMP/visual"
-      - name: Import, smoke and render thirty-two views
+      - name: Import, smoke and render thirty-eight views
         run: |
           set -euo pipefail
           G=/tmp/godot/Godot_v4.5.1-stable_linux.x86_64
@@ -52,7 +55,8 @@ jobs:
           grep -F "TOOL SCALE PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "DOOR TRACK PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "AUDIO PASS" "$RUNNER_TEMP/visual/smoke.log"
-          grep -F "STARTER SHIFT PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "NIGHT PROJECT PASS" "$RUNNER_TEMP/visual/smoke.log"
+          grep -F "NIGHT SCENE PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "PLAYER PRESENCE PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "LAWN PASS" "$RUNNER_TEMP/visual/smoke.log"
           grep -F "MACHINE STUDY PASS" "$RUNNER_TEMP/visual/smoke.log"
@@ -64,7 +68,7 @@ jobs:
           import pathlib,os,struct
           p=pathlib.Path(os.environ["RUNNER_TEMP"])/"visual"
           imgs=list(p.glob("*.png"))
-          assert len(imgs)==32
+          assert len(imgs)==38
           for f in imgs:
               b=f.read_bytes()
               assert b[:8]==b"\x89PNG\r\n\x1a\n" and len(b)>10000

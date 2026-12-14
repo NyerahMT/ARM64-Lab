@@ -68,7 +68,7 @@ func restore_home():
  tool.reparent(home_parent,true);tool.global_transform=home
  carrying=false;tool_area.set_deferred("collision_layer",2)
 func validate()->bool:
- if areas.size()!=4 or tool==null or tool_area==null:return false
+ if areas.size()!=7 or tool==null or tool_area==null:return false
  var dimensions:Vector3=tool.get_meta("size")
  if absf(dimensions.x-.2286)>.001 or dimensions.y>dimensions.x*.35 or dimensions.z>dimensions.x*.65:
   print("TOOL SCALE FAIL ",dimensions);return false

@@ -8,6 +8,17 @@ const Machine=preload("res://machine_study.gd")
 const Interact=preload("res://interaction.gd")
 const Sound=preload("res://world_audio.gd")
 const Shift=preload("res://starter_shift.gd")
+const Night=preload("res://night_one.gd")
+var night_one:Node3D
+var project_block:Node3D
+var radio:Node3D
+var project_bench:Node3D
+var project_note:Node3D
+var inspection_kind="lathe"
+var radio_on=true
+var bore_index=0
+var note_review:Button
+var radio_indicator:Label3D
 const Presence=preload("res://player_presence.gd")
 var shift=Shift.new()
 var presence:Node3D
@@ -66,7 +77,7 @@ var sky_mat: ProceduralSkyMaterial
 var bulbs: Array[OmniLight3D]=[]
 var window_fill: OmniLight3D
 var work_light: SpotLight3D
-const EXPECTED_PROPS=6
+const EXPECTED_PROPS=12
 const EXPECTED_PLACES=2
 var places=0
 var property_root: Node3D
@@ -95,15 +106,18 @@ func _ready():
  props()
  make_machine()
  site.shop_details()
+ build_project()
  controller()
  make_interactions()
  presence=Presence.new();camera.add_child(presence);presence.build()
  audio=Sound.new();add_child(audio);audio.setup()
+ audio.set_radio_position(radio.global_position+Vector3.UP*.12)
  make_lawn()
  if not smoke:make_hud()
- lights_on=smoke or visual
- switch_mesh.rotation.x=.35 if lights_on else -.35
- set_night(false)
+ lights_on=true
+ switch_mesh.rotation.x=.35
+ set_night(true)
+ if not smoke and not visual:transition()
  refresh_task_ui()
  if not smoke and not visual:audio.start()
  if smoke:
@@ -174,26 +188,28 @@ func lighting():
  var probe=ReflectionProbe.new();probe.size=Vector3(W+.5,H+.5,D+.5);probe.position=Vector3(0,H/2,0);probe.interior=true;probe.box_projection=true;add_child(probe)
 func set_night(on: bool):
  night=on
- sky_mat.sky_top_color=Color("#172a49") if on else Color("#6da7d6")
- sky_mat.sky_horizon_color=Color("#34466b") if on else Color("#d5e5e9")
+ sky_mat.sky_top_color=Color("#26364c") if on else Color("#85939d")
+ sky_mat.sky_horizon_color=Color("#514d58") if on else Color("#bbc7cc")
  sky_mat.ground_bottom_color=Color("#141a22") if on else Color("#777d6a")
  sky_mat.ground_horizon_color=Color("#33465b") if on else Color("#d4d0b5")
- env.fog_light_color=Color("#33465b") if on else Color("#d8d8c5")
- env.fog_density=.009 if on else .006
+ env.fog_light_color=Color("#424c60") if on else Color("#adb9be")
+ env.fog_density=.012 if on else .009
  env.ambient_light_color=Color("#a7b6d3") if on else Color("#c4d8ed")
  env.ambient_light_energy=.29 if on else .53
  sun.light_color=Color("#9db6eb") if on else Color("#ffe1b5")
- sun.light_energy=.055 if on else 1.25
- for l in bulbs:l.light_energy=(1.2 if on else .18) if lights_on else 0.0
+ sun.light_energy=.065 if on else .68
+ for l in bulbs:
+  l.light_color=Color("#ffce94");l.light_energy=(1.45 if on else .65) if lights_on else 0.0
  window_fill.light_energy=.035 if on else .55
- work_light.light_energy=(1.08 if on else .36) if lights_on else 0.0
+ work_light.light_energy=(1.30 if on else .55) if lights_on else 0.0
+ if is_instance_valid(night_one):night_one.set_lamp(lights_on)
  for fixture in fixture_meshes:
   var material=fixture.material_override as StandardMaterial3D
   if material!=null:material.emission_enabled=lights_on
  if is_instance_valid(audio):audio.set_context(on,is_inside(),lights_on)
  porch_light.light_energy=1.55 if on else 0.0
  for l in street_lights:l.light_energy=1.1 if on else 0.0
- if is_instance_valid(status):status.text="11:20 PM" if on else "4:35 PM"
+ if is_instance_valid(status):status.text="7:42 PM" if on else "4:35 PM"
 func architecture():
  var slab=surface("concrete_floor",Color("#ece8e0"),.65)
  var wall=surface("painted_plaster_wall",Color("#fff2df"),.65)
@@ -423,6 +439,31 @@ func props():
  if wrench!=null:wrench_home=wrench.position
  imported_prop("tool_cart",Vector3(2.65,0,1.8),U.inch(35),-90,true)
  imported_prop("steel_frame_shelves_02",Vector3(-W/2+.50,0,.60),U.inch(76),90,true)
+func build_project():
+ # A separate small project bench, leaving the central walking aisle open.
+ project_bench=imported_prop("painted_wooden_table",Vector3(-1.62,0,.66),U.inch(36),0,true)
+ if project_bench==null:return
+ project_bench.name="ProjectWorkbench"
+ var bsize:Vector3=project_bench.get_meta("size")
+ var top=U.inch(36)
+ night_one=Night.new();night_one.name="NightOne";add_child(night_one)
+ night_one.build(W,D,H,site,smoke)
+ project_block=night_one.load_block(project_bench.position+Vector3(-bsize.x*.15,top,0))
+ if project_block==null:error_count+=1;return
+ stylize_import(project_block,false)
+ radio=imported_prop("boombox",project_bench.position+Vector3(bsize.x*.30,top,-.08),.23,0,false)
+ var clipboard=imported_prop("clipboard",Vector3(-1.65,top,-D/2+1.09),.29,12,false,true)
+ imported_prop("small_oil_can_01",project_bench.position+Vector3(-bsize.x*.39,top,-.08),.18,0,false)
+ imported_prop("old_tyre",Vector3(-3.10,0,2.35),.57,0,true)
+ imported_prop("cardboard_box_01",Vector3(-2.82,0,-1.17),.37,-12,true)
+ project_note=night_one.make_note(Vector3(-.08,1.55,-D/2+.17))
+ night_one.add_history(Vector3(0,0,-D/2+.15))
+ night_one.add_task_lamp(project_block.global_position)
+ if radio!=null:
+  radio_indicator=Label3D.new();radio.add_child(radio_indicator);radio_indicator.text="FM  89.7";radio_indicator.font_size=24;radio_indicator.pixel_size=.0015
+  var rs:Vector3=radio.get_meta("size")
+  radio_indicator.position=Vector3(0,rs.y*.74,rs.z*.5+.008);radio_indicator.modulate=Color("#e5c98f")
+  radio_indicator.no_depth_test=false
 func make_machine():
  machine=Machine.new();machine.name="MachiningStudy";add_child(machine)
  machine.position=Vector3(1.65,0,-D/2+.68)
@@ -430,25 +471,36 @@ func make_machine():
  # Simple static collider independent of the detailed visual mesh.
  var body=StaticBody3D.new();machine.add_child(body)
  var c=CollisionShape3D.new();var s=BoxShape3D.new();s.size=Vector3(2.35,1.55,.82);c.shape=s;c.position=Vector3(0,.775,0);body.add_child(c)
-func set_inspection(on:bool):
+func set_inspection(on:bool,kind:String="lathe"):
  if on!=inspection and not visual and not smoke:transition()
  inspection=on;stick=Vector2.ZERO;move_id=-1;look_id=-1;moving_amount=0.0
  if on:
-  inspection_camera.global_position=machine.global_position+Vector3(.28,1.82,1.68)
-  inspection_camera.look_at(machine.global_position+Vector3(-.12,1.16,0),Vector3.UP)
+  inspection_kind=kind
+  if kind=="block":
+   bore_index=0
+   inspection_camera.global_position=project_block.global_position+Vector3(.16,.67,.65)
+   inspection_camera.look_at(project_block.global_position+Vector3(0,.16,0),Vector3.UP)
+  else:
+   inspection_camera.global_position=machine.global_position+Vector3(.28,1.82,1.68)
+   inspection_camera.look_at(machine.global_position+Vector3(-.12,1.16,0),Vector3.UP)
   inspection_camera.make_current()
  else:camera.make_current()
  machine.set_preview(false)
  if is_instance_valid(work_button):work_button.text="Back" if on else "Interact"
- if is_instance_valid(preview_button):preview_button.visible=on
+ if is_instance_valid(preview_button):
+  preview_button.visible=on
+  preview_button.text=("Look at cylinder 1" if kind=="block" else "Compare +.030 in") if on else "Compare +.030 in"
  if is_instance_valid(readout):
   readout.visible=on
-  readout.text="LATHE   /   Stock bore 4.000 in"
+  readout.text="USED INLINE-4  /  Condition unknown" if kind=="block" else "LATHE   /   Stock bore 4.000 in"
 func controller():
- player=CharacterBody3D.new();player.floor_snap_length=U.inch(9);player.floor_constant_speed=true;player.safe_margin=.001;add_child(player);player.position=Vector3(1.5,.02,9.5)
+ player=CharacterBody3D.new();player.floor_snap_length=U.inch(9);player.floor_constant_speed=true;player.safe_margin=.001;add_child(player);player.position=Vector3(.65,.02,2.35)
  var col=CollisionShape3D.new();var shape=CapsuleShape3D.new();shape.radius=.24;shape.height=1.76;col.shape=shape;col.position.y=.88;player.add_child(col)
  camera=Camera3D.new();player.add_child(camera);camera.position.y=EYE;camera_base_y=EYE;camera.fov=60;camera.near=.045;camera.far=120;camera.current=true
  inspection_camera=Camera3D.new();add_child(inspection_camera);inspection_camera.fov=43;inspection_camera.near=.025
+ var target=project_block.global_position+Vector3.UP*.20
+ var dir=(target-camera.global_position).normalized()
+ yaw=atan2(-dir.x,-dir.z);pitch=asin(dir.y);player.rotation.y=yaw;camera.rotation.x=pitch
 # A single visual language: warm off-white, muted amber, charcoal green.
 func ui_style(c:Color,edge:Color=Color.TRANSPARENT)->StyleBoxFlat:
  var s=StyleBoxFlat.new();s.bg_color=c;s.set_corner_radius_all(12);s.set_border_width_all(1);s.border_color=edge
@@ -470,14 +522,14 @@ func make_hud():
  var top=panel(root);top.position=Vector2(32,22)
  var stack=VBoxContainer.new();top.add_child(stack);stack.mouse_filter=Control.MOUSE_FILTER_IGNORE;stack.add_theme_constant_override("separation",3)
  var line=HBoxContainer.new();stack.add_child(line);line.mouse_filter=Control.MOUSE_FILTER_IGNORE;line.add_theme_constant_override("separation",20)
- status=label(line,"4:35 PM",21)
+ status=label(line,"7:42 PM",21)
  money_label=label(line,"$250",21,Color("#d8cf9e"))
  location_label=label(stack,"HOME  /  PROPERTY",12,Color("#bac8b8"))
  var card=panel(root);card.position=Vector2(32,112);card.custom_minimum_size=Vector2(296,0)
  var tasks=VBoxContainer.new();card.add_child(tasks);tasks.mouse_filter=Control.MOUSE_FILTER_IGNORE;tasks.add_theme_constant_override("separation",4)
- task_progress=label(tasks,"FIRST SHIFT   /   0 OF 4",11,Color("#dfca91"))
- task_label=label(tasks,"Turn on the shop lights",18)
- var hint=label(tasks,"Look at an object, then tap Interact.",12,Color("#bac8b8"))
+ task_progress=label(tasks,"NIGHT ONE  /  USED BLOCK",11,Color("#dfca91"))
+ task_label=label(tasks,"See what I bought.",18)
+ var hint=label(tasks,"Rain  •  89.7 FM  •  Home shop",12,Color("#bac8b8"))
  hint.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
  var book=button(root,"Notebook",16);book.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT);book.offset_left=-174;book.offset_right=-32;book.offset_top=22;book.offset_bottom=69
  book.pressed.connect(func():toggle_notebook())
@@ -491,6 +543,8 @@ func make_hud():
  preview_button=button(root,"Compare +.030 in",18);preview_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT);preview_button.offset_left=32;preview_button.offset_right=251;preview_button.offset_top=-92;preview_button.offset_bottom=-32;preview_button.visible=false
  preview_button.pressed.connect(func():
   if not inspection:return
+  if inspection_kind=="block":
+   survey_bore();return
   machine.set_preview(not machine.overbore)
   readout.text="4.030 in bore   /   .015 in per side" if machine.overbore else "LATHE   /   Stock bore 4.000 in"
   audio.effect("switch",machine.global_position))
@@ -499,12 +553,16 @@ func make_hud():
  toast.add_theme_color_override("font_shadow_color",Color(0,0,0,.95));toast.add_theme_constant_override("shadow_offset_y",2)
  notebook=panel(root);notebook.set_anchors_and_offsets_preset(Control.PRESET_CENTER);notebook.offset_left=-245;notebook.offset_right=245;notebook.offset_top=-198;notebook.offset_bottom=198;notebook.mouse_filter=Control.MOUSE_FILTER_STOP;notebook.hide()
  var notes=VBoxContainer.new();notebook.add_child(notes);notes.add_theme_constant_override("separation",9)
- label(notes,"SELF MADE",12,Color("#dfca91"));label(notes,"First shift",28)
+ label(notes,"SELF MADE  /  NIGHT ONE",12,Color("#dfca91"));label(notes,"The block",28)
  notebook_tasks=label(notes,"",17);notebook_tasks.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
- label(notes,"Move with your left thumb. Drag to look. Interact at the crosshair.",13,Color("#bac8b8")).autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+ note_review=button(notes,"Review parts and tools needed",15)
+ note_review.pressed.connect(func():
+  if shift.done.has("bore"):record_task("parts")
+  refresh_task_ui())
+ label(notes,"No deadline. No money for chores. Just get it right.",13,Color("#bac8b8")).autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
  var time_button=button(notes,"Lighting preview: day / night",15);time_button.pressed.connect(func():set_night(not night))
  var credits=button(notes,"Asset credits",14)
- var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Ranch House and Suburban House Row by vinish.dev\nhttps://vinish.dev/free-3d-models/\nCC BY 4.0 — https://creativecommons.org/licenses/by/4.0/\nAdapted placement and materials. Workshop assets: Poly Haven (CC0).\nOriginal procedural Foley and player model.";root.add_child(dialog)
+ var dialog=AcceptDialog.new();dialog.title="Asset credits";dialog.dialog_text="Ranch House and Suburban House Row by vinish.dev\nhttps://vinish.dev/free-3d-models/\nCC BY 4.0 — https://creativecommons.org/licenses/by/4.0/\nAdapted placement and materials. Workshop assets: Poly Haven (CC0).\nCylinder block: Innerscene (CC0). Rain in the Gutter Loop: Ogrebane (CC0). Jazzy blues: LushoGames (CC0). Original signage and procedural Foley.";root.add_child(dialog)
  credits.pressed.connect(func():dialog.popup_centered(Vector2i(670,260)))
  var close=button(notes,"Back to game",18);close.pressed.connect(func():toggle_notebook())
  fade=ColorRect.new();root.add_child(fade);fade.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);fade.color=Color(0.03,0.04,0.035,0);fade.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -523,14 +581,15 @@ func transition():
 func refresh_task_ui():
  if not is_instance_valid(task_label):return
  task_label.text=shift.next_text()
- task_progress.text="FIRST SHIFT   /   "+str(shift.count())+" OF 4"
+ task_progress.text="NIGHT ONE  /  "+str(shift.count())+" OF 4"
  money_label.text="$"+str(shift.balance)
  notebook_tasks.text=shift.notes()
+ if is_instance_valid(note_review):note_review.disabled=not shift.done.has("bore") or shift.done.has("parts")
 func record_task(id:String):
  if not shift.record(id):return
  refresh_task_ui()
  if is_instance_valid(toast):
-  toast.text="First shift complete   +$75" if shift.complete() else "Task complete   •   "+str(shift.count())+"/4"
+  toast.text="Ready for the next night." if shift.complete() else "Note updated"
   toast_time=3.0;toast.modulate.a=1.0
  if shift.complete():audio.confirm()
 func _unhandled_input(e):
@@ -576,7 +635,7 @@ func toggle_lights():
  switch_mesh.rotation.x=.35 if lights_on else -.35
  set_night(night)
  audio.effect("switch",switch_mesh.global_position)
- if lights_on:record_task("lights")
+ # Lighting is voluntary, not a paid objective.
 func make_interactions():
  interaction=Interact.new();add_child(interaction)
  interaction.setup(camera,player,wrench)
@@ -586,6 +645,11 @@ func make_interactions():
  if wrench!=null:
   var tool_size:Vector3=wrench.get_meta("size")
   interaction.register("wrench",wrench,Vector3(0,tool_size.y/2,0),tool_size+Vector3(.06,.08,.06))
+ if project_block!=null:interaction.register("block",project_block,Vector3(0,.16,0),Vector3(.54,.35,.38))
+ if radio!=null:
+  var rs:Vector3=radio.get_meta("size")
+  interaction.register("radio",radio,Vector3(0,rs.y*.5,0),rs+Vector3(.08,.08,.08))
+ if project_note!=null:interaction.register("note",project_note,Vector3(0,0,.035),Vector3(.36,.46,.09))
  # A distinct wall-mounted garage-door control.
  var button_mat=paint(Color("#343c41"))
  box_part("Garage door control",Vector3(U.ft(8)+.14,1.27,D/2-.14),Vector3(.105,.18,.035),button_mat)
@@ -595,16 +659,34 @@ func interact_now():
  if interaction.carrying:
   if interaction.place():
    audio.effect("metal",wrench.global_position)
-   if interaction.last_surface=="painted_wooden_table":record_task("bench")
+   if interaction.last_surface in ["painted_wooden_table","ProjectWorkbench"]:record_task("bench")
   return
  match interaction.focus():
   "lathe":
-   set_inspection(true);audio.effect("switch",machine.global_position);record_task("lathe")
+   set_inspection(true);audio.effect("switch",machine.global_position)
+  "block":
+   set_inspection(true,"block");record_task("inspect")
+  "radio":
+   radio_on=not radio_on;audio.toggle_radio(radio_on);radio_indicator.visible=radio_on;audio.effect("switch",radio.global_position)
+  "note":
+   toggle_notebook()
   "lights":toggle_lights()
   "door":toggle_door()
   "wrench":
    var at=wrench.global_position
-   if interaction.pickup():audio.effect("metal",at);record_task("pickup")
+   if interaction.pickup():audio.effect("metal",at)
+func survey_bore():
+ # This is a visual survey of the imported casting, not a fake gauge reading.
+ if inspection_kind!="block":return
+ if bore_index>=4:return
+ bore_index+=1
+ var notes=["Cylinder 1: used surface; measure before ordering","Cylinder 2: condition unverified","Cylinder 3: check for taper and scoring","Cylinder 4: measure with a bore gauge"]
+ var x=(float(bore_index)-2.5)*.095
+ inspection_camera.global_position=project_block.global_position+Vector3(x,.59,.32)
+ inspection_camera.look_at(project_block.global_position+Vector3(x,.19,0),Vector3.UP)
+ readout.text=notes[bore_index-1]
+ preview_button.text="Look at cylinder "+str(bore_index+1) if bore_index<4 else "Visual survey complete"
+ if bore_index==4:record_task("bore")
 func refresh_prompt():
  if not is_instance_valid(prompt):return
  aim_text=""
@@ -620,6 +702,9 @@ func refresh_prompt():
    "lights":aim_text="Turn lights off" if lights_on else "Turn lights on"
    "door":aim_text="Close garage door" if door_target>.5 else "Open garage door"
    "wrench":aim_text="Pick up wrench"
+   "block":aim_text="Inspect used block"
+   "radio":aim_text="Turn radio off" if radio_on else "Turn radio on"
+   "note":aim_text="Read bench notes"
  if not aim_text.is_empty():prompt.text=aim_text
  var focused=not aim_text.is_empty() and aim_text!="Aim at a nearby surface"
  reticle.text="○" if focused else "·"
@@ -657,7 +742,7 @@ func world_smoke():
  # Let Jolt register collision objects; verify the actual step controller.
  await get_tree().physics_frame
  await get_tree().physics_frame
- if not shift.validate() or not presence.validate():
+ if not night_one.validate() or not shift.validate() or not presence.validate():
   push_error("WORLD REGRESSION FAIL: player presentation or starter shift");get_tree().quit(1);return
  if not door_track.validate():
   push_error("WORLD REGRESSION FAIL: sectional door geometry");get_tree().quit(1);return
@@ -680,7 +765,7 @@ func world_smoke():
   if hit.is_empty() or absf(hit.position.y-ROAD_Y)>.12:
    push_error("ROAD DATUM FAIL "+str(pt)+" "+str(hit));get_tree().quit(1);return
  print("ROAD DATUM PASS: road, sidewalk and driveway")
- print("SELF MADE SMOKE PASS: six imported props, two residential scenes, walkable grade, step and grass tests")
+ print("SELF MADE SMOKE PASS: twelve imported props, cylinder block, two residential scenes, walkable grade, step and grass tests")
  get_tree().quit()
 func _physics_process(dt):
  if visual or smoke:return
@@ -732,19 +817,20 @@ func capture(folder: String):
   push_error("WORLD REGRESSION FAIL: rendered grass");get_tree().quit(1);return
  for mode in [false,true]:
   set_night(mode)
-  for shot in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]:
-   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0),Vector3(1.9,.10,-.35),Vector3(1.9,.10,-.35),Vector3(6.5,.02,11.8),Vector3(8.0,.02,1.0),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(-1.65,.02,-1.05),Vector3(1.5,.02,9.5),Vector3(-.25,.02,2.60)]
-   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4),Vector3(1.5,1.18,-2.67),Vector3(1.5,1.18,-2.67),Vector3(0,.25,19.0),Vector3(9.0,.4,-5.0),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),wrench.global_position,Vector3(0,1.25,0),Vector3(-.45,1.20,-2.4)]
+  for shot in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]:
+   var positions=[Vector3(-.25,.02,2.60),Vector3(2.55,.02,1.85),Vector3(8.5,.02,12.8),Vector3(2.0,.02,14.1),Vector3(-6.5,.02,13.0),Vector3(6.2,-1.12,9.0),Vector3(1.9,.10,-.35),Vector3(1.9,.10,-.35),Vector3(6.5,.02,11.8),Vector3(8.0,.02,1.0),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(1.2,.02,6.7),Vector3(-1.65,.02,-1.05),Vector3(1.5,.02,9.5),Vector3(-.25,.02,2.60),Vector3(.65,.02,2.35),Vector3(.65,.02,2.35),Vector3(1.0,.02,-1.20)]
+   var targets=[Vector3(-.45,1.20,-2.4),Vector3(-1.55,1.05,-2.6),Vector3(-6,2.2,0),Vector3(-13.5,2.0,3.0),Vector3(-4.0,2.2,35.0),Vector3(9.0,-.03,6.4),Vector3(1.5,1.18,-2.67),Vector3(1.5,1.18,-2.67),Vector3(0,.25,19.0),Vector3(9.0,.4,-5.0),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),Vector3(0,1.45,D/2),wrench.global_position,Vector3(0,1.25,0),Vector3(-.45,1.20,-2.4),project_block.global_position+Vector3.UP*.2,project_block.global_position+Vector3.UP*.2,project_note.global_position]
    player.position=positions[shot];player.rotation=Vector3.ZERO;camera.rotation=Vector3.ZERO
    camera.look_at(targets[shot],Vector3.UP)
    pose_door(0.0 if shot==10 else .5 if shot==11 else 1.0)
-   set_inspection(shot==6 or shot==7)
+   set_inspection(shot==6 or shot==7 or shot==17,"block" if shot==17 else "lathe")
+   if shot==17:survey_bore()
    if shot==13:
     interaction.pickup()
     refresh_prompt()
    if shot==14:toggle_notebook()
    if shot==15:
-    for id in ["lights","pickup","bench","lathe"]:record_task(id)
+    for id in ["inspect","bore","bench","parts"]:record_task(id)
     toast_time=3.0
    if shot==7:
     machine.set_preview(true);readout.text="BORE PREVIEW / 4.030 in • .015 in per side"
@@ -760,6 +846,6 @@ func capture(folder: String):
    print("CAPTURE ",name_," ",img.get_size())
    if shot==13:interaction.restore_home()
    if shot==14:toggle_notebook()
-   if shot==15:shift.reset();toast_time=0.0;refresh_task_ui()
+   if shot==15 or shot==17:shift.reset();toast_time=0.0;refresh_task_ui()
  print("SELF MADE VISUAL CAPTURE PASS")
  get_tree().quit()

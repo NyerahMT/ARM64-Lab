@@ -1,37 +1,33 @@
 extends RefCounted
-# First-session checklist: credit each successful physical interaction once.
-const IDS=["lights","pickup","bench","lathe"]
-const TEXT=["Turn on the shop lights","Pick up the ratchet","Set the ratchet on the workbench","Inspect the lathe"]
+# No money for touching your own stuff. This is project preparation.
+const IDS=["inspect","bore","bench","parts"]
+const TEXT=["See what I bought.","Look through all four bores.","Get the ratchet on the bench.","Make a parts and tools list."]
 const START=250
-const REWARD=75
 var done:Dictionary={}
 var balance=START
-var paid=false
 func reset():
- done.clear();balance=START;paid=false
+ done.clear();balance=START
 func count()->int:return done.size()
 func complete()->bool:return count()==IDS.size()
 func record(id:String)->bool:
  if not id in IDS or done.has(id):return false
- if id=="bench" and not done.has("pickup"):return false
- done[id]=true
- if complete() and not paid:
-  balance+=REWARD;paid=true
- return true
+ if id=="bore" and not done.has("inspect"):return false
+ if id=="parts" and not done.has("bore"):return false
+ done[id]=true;return true
 func next_text()->String:
  for i in range(IDS.size()):
   if not done.has(IDS[i]):return TEXT[i]
- return "Shop ready. Make it yours."
+ return "Next: measure and clean the block."
 func notes()->String:
- var lines=PackedStringArray()
+ var lines=PackedStringArray(["Used four-cylinder. No history.","Bought it cheap. Need to see what I've got.",""])
  for i in range(IDS.size()):
   lines.append(("✓  " if done.has(IDS[i]) else "○  ")+TEXT[i])
- lines.append("")
- lines.append("Reward: $75 collected" if paid else "Reward: $75 on completion")
+ if done.has("bore"):
+  lines.append("");lines.append("Need: cleaner, bore gauge, micrometer,");lines.append("gaskets. Don't order pistons until measured.")
  return "\n".join(lines)
 func validate()->bool:
  reset()
- var ok=not record("bench") and not record("invalid") and record("lights") and not record("lights") and record("pickup") and record("bench") and balance==START and record("lathe") and complete() and balance==START+REWARD and not record("lathe")
+ var ok=not record("bore") and not record("parts") and not record("invalid") and record("inspect") and not record("inspect") and record("bore") and record("bench") and record("parts") and complete() and balance==START and not record("parts")
  reset()
- if ok:print("STARTER SHIFT PASS four unique actions and single reward")
+ if ok:print("NIGHT PROJECT PASS actual prep flags; no artificial reward; balance $250")
  return ok
