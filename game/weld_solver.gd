@@ -50,6 +50,8 @@ var torch_x:float=START
 var current:float=160.0
 var voltage:float=12.0
 var voltage_setpoint:float=12.0
+var preheat_seconds:float=PREHEAT
+var program_end:float=END
 var avc_enabled:bool=true
 var avc_offset:float=0.0
 var avc_velocity:float=0.0
@@ -149,7 +151,7 @@ func update_avc(dt:float):
   avc_velocity=0.0
   voltage=0.0
   return
- var raw=voltage_setpoint+ARC_VOLTS_PER_MM*(arc_gap-ARC_NOMINAL_GAP)
+ var raw=12.0+ARC_VOLTS_PER_MM*(arc_gap-ARC_NOMINAL_GAP)
  voltage=lerpf(voltage,raw,1.0-exp(-dt/AVC_FILTER_S))
  var error=voltage_setpoint-voltage
  var command=clampf(error*3.0,-AVC_MAX_RATE,AVC_MAX_RATE) if avc_enabled and absf(error)>AVC_DEADBAND_V else 0.0
@@ -292,10 +294,10 @@ func advance():
  if jog_pending:
   torch_x=move_toward(torch_x,jog_target,JOG_RATE*DT)
   if absf(torch_x-jog_target)<.00001:jog_pending=false
- elif heat_on and not travel_hold and elapsed>PREHEAT:
-  torch_x=minf(END,torch_x+travel*DT)
-  if torch_x>=END:heat_on=false
- if weave_enabled and heat_on and elapsed>PREHEAT and not travel_hold:
+ elif heat_on and not travel_hold and elapsed>preheat_seconds:
+  torch_x=minf(program_end,torch_x+travel*DT)
+  if torch_x>=program_end:heat_on=false
+ if weave_enabled and heat_on and elapsed>preheat_seconds and not travel_hold:
   weave_phase=fposmod(weave_phase+TAU*weave_frequency*DT,TAU)
   torch_z=sin(weave_phase)*weave_width*.5
  elif not weave_enabled:
@@ -367,7 +369,7 @@ func advance():
  var bounds=Rect2i()
  if fine_max_x>=fine_min_x and fine_max_z>=fine_min_z:
   bounds=Rect2i(fine_min_x,fine_min_z,fine_max_x-fine_min_x+1,fine_max_z-fine_min_z+1)
- var commanded=wire_area()*wire_feed*DT if heat_on and elapsed>PREHEAT and filler else 0.0
+ var commanded=wire_area()*wire_feed*DT if heat_on and elapsed>preheat_seconds and filler else 0.0
  var old_length=wire_length
  var old_other=rod_attached+rod_falling+rod_spilled
  var impact=advance_rod_drop()

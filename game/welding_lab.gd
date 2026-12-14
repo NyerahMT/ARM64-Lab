@@ -2,6 +2,8 @@ extends Node3D
 const U=preload("res://units.gd")
 const Door=preload("res://sectional_door.gd")
 const Solver=preload("res://weld_solver.gd")
+const HMI=preload("res://weld_hmi.gd")
+var operator_ui:Control
 const Surface=preload("res://weld_surface.gdshader")
 const Ceramic=preload("res://weld_ceramic.gdshader")
 const Plasma=preload("res://weld_plasma.gdshader")
@@ -91,7 +93,7 @@ func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
  if smoke:
-  if solver.validate():print("WELD LAB SMOKE PASS");get_tree().quit()
+  if solver.validate() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
   else:push_error("WELD LAB FAIL numerical regression");get_tree().quit(1)
   return
  lighting();architecture();light_lab();build_bench();build_plate();build_torch()
@@ -536,6 +538,7 @@ func _input(event:InputEvent):
  if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_LEFT and not event.pressed:mouse_orbit=false
 func _unhandled_input(event:InputEvent):
  if smoke or visual or not is_instance_valid(camera):return
+ if is_instance_valid(operator_ui) and operator_ui.mode!="LIVE":return
  if event is InputEventScreenTouch:
   if event.pressed:touch_points[event.index]=event.position
   else:touch_points.erase(event.index)
@@ -560,7 +563,17 @@ func _unhandled_input(event:InputEvent):
   elif event.pressed and event.button_index==MOUSE_BUTTON_WHEEL_DOWN:zoom_camera(1.0/1.12)
  elif event is InputEventMouseMotion and mouse_orbit:rotate_camera(event.relative)
  elif event is InputEventMagnifyGesture:zoom_camera(event.factor)
+func validate_hmi()->bool:
+ var h=HMI.new();add_child(h);h.initialize(self,true)
+ var result:bool=h.validate_controls()
+ h.free()
+ return result
 func make_hud():
+ if visual:
+  make_legacy_hud();return
+ var layer=CanvasLayer.new();add_child(layer)
+ operator_ui=HMI.new();layer.add_child(operator_ui);operator_ui.initialize(self)
+func make_legacy_hud():
  var layer=CanvasLayer.new();add_child(layer)
  var root=Control.new();layer.add_child(root);root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);root.mouse_filter=Control.MOUSE_FILTER_IGNORE
  var left=panel(root);left.position=Vector2(22,18)
@@ -657,6 +670,7 @@ func _process(dt:float):
  upload_time+=dt
  if upload_time>=.04:
   upload_time=0.0;update_visuals()
+ if is_instance_valid(operator_ui):operator_ui.tick(dt)
 func shader_check():
  # Force the actual mobile renderer to compile the active material and
  # draw the reflected viewport before starting the longer capture suite.
