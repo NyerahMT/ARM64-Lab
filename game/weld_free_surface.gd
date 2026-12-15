@@ -30,6 +30,16 @@ const SUBSTEPS:int=4
 const WIRE_SIN:float=10.0/sqrt(13.6*13.6+10.0*10.0)
 # Effective shallow molten depth, not a penetration prediction.
 var period_x:int=0
+# Closed-root machined V preparation, independent of deposited filler.
+var groove_depth:float=0.0
+var groove_tan:float=.767326988
+var baseline_volume:float=0.0
+var groove_rows:PackedFloat32Array
+var gravity_cos:PackedFloat32Array
+func groove_at(z_mm:float)->float:
+ return minf(0.0,-groove_depth+absf(z_mm)/maxf(groove_tan,.01)) if period_x>0 else 0.0
+func base_at_row(z:int)->float:
+ return groove_rows[z] if period_x>0 else 0.0
 var pipe_center_mm:float=0.0
 func wrap_delta(x:float)->float:
  var c=float(period_x)*DX
@@ -68,6 +78,16 @@ func reset():
  for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension","solid_floor","drag_mushy","viscosity"]:
   var data=PackedFloat32Array()
   data.resize(N);data.fill(-DEPTH if key=="solid_floor" else 0.0);set(key,data)
+ groove_rows.resize(NZ);groove_rows.fill(0.0)
+ gravity_cos.resize(NX);gravity_cos.fill(1.0)
+ baseline_volume=0.0
+ if period_x>0:
+  for z in range(NZ):
+   groove_rows[z]=groove_at((float(z)-(NZ-1)*.5)*DX)
+   for x in range(period_x):
+    var i=z*NX+x
+    height[i]=groove_rows[z];solid_floor[i]=groove_rows[z]-DEPTH
+    baseline_volume+=height[i]*AREA
  previous=Rect2i();last_retained=0.0;last_rejected=0.0;height_revision+=1
  optical_height.resize(N);optical_height.fill(0.0)
  optical_pair.resize(N*2);optical_pair.fill(0.0)
@@ -105,6 +125,9 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  # Arc stagnation pressure is not measured; this is an order-of-magnitude closure.
  arc_peak_pa=MU0*current*current/(8.0*PI*PI*ARC_SIGMA_M*ARC_SIGMA_M) if heat_on else 0.0
  arc_center_mm=torch_x
+ if period_x>0:
+  var r:float=float(period_x)*DX/TAU
+  for x in range(active.position.x,active.end.x):gravity_cos[x]=cos(wrap_delta(float(x)*DX-torch_x)/r)
  var weight_sum:float=0.0
  var feed_z:float=source_z if is_finite(source_z) else torch_z
  # Model the liquid meniscus as a finite pool-facing source, not a
@@ -201,7 +224,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
 # reduced-order nominal remelt-depth closure, not a penetration prediction.
 func update_melt_phase(i:int,next:float):
  if phase[i]<LIQ and next>=LIQ:
-  solid_floor[i]=maxf(-DEPTH,height[i]-DEPTH)
+  solid_floor[i]=maxf(base_at_row(floori(float(i)/NX))-DEPTH,height[i]-DEPTH)
  phase[i]=next
 func mobile_depth(i:int)->float:
  return maxf(0.0,height[i]-solid_floor[i])
@@ -220,7 +243,7 @@ func pressure(i:int)->float:
  var y_mm=h
  if period_x>0:
   var r=float(period_x)*DX/TAU
-  y_mm=(r+h)*cos(wrap_delta(float(i%NX)*DX-pipe_center_mm)/r)-r
+  y_mm=(r+h)*gravity_cos[i%NX]-r
   cap+=gamma_at(i)*1000.0/maxf(r+h,.1)
  return RHO*G*y_mm*.001+cap+arc_pressure[i]
 # Temperature dependence is a provisional Arrhenius-like rational
@@ -282,11 +305,13 @@ func sample(x_mm:float,z_mm:float)->float:
  var jx=ix+1 if period_x>0 else mini(ix+1,NX-1);var jz=mini(iz+1,NZ-1)
  var a=lerpf(height[idx(ix,iz)],height[idx(jx,iz)],u-ix)
  var b=lerpf(height[idx(ix,jz)],height[idx(jx,jz)],u-ix)
- return lerpf(a,b,v-iz)
+ var h=lerpf(a,b,v-iz)
+ if period_x>0:h+=groove_at(z_mm)-lerpf(groove_rows[iz],groove_rows[jz],v-iz)
+ return h
 func volume()->float:
  var total:float=0.0
  for q in height:total+=q
- return total*AREA
+ return total*AREA-baseline_volume
 func surface_range()->Vector2:
  var low:float=0.0;var high:float=0.0
  for q in height:
@@ -298,14 +323,19 @@ func surface_range()->Vector2:
 func mark_optical_dirty(changed:Rect2i):
  if not changed.has_area():return
  var padded=Rect2i(changed.position-Vector2i(2,1),changed.size+Vector2i(4,2)).intersection(Rect2i(0,0,NX,NZ))
- if period_x>0:padded=Rect2i(0,padded.position.y,period_x+1,padded.size.y)
+ if period_x>0 and (padded.position.x<2 or padded.end.x>=period_x-1):padded=Rect2i(0,padded.position.y,period_x+1,padded.size.y)
  optical_dirty=optical_dirty.merge(padded) if optical_dirty.has_area() else padded
 func optical_pending()->bool:
  return optical_dirty.has_area() or optical_last.has_area()
 func optical_prefilter(x:int,z:int)->float:
  var a=z*NX
  if period_x>0:
-  return (height[idx(x-2,z)]+4.0*height[idx(x-1,z)]+6.0*height[idx(x,z)]+4.0*height[idx(x+1,z)]+height[idx(x+2,z)])/16.0
+  var c=posmod(x,period_x)
+  var m1=c-1 if c>=1 else period_x-1
+  var m2=c-2 if c>=2 else c+period_x-2
+  var p1=c+1 if c+1<period_x else 0
+  var p2=c+2 if c+2<period_x else c+2-period_x
+  return (height[a+m2]+4.0*height[a+m1]+6.0*height[a+c]+4.0*height[a+p1]+height[a+p2])/16.0-groove_rows[z]
  var x0=maxi(0,x-2);var x1=maxi(0,x-1);var x3=mini(NX-1,x+1);var x4=mini(NX-1,x+2)
  return (height[a+x0]+4.0*height[a+x1]+6.0*height[a+x]+4.0*height[a+x3]+height[a+x4])/16.0
 func optical_image(snap:bool=false)->Image:
