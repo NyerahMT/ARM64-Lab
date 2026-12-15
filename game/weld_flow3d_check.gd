@@ -207,13 +207,16 @@ static func run(cubic_only:bool=false)->String:
  var ok:bool=true
  var prior:float=INF
  for n in [16,32,64]:
-  var methods:Array[int]=[5] if cubic_only else [4,1,2]
+  var methods:Array[int]=[]
+  if cubic_only:methods.append(5)
+  else:
+   methods.append(4);methods.append(1);methods.append(2)
   for method in methods:
    var result:Dictionary=gpu_case(rd,shader,pipeline,n,method)
    lines.append(str(result["text"]))
    ok=ok and bool(result["ok"])
    if method>=4:
-    var e:float=float(result["continuum"])
+    var e:float=float(result.get("continuum",INF))
     ok=ok and e<prior
     prior=e
  rd.free_rid(pipeline);rd.free_rid(shader);rd.free()
