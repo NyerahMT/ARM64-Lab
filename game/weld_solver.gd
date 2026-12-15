@@ -883,7 +883,8 @@ func validate_deep_groove()->bool:
  print("WELD DEEP MULTIPASS PASS physical two-pass quarter-inch groove, radial volume and measured cross sections")
  if not validate_side_beads(false):return false
  if not validate_side_beads(true):return false
- return validate_side_beads(true,false)
+ if not validate_side_beads(true,false):return false
+ return validate_stock_120()
 func validate_side_beads(seed_root:bool,geometry_aware:bool=true)->bool:
  # Same root and two offset passes, reverse the order in an independent
  # mirror fixture. Sequential L/R are not physically identical because
@@ -929,6 +930,31 @@ func validate_side_beads(seed_root:bool,geometry_aware:bool=true)->bool:
  print("WELD SIDE FIXTURE PASS mirrored histories; seeded=",int(seed_root))
  if seed_root and geometry_aware:print("WELD SEEDED LAYER PASS 160 A root and 120 A side stringers; numerical integrity only")
  if seed_root and not geometry_aware:print("WELD GEOMETRY COMPARATOR PASS identical fixture with legacy source; compare profiles separately")
+ return true
+func validate_stock_120()->bool:
+ # Exact virtual HMI defaults except 120 A. Both wall choices are tested.
+ # Offsets and short section length are fixture choices, not user data.
+ for wall in [.125,.250]:
+  for guarded in [false,true]:
+   var g=get_script().new()
+   g.configure_pipe(true,2.0,wall,4.0,37.5,.030)
+   g.surface.substrate_guard=guarded
+   g.current=120.0;g.voltage_setpoint=12.0;g.set_speed_ipm(7.1);g.wire_feed=23.6*25.4/60.0
+   g.preheat_seconds=1.3
+   for offset in [0.0,-1.35,1.35]:
+    g.position_pass(18.0,offset)
+    if not g.begin_pass(12.0):return false
+    var before:float=g.deposited;var feed:float=g.wire_commanded
+    var steps:int=0
+    while g.heat_on and steps<500:
+     g.advance();steps+=1
+    for k in range(90):g.advance()
+    var section:Vector4=g.surface.section_metrics(24.0)
+    var capture:float=(g.deposited-before)/maxf(.00001,g.wire_commanded-feed)
+    var error:float=absf(g.surface.filler_volume()-g.deposited)
+    print("WELD STOCK120 PROFILE wall=",wall," guard=",int(guarded)," offset=",offset," capture=",capture," erosion=",section.w," tracer_error=",error," section=",section," samples mm=",g.surface.section_profile(24.0))
+    if g.torch_x<29.99 or not is_finite(section.x) or absf(g.volume()-g.deposited)>.05 or error>.0001:return false
+ print("WELD STOCK120 PASS both wall fixtures and conservative filler inventory; shape comparison report-only")
  return true
 func validate()->bool:
  var t=get_script().new()

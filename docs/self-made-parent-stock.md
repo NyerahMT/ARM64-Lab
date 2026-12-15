@@ -1,0 +1,7 @@
+# Virtual bevel stock protection
+
+The completed 49465001038 run measured radial profile depression of 0.477508 and 0.718181 mm below the original bevel. The legacy closure allows a nominal 1 mm mobile substrate column and applies a full wetting boundary even to a shallow mobile skin. The game now tracks a conservative filler-volume tracer and limits parent-stock mobility in bevel rows separately from the existing filler remelt depth. The existing center-root closure and bead allocator are preserved. The new parent allowance is a deliberately provisional grid-scale constraint (0.45 fine cells), not a measured fusion depth. No material is created or clipped from the completed geometry. A shallow-skin contact-angle blend reduces discontinuous ghost curvature. Mixed-column tracer transport is an approximation, not metallurgy.
+
+Exact 120 A HMI-default program regression: 12 V, 7.1 IPM, 23.6 IPM, default wire diameter; 0.125 and 0.250 inch virtual walls, with matched guard-off and guard-on comparisons. Chosen offsets and short pass length are test assumptions. Measure capture, raw profiles, erosion, volume and tracer conservation. Unit checks include repeated melt, filler mobility, and conservative transport. Do not infer a validated physical weld or claim visual improvement until tests and device checks complete.
+
+Thermal surface-area and depth corrections are deliberately deferred until the guarded comparison is measured; changing thermal capacity simultaneously could obscure the cause of a wire capture regression.

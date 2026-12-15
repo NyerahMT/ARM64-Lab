@@ -69,6 +69,11 @@ func wrap_delta(x:float)->float:
 func x_left(i:int)->int:return i+period_x-1 if period_x>0 and i%NX==0 else i-1
 func x_right(i:int)->int:return i-period_x+1 if period_x>0 and i%NX==period_x-1 else i+1
 var geometry_aware_deposition:bool=true # experimental groove-only comparison switch
+var substrate_guard:bool=true # virtual geometry closure; legacy comparator can disable
+# Filler as equivalent radial volume per nominal cell area (mm).
+# Mixed-column tracer, not a metallurgical composition model.
+var filler_q:PackedFloat64Array
+var episode_parent:PackedFloat32Array
 var gamma_slope:float=DGAMMA_DT
 var arc_peak_pa:float=0.0
 var arc_center_mm:float=0.0
@@ -105,6 +110,8 @@ func reset():
  for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension","solid_floor","episode_surface","drag_mushy","viscosity"]:
   var data=PackedFloat32Array()
   data.resize(N);data.fill(-DEPTH if key=="solid_floor" else 0.0);set(key,data)
+ filler_q.resize(N);filler_q.fill(0.0)
+ episode_parent.resize(N);episode_parent.fill(0.0)
  groove_rows.resize(NZ);groove_rows.fill(0.0)
  gravity_cos.resize(NX);gravity_cos.fill(1.0)
  baseline_volume=0.0
@@ -113,7 +120,7 @@ func reset():
    groove_rows[z]=groove_at((float(z)-(NZ-1)*.5)*DX)
    for x in range(period_x):
     var i=z*NX+x
-    height[i]=groove_rows[z];episode_surface[i]=height[i];solid_floor[i]=groove_rows[z] if groove_enabled() else groove_rows[z]-DEPTH
+    height[i]=groove_rows[z];episode_surface[i]=height[i];episode_parent[i]=height[i];solid_floor[i]=groove_rows[z] if groove_enabled() else groove_rows[z]-DEPTH
     baseline_volume+=volume_depth(height[i])*AREA
  previous=Rect2i();dt_clock=0.0;last_retained=0.0;last_rejected=0.0;height_revision+=1
  optical_height.resize(N);optical_height.fill(0.0)
@@ -230,6 +237,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
   for i in deposit_nodes:
    var dh=feed_volume*weights[i]/(full_weight*AREA)
    height[i]=radial_height(volume_depth(height[i])+dh) if period_x>0 else height[i]+dh
+   if groove_enabled():filler_q[i]+=dh
    last_retained+=dh*AREA
   last_rejected=maxf(0.0,feed_volume-last_retained)
  var sub_dt=dt/SUBSTEPS
@@ -288,13 +296,22 @@ func update_melt_phase(i:int,next:float):
   if next<LIQ:
    solid_floor[i]=height[i];episode_surface[i]=height[i]
   else:
-   if phase[i]<LIQ:episode_surface[i]=height[i]
+   if phase[i]<LIQ:
+    episode_surface[i]=height[i]
+    episode_parent[i]=radial_height(volume_depth(height[i])-filler_q[i])
    # Anchor remelting to the pre-existing surface for this episode,
    # never chase a capillary depression down into the same substrate.
    # Existing deposited stock participates above the original root.
    var remelt:float=minf(DEPTH*clampf(next,0.0,1.0),maxf(0.0,pipe_wall_mm+episode_surface[i]-.1))
    var deepest:float=maxf(-pipe_wall_mm+.1,base-DEPTH)
    var target:float=maxf(deepest,episode_surface[i]-remelt)
+   # Independently limit virtual parent-stock mobility at the bevel.
+   # Filler can still reflow. The allowance is a grid-scale game-model
+   # constraint, not physical fusion depth or a weld acceptance rule.
+   if substrate_guard and is_bevel_row(floori(float(i)/NX)):
+    var allowance:float=DX*.45
+    var parent_floor:float=maxf(base-allowance,episode_parent[i]-allowance*clampf(next,0.0,1.0))
+    target=maxf(target,parent_floor)
    if phase[i]<LIQ or next>phase[i]:solid_floor[i]=minf(height[i],target)
    elif next<phase[i]:
     solid_floor[i]=minf(height[i],maxf(solid_floor[i],height[i]-mobile_depth(i)*next/maxf(phase[i],.00001)))
@@ -302,6 +319,15 @@ func update_melt_phase(i:int,next:float):
   if phase[i]<LIQ and next>=LIQ:
    solid_floor[i]=maxf(base_at_row(floori(float(i)/NX))-DEPTH,height[i]-DEPTH)
  phase[i]=next
+func is_bevel_row(row:int)->bool:
+ if row<=0 or row>=NZ-1 or row==floori(float(NZ-1)*.5):return false
+ return groove_rows[row]<-.0001 or groove_rows[row-1]<-.0001 or groove_rows[row+1]<-.0001
+func filler_volume()->float:
+ var sum:float=0.0
+ if not groove_enabled():return 0.0
+ for z in range(NZ):
+  for x in range(period_x):sum+=filler_q[idx(x,z)]
+ return sum*AREA
 func mobile_depth(i:int)->float:
  return maxf(0.0,height[i]-solid_floor[i])
 func gamma_at(i:int)->float:
@@ -324,7 +350,13 @@ func capillary_face(i:int,j:int)->float:
  # The contact line meets the actual frozen prior bead or workpiece.
  # Original bevel normals are irrelevant once the groove is filled.
  var beta:float=atan((episode_surface[j]-episode_surface[i])/DX)
- return sin(GROOVE_CONTACT_ANGLE-beta)
+ var meniscus:float=sin(GROOVE_CONTACT_ANGLE-beta)
+ # A shallow mobile skin is not a resolved meniscus. Avoid imposing
+ # full contact-angle curvature on a virtually dry cell at the bevel.
+ if substrate_guard and is_bevel_row(floori(float(i)/NX)):
+  var support:float=smoothstep(0.0,DX,mobile_depth(i))
+  return lerpf(actual,meniscus,support)
+ return meniscus
 func capillary_stiffness(i:int,j:int)->float:
  var derivative:float=slope_derivative(height[i]-height[j])
  return derivative*wet_neighbor_weight(j) if groove_enabled() else derivative
@@ -399,7 +431,16 @@ func move_edge(i:int,j:int,old_rate:float,dt:float)->float:
    height[i]=radial_height(qi-delta);height[j]=radial_height(qj+delta)
   else:height[i]=hi-delta;height[j]=hj+delta
   var residual=pressure(i)-pressure(j)+shear+memory-(resistance+inertia)*delta
-  if absf(residual)<=absf(rhs)+.001:return delta/dt
+  if absf(residual)<=absf(rhs)+.001:
+   if groove_enabled():
+    # Move the tracer with the accepted conservative face transfer.
+    if delta>0.0 and donor_i>1e-10:
+     var moved:float=minf(filler_q[i],delta*minf(1.0,filler_q[i]/donor_i))
+     filler_q[i]-=moved;filler_q[j]+=moved
+    elif delta<0.0 and donor_j>1e-10:
+     var moved:float=minf(filler_q[j],-delta*minf(1.0,filler_q[j]/donor_j))
+     filler_q[j]-=moved;filler_q[i]+=moved
+   return delta/dt
   delta*=.5
  height[i]=hi;height[j]=hj
  return 0.0
@@ -437,6 +478,7 @@ func validate_filled_optics()->bool:
  return true
 func validate_groove_contact()->bool:
  var g=get_script().new()
+ g.substrate_guard=false # existing comparator assertions
  g.period_x=200;g.groove_depth=2.413;g.groove_tan=tan(deg_to_rad(37.5));g.pipe_wall_mm=3.175;g.reset()
  var c:int=g.idx(100,34)
  var side:int=g.idx(100,35)
@@ -477,9 +519,33 @@ func validate_groove_contact()->bool:
  g.height[a]-=.2
  g.update_melt_phase(a,.8)
  if absf(g.episode_surface[a]-anchor)>.00001 or g.solid_floor[a]<anchor-.80001:return false
+ if not validate_substrate_guard():return false
  print("WELD OVERLAP BOUNDARY PASS actual prior bead contact geometry and fixed remelt anchor")
  print("WELD RADIAL VOLUME PASS annular-sector deposition and conservative transfer")
  print("WELD GROOVE CONTACT PASS phase-limited wall mobility, wetting boundary, root stock, freeze/remelt and conservation")
+ return true
+func validate_substrate_guard()->bool:
+ var g=get_script().new()
+ g.period_x=200;g.groove_depth=5.588;g.groove_tan=tan(deg_to_rad(37.5));g.pipe_wall_mm=6.35;g.reset()
+ var i:int=g.idx(100,38);var j:int=g.idx(101,38)
+ var base:float=g.height[i]
+ g.update_melt_phase(i,1.0);g.update_melt_phase(j,1.0)
+ if g.mobile_depth(i)>DX*.45+.00001 or g.mobile_depth(i)<=0.0:return false
+ # Two separate melt episodes cannot progressively excavate the bevel.
+ g.height[i]=g.solid_floor[i]
+ g.update_melt_phase(i,0.0);g.update_melt_phase(i,1.0)
+ if g.solid_floor[i]<base-DX*.45-.00001:return false
+ # Put a known amount of filler on the same cell and exercise transfer.
+ var q:float=.5
+ g.height[i]=g.radial_height(g.volume_depth(g.height[i])+q);g.filler_q[i]=q
+ g.update_melt_phase(i,0.0);g.update_melt_phase(i,1.0)
+ if g.mobile_depth(i)<=DX*.45:return false
+ var mass:float=g.volume();var tracer:float=g.filler_volume()
+ g.thermal[i]=1723.0;g.thermal[j]=1723.0
+ for k in range(20):g.move_edge(i,j,0.0,.001)
+ if absf(g.volume()-mass)>.0001 or absf(g.filler_volume()-tracer)>.000001:return false
+ if g.filler_q[j]<=0.0 or g.height[i]<base-DX*.45-.00001:return false
+ print("WELD PARENT STOCK PASS repeated melt bound, separate filler mobility and conservative tracer transport")
  return true
 func volume()->float:
  var total:float=0.0
