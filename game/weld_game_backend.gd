@@ -1,7 +1,7 @@
 extends Control
 # Independent arcade gameplay backend. All positions and rates are arbitrary
 # scene units. No process settings, engineering predictions or legacy solver.
-const Wave=preload("res://weld_ripple_demo.gd")
+const Fluid=preload("res://game_fluid.gd")
 const START:float=-1.6
 const END:float=1.6
 const SEGMENTS:int=96
@@ -113,7 +113,9 @@ var orbit_pitch:float=.57
 var orbit_distance:float=4.8
 var view_focus:bool=true
 var follow_x:float=START
-var wave
+var fluid
+var fluid_clock:float=0.0
+var stir_enabled:bool=true
 var effect_mat:ShaderMaterial
 var status:Label
 var go:Button
@@ -213,15 +215,15 @@ func orbit_input(event:InputEvent):
   orbit_distance=clampf(orbit_distance/maxf(event.factor,.01),1.0,7.0)
 const FX_SHADER:String="""shader_type spatial;
 render_mode cull_disabled;
-uniform sampler2D wave_field : filter_linear, repeat_enable;
+uniform sampler2D dye_field : filter_linear, repeat_enable;
 uniform bool animated=false;
 void fragment(){
  vec2 uv=UV*2.0;
  float h=0.0;
  if(animated){
-  h=texture(wave_field,uv).r;
-  float x=texture(wave_field,uv+vec2(.03125,0.0)).r-texture(wave_field,uv-vec2(.03125,0.0)).r;
-  float y=texture(wave_field,uv+vec2(0.0,.03125)).r-texture(wave_field,uv-vec2(0.0,.03125)).r;
+  h=texture(dye_field,uv).r;
+  float x=texture(dye_field,uv+vec2(.03125,0.0)).r-texture(dye_field,uv-vec2(.03125,0.0)).r;
+  float y=texture(dye_field,uv+vec2(0.0,.03125)).r-texture(dye_field,uv-vec2(0.0,.03125)).r;
   NORMAL=normalize(NORMAL+TANGENT*x*.4+BINORMAL*y*.4);
  }
  ALBEDO=vec3(.6,.44,.24);METALLIC=.45;ROUGHNESS=.24;
@@ -262,17 +264,17 @@ func _ready():
  var pool=SphereMesh.new();pool.radius=.5;pool.height=1.0;pool.radial_segments=24;pool.rings=12
  effect_mat=ShaderMaterial.new();var shader=Shader.new();shader.code=FX_SHADER;effect_mat.shader=shader
  effect=part(tool,pool,Vector3(0,.04,0),effect_mat);effect.scale=Vector3(.24,.065,.23)
- wave=Wave.new();wave.material_feed=true;wave.hide();add_child(wave)
- if wave.ready_gpu and wave.material_texture!=null:
-  effect_mat.set_shader_parameter("wave_field",wave.material_texture);effect_mat.set_shader_parameter("animated",true)
- wave.set_process(false)
+ fluid=Fluid.new();add_child(fluid)
+ if fluid.ready_gpu and fluid.texture!=null:
+  effect_mat.set_shader_parameter("dye_field",fluid.texture);effect_mat.set_shader_parameter("animated",true)
  var controls=HBoxContainer.new();layout.add_child(controls)
  go=button(controls,"START / RESUME",func():
   if game.position<END:game.running=true;game.held=false;edit_mode=false)
  hold=button(controls,"HOLD",func(): 
   if game.running:game.held=not game.held)
  button(controls,"STOP",func():game.running=false;game.held=false)
- button(controls,"NEW WORKPIECE",func():game.reset())
+ button(controls,"NEW WORKPIECE",func():game.reset();fluid.reset_state();fluid_clock=0.0)
+ button(controls,"STIR",func():stir_enabled=not stir_enabled)
  edit_button=button(controls,"ERASE VISUAL",func():edit_mode=not edit_mode)
  button(controls,"FOLLOW / OVERVIEW",func():view_focus=not view_focus;orbit_distance=2.6 if view_focus else 5.6)
  status=Label.new();layout.add_child(status)
@@ -296,20 +298,26 @@ func refresh():
  effect.visible=game.running
  go.disabled=game.position>=END or (game.running and not game.held)
  hold.disabled=not game.running;hold.text="RESUME" if game.held else "HOLD"
- if is_instance_valid(wave):wave.set_process(game.running and wave.ready_gpu)
+ if is_instance_valid(fluid) and not fluid.ready_gpu:effect_mat.set_shader_parameter("animated",false)
  var state:String="COMPLETE" if game.position>=END else ("HOLD" if game.held else ("RUNNING" if game.running else "READY / STOPPED"))
- status.text="%s | progress %.0f%% | %.1f FPS | legacy steps 0 | %s | %s"%[state,100.0*game.placed/SEGMENTS,fps,"GPU wave" if wave.ready_gpu else "static FX","erase cosmetic surface" if edit_mode else "game graphics only"]
+ var fluid_info:String="game fluid %d steps / %.2f ms / div %.5f | stir %s"%[fluid.ticks,fluid.cost_ms,fluid.divergence,"ON" if stir_enabled else "OFF"] if fluid.ready_gpu else fluid.message
+ status.text="%s | %.0f%% | %.1f FPS | legacy steps 0 | %s"%[state,100.0*game.placed/SEGMENTS,fps,fluid_info]
 func graphics_pattern()->PackedFloat32Array:
  var pattern=PackedFloat32Array()
- if not is_instance_valid(wave) or not wave.ready_gpu or wave.field.size()!=2*Wave.N*Wave.N:return pattern
+ if not is_instance_valid(fluid) or not fluid.ready_gpu or fluid.field.size()!=4*Fluid.N*Fluid.N:return pattern
  pattern.resize(MAP_H)
  for j in range(MAP_H):
-  var index:int=Wave.at_xy(Wave.N/2,roundi(float(j)*(Wave.N-1)/(MAP_H-1)))
-  var h:float=wave.field[index]
+  var index:int=Fluid.index(Fluid.N/2,roundi(float(j)*(Fluid.N-1)/(MAP_H-1)))+2
+  var h:float=fluid.field[index]*2.0-1.0
   pattern[j]=clampf(h,-1.0,1.0) if is_finite(h) else 0.0
  return pattern
 func _process(dt:float):
- if game.running and not game.held:game.advance(dt,graphics_pattern())
+ if game.running:
+  fluid_clock+=dt
+  if fluid_clock>=1.0/30.0:
+   fluid_clock=fmod(fluid_clock,1.0/30.0)
+   fluid.advance(stir_enabled)
+  if not game.held:game.advance(dt,graphics_pattern())
  refresh_camera(dt)
  frame_clock+=dt;frame_count+=1
  if frame_clock>=.5:
