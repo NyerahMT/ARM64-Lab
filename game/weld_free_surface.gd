@@ -36,6 +36,23 @@ var pipe_wall_mm:float=3.175
 # Nominal wetting closure, not measured for this heat chemistry.
 const GROOVE_CONTACT_ANGLE:float=PI/4.0
 func groove_enabled()->bool:return period_x>0 and groove_depth>.0001
+# Exact radial volume per unit nominal OD area. R, h and q are mm.
+# q = ((R+h)^2-R^2)/(2R), dq/dh = (R+h)/R.
+# Flat plate is the R -> infinity limit.
+func volume_depth(h:float)->float:
+ if period_x<=0:return h
+ var r:float=float(period_x)*DX/TAU
+ return h*(1.0+h/(2.0*r))
+func radial_height(q:float)->float:
+ if period_x<=0:return q
+ var r:float=float(period_x)*DX/TAU
+ return 2.0*q/(1.0+sqrt(maxf(.000001,1.0+2.0*q/r)))
+func radial_compliance(h:float)->float:
+ if period_x<=0:return 1.0
+ var r:float=float(period_x)*DX/TAU
+ return r/maxf(r+h,.1)
+func cell_mobile_volume(i:int)->float:
+ return maxf(0.0,volume_depth(height[i])-volume_depth(solid_floor[i]))
 var groove_tan:float=.767326988
 var baseline_volume:float=0.0
 var groove_rows:PackedFloat32Array
@@ -91,7 +108,7 @@ func reset():
    for x in range(period_x):
     var i=z*NX+x
     height[i]=groove_rows[z];solid_floor[i]=groove_rows[z] if groove_enabled() else groove_rows[z]-DEPTH
-    baseline_volume+=height[i]*AREA
+    baseline_volume+=volume_depth(height[i])*AREA
  previous=Rect2i();last_retained=0.0;last_rejected=0.0;height_revision+=1
  optical_height.resize(N);optical_height.fill(0.0)
  optical_pair.resize(N*2);optical_pair.fill(0.0)
@@ -188,7 +205,8 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  if weight_sum>0.00001 and full_weight>0.00001:
   for i in deposit_nodes:
    var dh=feed_volume*weights[i]/(full_weight*AREA)
-   height[i]+=dh;last_retained+=dh*AREA
+   height[i]=radial_height(volume_depth(height[i])+dh) if period_x>0 else height[i]+dh
+   last_retained+=dh*AREA
   last_rejected=maxf(0.0,feed_volume-last_retained)
  var sub_dt=dt/SUBSTEPS
  # Nonlinear capillary energy is minimized by conservative, implicit
@@ -329,9 +347,19 @@ func move_edge(i:int,j:int,old_rate:float,dt:float)->float:
  var shared=slope_derivative(hi-hj)
  if groove_enabled():shared*=.5*(wet_neighbor_weight(i)+wet_neighbor_weight(j))
  var stiffness=(gi*(si+shared)+gj*(sj+shared))/(DX_M*DX)+2.0*RHO*G*.001
- var delta=clampf(rhs/(maxf(stiffness,1.0)+resistance+inertia),-dj,di)
+ # Flux history and delta are equivalent volume per nominal cell area,
+ # not radial displacement. Convert both endpoints with the same metric.
+ var qi:float=hi;var qj:float=hj
+ var donor_i:float=di;var donor_j:float=dj
+ if period_x>0:
+  qi=volume_depth(hi);qj=volume_depth(hj)
+  donor_i=cell_mobile_volume(i);donor_j=cell_mobile_volume(j)
+  stiffness*=.5*(radial_compliance(hi)+radial_compliance(hj))
+ var delta=clampf(rhs/(maxf(stiffness,1.0)+resistance+inertia),-donor_j,donor_i)
  for attempt in range(6):
-  height[i]=hi-delta;height[j]=hj+delta
+  if period_x>0:
+   height[i]=radial_height(qi-delta);height[j]=radial_height(qj+delta)
+  else:height[i]=hi-delta;height[j]=hj+delta
   var residual=pressure(i)-pressure(j)+shear+memory-(resistance+inertia)*delta
   if absf(residual)<=absf(rhs)+.001:return delta/dt
   delta*=.5
@@ -375,12 +403,47 @@ func validate_groove_contact()->bool:
  if g.mobile_depth(side)>.00001 or g.move_edge(c,side,0.0,.001)!=0.0 or g.height[side]!=frozen:return false
  g.update_melt_phase(side,.05)
  if g.mobile_depth(side)>.05001:return false
+ # Radial fill and flow conserve the annular-sector volume even when
+ # the donor and receiver sit at different radii.
+ var q:float=g.volume_depth(-2.413)
+ if absf(g.radial_height(q)+2.413)>.000001:return false
+ if g.radial_compliance(-2.413)<=1.0:return false
+ var pre:float=g.volume()
+ var add:float=.125
+ g.height[c]=g.radial_height(g.volume_depth(g.height[c])+add/AREA)
+ if absf(g.volume()-pre-add)>.0001:return false
+ print("WELD RADIAL VOLUME PASS annular-sector deposition and conservative transfer")
  print("WELD GROOVE CONTACT PASS phase-limited wall mobility, wetting boundary, root stock, freeze/remelt and conservation")
  return true
 func volume()->float:
  var total:float=0.0
- for q in height:total+=q
+ if period_x>0:
+  for z in range(NZ):
+   var r:int=z*NX
+   for x in range(period_x):total+=volume_depth(height[r+x])
+ else:
+  for q in height:total+=q
  return total*AREA-baseline_volume
+# Numeric cross section at a material coordinate, independent of optics.
+# x: geometric added area, y: remaining below nominal OD, z: area above OD,
+# w: maximum depression below the original machined profile (all mm units).
+func section_metrics(x_mm:float)->Vector4:
+ var out=Vector4.ZERO
+ for z in range(NZ):
+  var zz:float=(float(z)-(NZ-1)*.5)*DX
+  var h:float=sample(x_mm,zz)
+  var base:float=groove_at(zz)
+  var weight:float=.5 if z==0 or z==NZ-1 else 1.0
+  out.x+=(h-base)*DX*weight
+  out.y+=maxf(0.0,-h)*DX*weight
+  out.z+=maxf(0.0,h)*DX*weight
+  out.w=maxf(out.w,base-h)
+ return out
+func section_profile(x_mm:float)->PackedFloat32Array:
+ var out=PackedFloat32Array()
+ for z in range(NZ):
+  out.append(sample(x_mm,(float(z)-(NZ-1)*.5)*DX))
+ return out
 func surface_range()->Vector2:
  var low:float=0.0;var high:float=0.0
  for q in height:

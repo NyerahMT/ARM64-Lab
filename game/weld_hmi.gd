@@ -749,7 +749,7 @@ func jog_axis(direction:int):
    s.position_pass(s.torch_x,s.cross_center+direction*.5)
   "TORCH Z":
    if s.avc_enabled:event_log("Disable AVC before manual torch Z");return
-   s.avc_offset=clampf(s.avc_offset+direction*.254,-3.0,8.0)
+   s.avc_offset=s.clamp_torch_offset(s.avc_offset+direction*.254)
   "FILLER X":s.rod_x=clampf(s.rod_x+direction*.5,-5.0,5.0)
   "FILLER Z":s.rod_height=clampf(s.rod_height+direction*.5,-3.0,5.0)
   "FILLER FEED":
@@ -793,6 +793,9 @@ func show_review():
  halt();lab.paused=true
  var s=lab.solver
  review_text.text="Program: %s\nTravel: %.2f in   |   Filler deposited: %.4f in³\nPeak currently: %.0f °F   |   Spilled filler: %.4f in³\nVolume balance: %.6f in³\nResult is simulated, not a weld qualification."%[active_program,(s.torch_x-s.pass_origin)/25.4,s.deposited/16387.064,s.max_temp*1.8-459.67,s.rod_spilled/16387.064,absf(s.volume()-s.deposited)/16387.064]
+ if s.pipe_mode():
+  var section:Vector4=s.surface.section_metrics((s.pass_origin+s.torch_x)*.5)
+  review_text.text+="\nMid-pass section: %.5f in² added / %.5f in² below OD\nAbove OD: %.5f in² / maximum local erosion %.3f in"%[section.x/645.16,section.y/645.16,section.z/645.16,section.w/25.4]
  show_page("REVIEW")
 
 func tick(dt:float):

@@ -70,6 +70,21 @@ func circumference()->float:return float(pipe_cells)*DX
 func pipe_radius()->float:return circumference()/TAU
 func pipe_rpm()->float:return travel*60.0/maxf(circumference(),.001)
 func start_coordinate()->float:return 0.0 if pipe_mode() else START
+# Machine height limits are relative to the available prepared surface,
+# not an arbitrary flat-plate datum. No live snapping of the height motor.
+func min_torch_offset()->float:
+ return -3.0-surface.groove_depth if pipe_mode() else -3.0
+func clamp_torch_offset(value:float)->float:
+ return clampf(value,min_torch_offset(),8.0)
+func approach_pipe_arc():
+ if not pipe_mode() or not avc_enabled or heat_on:return
+ var desired:float=clampf(arc_length_at(current,voltage_setpoint),.30,8.0)
+ avc_offset=clamp_torch_offset(surface.sample(torch_x,torch_z)+desired-ARC_NOMINAL_GAP)
+ avc_velocity=0.0
+ arc_gap=ARC_NOMINAL_GAP+avc_offset-surface.sample(torch_x,torch_z)
+ avc_feedback=arc_voltage_at(current,arc_gap)
+ # A cold setup move changes geometry, not the commanded wire motor.
+ advance_wire(0.0)
 func configure_pipe(enabled:bool,diameter_in:float=2.0,wall_in:float=.125,length_in:float=4.0,bevel_deg:float=37.5,land_in:float=.030):
  pipe_cells=clampi(roundi(diameter_in*25.4*PI/DX),80,NX-1) if enabled else 0
  pipe_wall_mm=clampf(wall_in*25.4,1.0,maxf(1.0,pipe_radius()*.45)) if enabled else 3.175
@@ -81,15 +96,28 @@ func configure_pipe(enabled:bool,diameter_in:float=2.0,wall_in:float=.125,length
  surface.groove_depth=pipe_wall_mm-pipe_land_mm if enabled and pipe_bevel_deg>0.0 else 0.0
  surface.groove_tan=tan(deg_to_rad(maxf(pipe_bevel_deg,1.0)))
  reset();heat_on=false;stopped=true
+ approach_pipe_arc()
 func periodic_delta(x:float)->float:
  return fposmod(x+circumference()*.5,circumference())-circumference()*.5 if pipe_mode() else x
+# Convert a physical tangent-plane offset to the material arc coordinate.
+# Deep V roots have a smaller local radius than the nominal OD.
+func material_coordinate(x:float,z:float)->float:
+ if not pipe_mode():return x
+ var dx:float=periodic_delta(x-torch_x)
+ var r:float=pipe_radius()
+ var s:float=torch_x+r*asin(clampf(dx/r,-.9999,.9999))
+ # Fixed point inversion of x=(R+h(s,z))*sin((s-s0)/R).
+ for k in range(2):
+  var local_radius:float=maxf(.1,r+surface.sample(s,z))
+  s=torch_x+r*asin(clampf(dx/local_radius,-.9999,.9999))
+ return s
 func work_height(x:float,z:float)->float:
  if not pipe_mode():return surface.sample(x,z)
- var dx=periodic_delta(x-torch_x)
- var r=pipe_radius()
+ var dx:float=periodic_delta(x-torch_x)
+ var r:float=pipe_radius()
  if absf(dx)>=r:return -r
- var s= torch_x+r*asin(clampf(dx/r,-1.0,1.0))
- var outer=r+surface.sample(s,z)
+ var s:float=material_coordinate(x,z)
+ var outer:float=r+surface.sample(s,z)
  return sqrt(maxf(0.0,outer*outer-dx*dx))-r
 var elapsed:float=0
 var pass_started:float=0.0
@@ -248,7 +276,7 @@ func apply_operator_axes(dt:float)->bool:
  var old_cross=cross_center
  cross_center=clampf(cross_center+operator_torch.x*2.0*dt,-8.0,8.0)
  torch_z+=cross_center-old_cross
- avc_offset=clampf(avc_offset+operator_torch.y*1.25*dt,-3.0,8.0)
+ avc_offset=clamp_torch_offset(avc_offset+operator_torch.y*1.25*dt)
  rod_x=clampf(rod_x+operator_wire.x*1.5*dt,-5.0,5.0)
  rod_height=clampf(rod_height+operator_wire.y*1.5*dt,-3.0,5.0)
  if not heat_on:
@@ -266,6 +294,9 @@ func begin_pass(length_mm:float)->bool:
  pass_origin=torch_x;pass_started=elapsed;pass_deposit_start=deposited
  program_end=torch_x+maxf(.5,length_mm) if pipe_mode() else minf(END,torch_x+maxf(.5,length_mm))
  cross_center=clampf(cross_center,-8.0,8.0);torch_z=cross_center;weave_phase=0.0
+ # Simulate the cold setup approach before igniting a deep groove.
+ # AVC-off starts keep the operator's actual manual torch position.
+ if pipe_mode() and avc_enabled:approach_pipe_arc()
  pass_count+=1;stopped=false;heat_on=true
  arc_gap=ARC_NOMINAL_GAP+avc_offset-surface.sample(torch_x,torch_z)
  voltage=arc_voltage_at(actual_current(),arc_gap);avc_feedback=arc_voltage_at(current,arc_gap)
@@ -293,7 +324,7 @@ func update_avc(dt:float):
  var command=clampf(error*3.0,-AVC_MAX_RATE,AVC_MAX_RATE) if avc_enabled and not avc_manual_override and absf(error)>AVC_DEADBAND_V else 0.0
  if avc_manual_override:avc_velocity=0.0
  avc_velocity=move_toward(avc_velocity,command,AVC_ACCEL*dt)
- avc_offset=clampf(avc_offset+avc_velocity*dt,-3.0,8.0)
+ avc_offset=clamp_torch_offset(avc_offset+avc_velocity*dt)
  arc_gap=ARC_NOMINAL_GAP+avc_offset-surface.sample(torch_x,torch_z)
  voltage=arc_voltage_at(actual_current(),arc_gap)
  if arc_gap<.25:
@@ -327,7 +358,7 @@ func rod_radius_mm(volume_mm3:float)->float:
 func rod_clearance()->float:
  return rod_tip_cached.y+avc_offset-rod_rim_height()-work_height(torch_x+rod_contact_x(),torch_z)
 func rod_phase_at(x_mm:float,z_mm:float)->float:
- var u=fposmod(x_mm/DX,float(pipe_cells)) if pipe_mode() else clampf(x_mm/DX,0.0,float(NX-1))
+ var u=fposmod(material_coordinate(x_mm,z_mm)/DX,float(pipe_cells)) if pipe_mode() else clampf(x_mm/DX,0.0,float(NX-1))
  var v=clampf(z_mm/DX+float(NZ-1)*.5,0.0,float(NZ-1))
  var x=floori(u);var z=floori(v)
  var x1=x+1 if pipe_mode() else mini(x+1,NX-1);var z1=mini(z+1,NZ-1)
@@ -611,7 +642,7 @@ func advance():
  if not wire_in_contact:rod_detach_if_unstable()
  # Use geometric end-face center for the finite transfer footprint.
  # Lower rim is for collision only; neither point follows the pool.
- var transfer_x=rod_tip_cached.x
+ var transfer_x=material_coordinate(torch_x+rod_tip_cached.x,torch_z)-torch_x if pipe_mode() else rod_tip_cached.x
  # Estimate the energy available for melting wire from the same footprint
  # used by the thermal sink. A cold contact stalls instead of depositing.
  var nodes:Array[int]=[]
@@ -649,7 +680,7 @@ func advance():
  if impact.w>0.0:
   if rod_phase_at(impact.x,impact.z)>Fine.LIQ:
    impact_offer=impact.w
-   source_x=impact.x;source_z=impact.z
+   source_x=material_coordinate(impact.x,impact.z);source_z=impact.z
    # Only one conservative source per step; defer contact transfer.
    contact_melt=0.0;attached_offer=0.0
   else:store_rod_spatter(impact,impact.w)
@@ -747,6 +778,41 @@ func validate_pipe()->bool:
  print("WELD PIPE SEAM PASS mass, momentum and optical endpoint")
  if not p.surface.validate_groove_contact():return false
  print("WELD PIPE PASS periodic conduction, wrapped contact sampling, unbounded travel and full revolution command; OD in=",2.0*p.pipe_radius()/25.4)
+ return validate_deep_groove()
+func validate_deep_groove()->bool:
+ var g=get_script().new()
+ g.configure_pipe(true,2.0,.250,4.0,37.5,.030)
+ g.current=160.0;g.voltage_setpoint=12.0;g.set_speed_ipm(7.1);g.wire_feed=23.6*25.4/60.0
+ g.preheat_seconds=1.3
+ var target:float=arc_length_at(g.current,g.voltage_setpoint)
+ var start_z:float=g.surface.sample(0,0)
+ g.approach_pipe_arc()
+ if g.avc_offset>=-3.0 or absf(g.arc_gap-target)>.0001:return false
+ var offset:float=2.0
+ var sc:float=g.material_coordinate(offset,0.0)
+ if absf((g.pipe_radius()+g.surface.sample(sc,0.0))*sin(sc/g.pipe_radius())-offset)>.001:return false
+ if absf(g.work_height(offset,0.0)-(sqrt(pow(g.pipe_radius()+start_z,2.0)-offset*offset)-g.pipe_radius()))>.001:return false
+ print("WELD DEEP APPROACH PASS quarter-inch wall; root mm=",start_z," offset mm=",g.avc_offset," gap mm=",g.arc_gap)
+ var section_x:float=24.0
+ var before:Vector4=g.surface.section_metrics(section_x)
+ var previous_mass:float=0.0
+ var previous_area:float=0.0
+ for pass_index in range(2):
+  g.position_pass(18.0,0.0)
+  if not g.begin_pass(12.0):return false
+  var start_mass:float=g.deposited
+  var start_feed:float=g.wire_commanded
+  var steps:int=0
+  while g.heat_on and steps<500:
+   g.advance();steps+=1
+  for k in range(90):g.advance()
+  var metrics:Vector4=g.surface.section_metrics(section_x)
+  var capture:float=(g.deposited-start_mass)/maxf(.00001,g.wire_commanded-start_feed)
+  print("WELD DEEP PROFILE pass=",pass_index+1," capture=",capture," deposited mm3=",g.deposited," section=",metrics," samples mm=",g.surface.section_profile(section_x))
+  if g.torch_x<29.99 or g.deposited<=previous_mass+.10 or absf(g.volume()-g.deposited)>.05 or not is_finite(metrics.x) or metrics.x<=previous_area:return false
+  previous_mass=g.deposited;previous_area=metrics.x
+ if before.y<=0.0:return false
+ print("WELD DEEP MULTIPASS PASS physical two-pass quarter-inch groove, radial volume and measured cross sections")
  return true
 func validate()->bool:
  var t=get_script().new()
