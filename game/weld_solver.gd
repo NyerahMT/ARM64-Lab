@@ -11,8 +11,8 @@ const WIRE_COS:float=13.6/sqrt(13.6*13.6+10.0*10.0)
 const WIRE_GUIDE_X_MM:float=WIRE_ENTRY_MM+(WIRE_GUIDE_Y_MM-WIRE_DIAMETER_MM*.5*WIRE_COS)*WIRE_COS/Fine.WIRE_SIN-WIRE_DIAMETER_MM*.5*Fine.WIRE_SIN-.35
 const WIRE_NOMINAL_LENGTH:float=(WIRE_GUIDE_Y_MM-WIRE_DIAMETER_MM*.5*WIRE_COS)/Fine.WIRE_SIN
 # Game-model voltage/length calibration, not a measured machine curve.
-const ARC_NOMINAL_GAP:float=4.0
-const ARC_VOLTS_PER_MM:float=.8
+const ARC_NOMINAL_GAP:float=2.0
+const ARC_VOLTS_PER_MM:float=1.6 # provisional short-arc voltage calibration
 const AVC_FILTER_S:float=.10
 const AVC_DEADBAND_V:float=.08
 const AVC_MAX_RATE:float=2.0
@@ -56,7 +56,29 @@ var pass_count:int=0
 var cross_center:float=0.0
 var pass_deposit_start:float=0.0
 var torch_x:float=START
-var current:float=160.0
+var current:float=160.0 # commanded peak or continuous current
+var pulse_enabled:bool=false
+var pulse_background:float=80.0
+var pulse_hz:float=1.0
+var pulse_duty:float=.50
+# Exact integral of a rectangular peak-current gate, in seconds.
+# Integrating the step prevents frequency aliasing in heat input.
+func pulse_peak_time(t:float)->float:
+ var cycles=maxf(0.0,t)*maxf(.01,pulse_hz)
+ return (floor(cycles)*pulse_duty+minf(fract_cycle(cycles),pulse_duty))/maxf(.01,pulse_hz)
+func fract_cycle(t:float)->float:return t-floor(t)
+func pulse_fraction(dt:float)->float:
+ if not pulse_enabled:return 1.0
+ var t=maxf(0.0,pass_time())
+ return clampf((pulse_peak_time(t)-pulse_peak_time(maxf(0.0,t-dt)))/maxf(dt,.000001),0.0,1.0)
+func actual_current()->float:
+ if not pulse_enabled:return current
+ return current if fract_cycle(maxf(0.0,pass_time())*pulse_hz)<pulse_duty else minf(current,pulse_background)
+func mean_current(dt:float)->float:
+ return lerpf(minf(current,pulse_background),current,pulse_fraction(dt))
+func rms_current(dt:float)->float:
+ var bg=minf(current,pulse_background)
+ return sqrt(lerpf(bg*bg,current*current,pulse_fraction(dt)))
 var voltage:float=12.0
 var voltage_setpoint:float=12.0
 var preheat_seconds:float=PREHEAT
@@ -279,7 +301,7 @@ func rod_arc_heating()->float:
  var axial=(clearance-arc_gap*.5)/maxf(arc_gap*.65,.5)
  var cross_section=wire_area()/maxf(PI*2.0*2.0,.001)
  var exposure=smoothstep(-.10,.12,clearance) if clearance>.12 else .65
- return maxf(0.0,current*voltage*efficiency*cross_section*1.3*exp(-.5*(radial*radial+axial*axial))*exposure)
+ return maxf(0.0,mean_current(DT)*voltage*efficiency*cross_section*1.3*exp(-.5*(radial*radial+axial*axial))*exposure)
 func rod_detach_if_unstable():
  if rod_attached<=0.0 or rod_falling>0.0:return
  var r=rod_radius_mm(rod_attached)
@@ -418,7 +440,7 @@ func advance():
  var lo=active_lo
  var hi=active_hi
  var a=DIFF*CAP/(DX*DX)
- var total_power=current*voltage*efficiency if heat_on else 0.0
+ var total_power=mean_current(DT)*voltage*efficiency if heat_on else 0.0
  rod_arc_power=clampf(rod_arc_heating(),0.0,total_power)
  var power=total_power-rod_arc_power
  # Integrate the Gaussian over the finite grid to conserve input energy.
@@ -550,7 +572,7 @@ func advance():
    contact_melt=0.0;attached_offer=0.0
   else:store_rod_spatter(impact,impact.w)
  var volume_in=contact_melt+attached_offer+impact_offer
- surface.advance(liquid,temp,bounds,torch_x,source_x,volume_in,heat_on,current,DT,wire_diameter*.5,torch_z,rod_force if wire_in_contact and impact_offer<=0.0 and rod_state=="TRANSFER" else 0.0,source_z)
+ surface.advance(liquid,temp,bounds,torch_x,source_x,volume_in,heat_on,rms_current(DT),DT,wire_diameter*.5,torch_z,rod_force if wire_in_contact and impact_offer<=0.0 and rod_state=="TRANSFER" else 0.0,source_z)
  var retained=surface.last_retained
  deposited+=retained
  var retained_drop=minf(impact_offer,retained)
@@ -727,6 +749,18 @@ func validate()->bool:
  for n in range(60):servo.update_avc(DT)
  if absf(servo.avc_offset-height_before)>.0001:return false
  print("WELD AVC PASS filtered voltage, finite Z response, disable, gap=",servo.arc_gap)
+ var pulse=get_script().new()
+ if absf(pulse.arc_gap-2.0)>.0001:return false
+ pulse.current=200.0;pulse.pulse_background=80.0;pulse.pulse_hz=7.0;pulse.pulse_duty=.35;pulse.pulse_enabled=true
+ var integrated:float=0.0;var squared:float=0.0
+ for k in range(60):
+  pulse.elapsed=float(k+1)*DT
+  integrated+=pulse.mean_current(DT)*DT
+  squared+=pow(pulse.rms_current(DT),2.0)*DT
+ if absf(integrated-122.0)>.001 or absf(squared-(.35*40000.0+.65*6400.0))>.02:return false
+ pulse.pulse_enabled=false
+ if pulse.mean_current(DT)!=200.0 or pulse.actual_current()!=200.0:return false
+ print("WELD PULSE PASS integrated mean and RMS current, short nominal arc and continuous mode")
  var oscillation=get_script().new()
  oscillation.weave_enabled=true
  for n in range(160):oscillation.advance()

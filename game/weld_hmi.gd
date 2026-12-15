@@ -7,11 +7,11 @@ const CHANNELS=[
  ["voltage","ARC VOLTAGE","V",9.0,16.0,.1,12.0,Color("#365e9b")],
  ["travel","TRAVEL","IPM",.5,20.0,.1,7.1,Color("#367951")],
  ["feed","FILLER FEED","IPM",0.0,60.0,.5,23.6,Color("#287b80")],
- ["width","OSC WIDTH","mm",0.0,6.0,.1,2.0,Color("#75609b")],
- ["osc_speed","OSC SPEED","mm/s",.1,20.0,.1,2.6,Color("#75609b")]
+ ["width","OSC WIDTH","in",0.0,.240,.001,.079,Color("#75609b")],
+ ["osc_speed","OSC SPEED","in/s",.004,.790,.001,.102,Color("#75609b")]
 ]
 const MODULES=[
- ["POWER SUPPLY",["current"]],
+ ["POWER SUPPLY",["current","pulse","background","pulse_hz","pulse_duty"]],
  ["AVC / HEIGHT",["voltage","avc"]],
  ["TRAVEL AXIS",["travel","length"]],
  ["FILLER FEED",["feed","supply","filler"]],
@@ -20,8 +20,12 @@ const MODULES=[
 ]
 const EXTRA={
  "preheat":["PREHEAT","s",.2,5.0,.1],
- "supply":["FILLER STOCK","mm",100.0,100000.0,10.0],
- "length":["WELD LENGTH","mm",10.0,152.0,1.0],
+ "supply":["FILLER STOCK","in",4.0,3937.0,.1],
+ "length":["WELD LENGTH","in",.4,6.0,.01],
+ "pulse":["PULSE ENABLE","",0,1,1],
+ "background":["BACKGROUND","A",5.0,250.0,1.0],
+ "pulse_hz":["PULSE RATE","pps",.1,30.0,.1],
+ "pulse_duty":["PEAK TIME","%",5.0,95.0,1.0],
  "left_hold":["LEFT HOLD","s",0.0,2.0,.05],
  "right_hold":["RIGHT HOLD","s",0.0,2.0,.05],
  "avc":["AVC ENABLE","",0,1,1],
@@ -72,6 +76,7 @@ var review_text:Label
 var start_button:Button
 var stop_button:Button
 var hold_button:Button
+var pulse_button:Button
 var avc_button:Button
 var osc_button:Button
 var filler_button:Button
@@ -207,8 +212,9 @@ func initialize(owner_lab,testing:bool=false):
  for c in CHANNELS:settings[c[0]]=c[6]
  settings["avc"]=true;settings["osc"]=false;settings["filler"]=true
  settings["preheat"]=Solver.PREHEAT
- settings["length"]=120.0
- settings["supply"]=Solver.DEFAULT_SUPPLY_MM
+ settings["length"]=4.72
+ settings["supply"]=393.7
+ settings["pulse"]=false;settings["background"]=80.0;settings["pulse_hz"]=1.0;settings["pulse_duty"]=50.0
  settings["left_hold"]=0.0;settings["right_hold"]=0.0
  if not test_mode:load_programs()
  build_home();build_setup();build_live();build_review()
@@ -296,7 +302,7 @@ func refresh_profile():
  if selected_param.is_empty() or not is_instance_valid(profile):return
  var k=selected_param
  var config=spec(k)
- var duration=maxf(.1,editor_value("preheat")+editor_value("length")/maxf(.001,editor_value("travel")*25.4/60.0))
+ var duration=maxf(.1,editor_value("preheat")+editor_value("length")/maxf(.001,editor_value("travel")/60.0))
  var pre=editor_value("preheat")
  var value=editor_value(k)
  var lo:float=0.0
@@ -306,20 +312,32 @@ func refresh_profile():
   var width=editor_value("width");var speed=editor_value("osc_speed")
   var left=editor_value("left_hold");var right=editor_value("right_hold")
   duration=Solver.oscillation_period(width,speed,left,right)*2.0
-  lo=-maxf(.5,width*.6);hi=-lo
+  lo=-maxf(.01,width*.6);hi=-lo
   for i in range(241):
    var t=duration*float(i)/240.0
    points.append(Vector2(t,Solver.oscillation_position(t,width,speed,left,right)))
-  profile.update_profile(points,"Time (s)","Cross position (mm)",lo,hi,duration)
+  profile.update_profile(points,"Time (s)","Cross position (in)",lo,hi,duration)
   detail_info.text="Cycle %.2f s   |   Traverse %.2f s   |   L %.2f s / R %.2f s   |   %s"%[duration*.5,width/maxf(.01,speed),left,right,"Enabled" if editor_value("osc")>0.0 else "Preview / disabled"]
+  return
+ if selected_module==0 and editor_value("pulse")>0.0:
+  var hz=editor_value("pulse_hz");var duty=editor_value("pulse_duty")*.01
+  var peak=editor_value("current");var bg=minf(peak,editor_value("background"))
+  duration=2.0/hz
+  hi=maxf(1.0,peak*1.15)
+  for cycle in range(2):
+   var t=float(cycle)/hz
+   points.append(Vector2(t,peak));points.append(Vector2(t+duty/hz,peak))
+   points.append(Vector2(t+duty/hz,bg));points.append(Vector2(t+1.0/hz,bg))
+  profile.update_profile(points,"Time (s)","Current (A)",0.0,hi,duration)
+  detail_info.text="%.1f pps   |   Peak %.0f A / background %.0f A   |   %.0f%% peak"%[hz,peak,bg,duty*100.0]
   return
  if k=="supply":
   hi=maxf(1.0,value*1.1)
-  var exposed=Solver.WIRE_NOMINAL_LENGTH
-  var consumed=maxf(0.0,duration-pre)*editor_value("feed")*25.4/60.0 if editor_value("filler")>0.0 else 0.0
+  var exposed=Solver.WIRE_NOMINAL_LENGTH/25.4
+  var consumed=maxf(0.0,duration-pre)*editor_value("feed")/60.0 if editor_value("filler")>0.0 else 0.0
   points=PackedVector2Array([Vector2(0,maxf(0.0,value-exposed)),Vector2(pre,maxf(0.0,value-exposed)),Vector2(duration,maxf(0.0,value-exposed-consumed))])
-  profile.update_profile(points,"Time (s)","Stock reserve (mm)",0.0,hi,duration)
-  detail_info.text="Estimated reserve at program end: %.0f mm   |   Straight rod: set 330 mm"%maxf(0.0,value-exposed-consumed)
+  profile.update_profile(points,"Time (s)","Stock reserve (in)",0.0,hi,duration)
+  detail_info.text="Estimated reserve at program end: %.1f in   |   Straight rod: 13 in"%maxf(0.0,value-exposed-consumed)
   return
  if k=="length":
   hi=maxf(1.0,value*1.1)
@@ -378,7 +396,7 @@ func build_setup():
    var config=spec(k)
    var line=row(detail);edit_rows[k]=line
    txt(line,str(config[0])+"   "+str(config[1]),14)
-   if k in ["avc","osc","filler"]:
+   if k in ["avc","osc","filler","pulse"]:
     var check=CheckButton.new();line.add_child(check);check.text="Enabled";check.button_pressed=settings[k];editor[k]=check
     check.toggled.connect(func(_on:bool):refresh_profile())
    else:
@@ -386,7 +404,7 @@ func build_setup():
     spin.value_changed.connect(func(_v:float):refresh_profile())
    line.visible=false
  choose_module(4)
- setup_notice=txt(v,"0.035 in (0.889 mm) filler • units shown explicitly",14,Color("#afc1d0"))
+ setup_notice=txt(v,"0.035 in filler • units shown explicitly",14,Color("#afc1d0"))
  r=row(v)
  key(r,"LOAD TO CONTROLLER",func():arm_program(),Color("#44484a"),42)
  key(r,"CANCEL",func():cancel_edit())
@@ -427,6 +445,7 @@ func build_live():
  estop_button=key(left,"E-STOP",func():toggle_emergency(),Color("#743538"),29)
  hold_button=key(left,"TRAVEL HOLD",func():toggle_hold())
  avc_button=key(left,"AVC",func():toggle_avc())
+ pulse_button=key(left,"PULSE",func():toggle_pulse())
  osc_button=key(left,"OSCILLATION",func():toggle_osc())
  filler_button=key(left,"FILLER",func():toggle_filler())
  txt(left,"SEQUENCE / STATUS",11,Color("#c8cbca"))
@@ -589,10 +608,11 @@ func apply_program():
   var k:String=c[0]
   set_parameter(k,float(settings[k]))
   overrides[k].set_value_no_signal(settings[k])
- lab.solver.preheat_seconds=settings["preheat"];lab.solver.program_end=Solver.START+settings["length"]
+ lab.solver.preheat_seconds=settings["preheat"];lab.solver.program_end=Solver.START+float(settings["length"])*25.4
  lab.solver.avc_enabled=settings["avc"];lab.solver.weave_enabled=settings["osc"];lab.solver.filler=settings["filler"]
  lab.solver.weave_left_hold=settings["left_hold"];lab.solver.weave_right_hold=settings["right_hold"]
- lab.solver.filler_supply_mm=settings["supply"]
+ lab.solver.filler_supply_mm=float(settings["supply"])*25.4
+ lab.solver.pulse_enabled=settings["pulse"];lab.solver.pulse_background=settings["background"];lab.solver.pulse_hz=settings["pulse_hz"];lab.solver.pulse_duty=float(settings["pulse_duty"])*.01
 
 func arm_program():
  if lab.solver.heat_on:return
@@ -611,7 +631,7 @@ func enter_manual():
 func start_run():
  if emergency or stage=="WELD" or stage=="PREHEAT" or stage=="HOLD" or stage=="COOLING" or stage=="MANUAL":return
  if live_values.is_empty():apply_program()
- if not lab.solver.begin_pass(float(settings["length"])):
+ if not lab.solver.begin_pass(float(settings["length"])*25.4):
   event_log("Reposition travel before START");return
  lab.paused=false;lab.accum=0.0;lab.state_dirty=true
  stock_alarm=false;feed_stall_time=0.0;feed_stall_logged=false
@@ -653,6 +673,10 @@ func toggle_hold():
  if lab.solver.travel_hold:lab.solver.resume_travel();stage="WELD";event_log("Travel resumed")
  else:lab.solver.travel_hold=true;stage="HOLD";event_log("Travel held / arc remains on")
 
+func toggle_pulse():
+ if emergency:return
+ lab.solver.pulse_enabled=not lab.solver.pulse_enabled
+ event_log("Pulse "+("on" if lab.solver.pulse_enabled else "off"))
 func toggle_avc():
  lab.solver.avc_enabled=not lab.solver.avc_enabled;lab.solver.avc_velocity=0.0
  event_log("AVC "+("on" if lab.solver.avc_enabled else "off"))
@@ -681,7 +705,7 @@ func jog_axis(direction:int):
   "FILLER FEED":
    if s.heat_on:event_log("Stop arc for manual filler feed jog");return
    var moved:float=s.jog_filler(direction*.5)
-   event_log("Feed jog %+.2f mm / %s"%[moved,s.rod_state])
+   event_log("Feed jog %+.3f in / %s"%[moved/25.4,s.rod_state])
  if manual_axis!="TRAVEL":
   # Position changes must update even with the feed motor stopped.
   if not s.heat_on:s.advance_wire(0.0)
@@ -695,8 +719,8 @@ func set_parameter(channel:String,value:float):
   "voltage":s.voltage_setpoint=value
   "travel":s.set_speed_ipm(value)
   "feed":s.wire_feed=value*25.4/60.0
-  "width":s.weave_width=value
-  "osc_speed":s.weave_speed=value
+  "width":s.weave_width=value*25.4
+  "osc_speed":s.weave_speed=value*25.4
 
 func cycle_view():
  if not lab.overhead and not lab.overview:lab.overhead=true
@@ -713,7 +737,7 @@ func show_review():
  if lab.solver.heat_on:event_log("STOP weld before review");return
  halt();lab.paused=true
  var s=lab.solver
- review_text.text="Program: %s\nTravel: %.2f in   |   Filler deposited: %.2f mm³\nPeak currently: %.0f K   |   Spilled filler: %.2f mm³\nVolume balance: %.4f mm³\nResult is simulated, not a weld qualification."%[active_program,(s.torch_x-Solver.START)/25.4,s.deposited,s.max_temp,s.rod_spilled,absf(s.volume()-s.deposited)]
+ review_text.text="Program: %s\nTravel: %.2f in   |   Filler deposited: %.4f in³\nPeak currently: %.0f °F   |   Spilled filler: %.4f in³\nVolume balance: %.6f in³\nResult is simulated, not a weld qualification."%[active_program,(s.torch_x-Solver.START)/25.4,s.deposited/16387.064,s.max_temp*1.8-459.67,s.rod_spilled/16387.064,absf(s.volume()-s.deposited)/16387.064]
  show_page("REVIEW")
 
 func tick(dt:float):
@@ -729,7 +753,7 @@ func tick(dt:float):
  var meter_dt=meter_clock
  meter_clock=0.0
  machine_state.text=stage+"  |  P"+str(s.pass_count)+"  |  "+active_program+("  |  FILLER EMPTY" if stock_alarm else "")
- meters["current"].text="%.0f"%(s.current if s.heat_on else 0.0)
+ meters["current"].text="%.0f"%(s.actual_current() if s.heat_on else 0.0)
  meters["voltage"].text="%.1f"%(s.voltage if s.heat_on else 0.0)
  meters["travel"].text="%.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.pass_time()>s.preheat_seconds else 0.0)
  meters["feed"].text="%.1f"%(s.wire_actual_feed*60.0/25.4)
@@ -740,30 +764,32 @@ func tick(dt:float):
  else:
   feed_stall_time=0.0
   if feed_stall_logged:event_log("Filler movement restored");feed_stall_logged=false
- meters["width"].text="CMD %.1f"%s.weave_width
- meters["osc_speed"].text="CMD %.1f"%s.weave_speed
+ meters["width"].text="CMD %.3f"%(s.weave_width/25.4)
+ meters["osc_speed"].text="CMD %.3f"%(s.weave_speed/25.4)
  for c in CHANNELS:
   var k:String=c[0]
   var base_value:float=float(settings[k])
   var override_value:float=float(live_values.get(k,base_value))-base_value
-  program_meters[k].text="PGM %.1f  OVR %+.1f"%[base_value,override_value]
+  program_meters[k].text=("PGM %.3f  OVR %+.3f" if k in ["width","osc_speed"] else "PGM %.1f  OVR %+.1f")%[base_value,override_value]
  live_status.text=stage+"\n"+("ARC ON" if s.heat_on else "ARC OFF")+"  /  "+("AVC OVERRIDE" if s.avc_manual_override else ("AVC AUTO" if s.avc_enabled else "AVC OFF"))
+ live_status.text+="\nGAP %.3f in"%(s.arc_gap/25.4)
  live_status.add_theme_color_override("font_color",Color("#ef9a94") if emergency else (Color("#a5d7b1") if s.heat_on else Color("#d2d6d3")))
  home_button.disabled=s.heat_on;edit_button.disabled=s.heat_on;setup_button.disabled=s.heat_on;weld_button.disabled=s.heat_on
  avc_button.text="AVC: MANUAL Y" if s.avc_manual_override else ("AVC: "+("ON" if s.avc_enabled else "OFF"))
- torch_position_label.text="%+.1f / %+.1f"%[s.cross_center,s.avc_offset]
- wire_position_label.text="%+.1f / %+.1f"%[s.rod_x,s.rod_height]
+ torch_position_label.text="%+.3f / %+.3f in"%[s.cross_center/25.4,s.avc_offset/25.4]
+ wire_position_label.text="%+.3f / %+.3f in"%[s.rod_x/25.4,s.rod_height/25.4]
+ pulse_button.text=("PULSE %.1f pps"%s.pulse_hz) if s.pulse_enabled else "PULSE: OFF"
  osc_button.text="OSC: "+("ON" if s.weave_enabled else "OFF")
  filler_button.text="FILLER: "+("ON" if s.filler else "OFF")
  hold_button.text="RESUME TRAVEL" if s.travel_hold else "TRAVEL HOLD"
  estop_button.text="RESET E-STOP" if emergency else "E-STOP"
  start_button.disabled=emergency or stage in ["PREHEAT","WELD","HOLD","COOLING","MANUAL"]
  stop_button.disabled=emergency or stage not in ["PREHEAT","WELD","HOLD"]
- readout.text="Gap %.2f mm  |  Z %+.2f\nTravel %.2f in  |  %.0f Hz\nPool %.2f mm  |  %.0f K\nFiller .035 in  |  %s\nNozzle X %+.1f  Z %+.1f\nDeposit %.2f mm³\nStock %.0f mm\nFed %.1f mm / %.2f mm³/s\nCross %+.1f mm"%[s.arc_gap,s.avc_offset,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width,s.max_temp,s.rod_state,s.rod_x,s.rod_height,s.deposited,s.rod_supply_available(),s.wire_motor_mm,s.wire_transfer_rate,s.cross_center]
+ readout.text="Gap %.3f in  |  Y %+.3f in\nTravel %.2f in  |  %.0f steps/s\nPool %.3f in  |  %.0f °F\nFiller .035 in  |  %s\nNozzle X %+.3f  Y %+.3f in\nDeposit %.4f in³\nStock %.1f in\nFed %.2f in / %.5f in³/s\nCross %+.3f in"%[s.arc_gap/25.4,s.avc_offset/25.4,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width/25.4,s.max_temp*1.8-459.67,s.rod_state,s.rod_x/25.4,s.rod_height/25.4,s.deposited/16387.064,s.rod_supply_available()/25.4,s.wire_motor_mm/25.4,s.wire_transfer_rate/16387.064,s.cross_center/25.4]
  trace_clock+=meter_dt
  if trace_clock>=.20:
   trace_clock=0.0
-  graph.add_sample(Vector3(s.current/250.0 if s.heat_on else 0.0,s.voltage/16.0 if s.heat_on else 0.0,s.speed_ipm()/20.0 if stage=="WELD" else 0.0))
+  graph.add_sample(Vector3(s.actual_current()/250.0 if s.heat_on else 0.0,s.voltage/16.0 if s.heat_on else 0.0,s.speed_ipm()/20.0 if stage=="WELD" else 0.0))
 
 func load_programs():
  if not FileAccess.file_exists(SAVE_PATH):return
@@ -781,18 +807,22 @@ func select_program(i:int):
  var name_=program_picker.get_item_text(i)
  var values=saved.get(name_,{})
  if not values is Dictionary:return
+ values=values.duplicate(true)
+ if values.get("units","metric")!="imperial":
+  for k in ["width","osc_speed","length","supply"]:
+   if values.has(k):values[k]=float(values[k])/25.4
  for c in CHANNELS:
   if values.has(c[0]) and (values[c[0]] is float or values[c[0]] is int):editor[c[0]].value=clampf(float(values[c[0]]),c[3],c[4])
  if not values.has("osc_speed") and values.has("frequency"):
   editor["osc_speed"].value=2.0*editor["width"].value*float(values["frequency"])
- for k in ["preheat","length","left_hold","right_hold","supply"]:
+ for k in ["preheat","length","left_hold","right_hold","supply","background","pulse_hz","pulse_duty"]:
   if values.has(k) and (values[k] is float or values[k] is int):editor[k].value=float(values[k])
- for k in ["avc","osc","filler"]:
+ for k in ["avc","osc","filler","pulse"]:
   if values.has(k) and values[k] is bool:editor[k].button_pressed=values[k]
  program_name.text=name_;setup_notice.text="Loaded "+name_;refresh_profile()
 
 func save_program():
- var draft:Dictionary={}
+ var draft:Dictionary={"units":"imperial"}
  for k in editor:
   if editor[k] is SpinBox:draft[k]=editor[k].value
   else:draft[k]=editor[k].button_pressed
@@ -809,9 +839,9 @@ func validate_controls()->bool:
  if mode!="HOME" or lab.solver.heat_on:return false
  open_setup()
  editor["current"].value=145.0;editor["voltage"].value=13.0;editor["travel"].value=6.0;editor["feed"].value=18.0
- editor["length"].value=50.0;editor["preheat"].value=.8;editor["supply"].value=10000.0
+ editor["length"].value=1.97;editor["preheat"].value=.8;editor["supply"].value=393.7
  choose_module(4);choose_parameter("left_hold")
- editor["width"].value=4.0;editor["osc_speed"].value=5.0
+ editor["width"].value=.160;editor["osc_speed"].value=.200
  editor["left_hold"].value=.3;editor["right_hold"].value=.5;editor["osc"].button_pressed=true
  refresh_profile()
  if selected_param!="left_hold" or absf(profile.duration-4.8)>.001:return false
@@ -820,8 +850,14 @@ func validate_controls()->bool:
  if editor["current"].value!=145.0:return false
  arm_program()
  if stage!="READY" or lab.solver.heat_on or absf(lab.solver.current-145.0)>.001 or absf(lab.solver.wire_feed-7.62)>.001:return false
- if absf(lab.solver.filler_supply_mm-10000.0)>.001:return false
- if absf(lab.solver.weave_speed-5.0)>.001 or absf(lab.solver.weave_left_hold-.3)>.001 or absf(lab.solver.weave_right_hold-.5)>.001:return false
+ if absf(lab.solver.filler_supply_mm-393.7*25.4)>.001:return false
+ if absf(lab.solver.weave_speed-.200*25.4)>.001 or absf(lab.solver.weave_left_hold-.3)>.001 or absf(lab.solver.weave_right_hold-.5)>.001:return false
+ if absf(lab.solver.weave_width-.160*25.4)>.001:return false
+ editor["pulse"].button_pressed=true;editor["pulse_hz"].value=2.0;editor["background"].value=75.0;editor["pulse_duty"].value=40.0
+ choose_module(0);refresh_profile()
+ if absf(profile.duration-1.0)>.001:return false
+ editor["pulse"].button_pressed=false
+ print("WELD IMPERIAL PASS inch settings, unit conversion, pulse editor and oscillator profile")
  print("WELD PROFILE PASS module navigation, shared oscillator graph, dwell and program persistence")
  start_run()
  if stage!="PREHEAT" or not lab.solver.heat_on or absf(lab.solver.preheat_seconds-.8)>.001:return false

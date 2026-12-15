@@ -7,7 +7,7 @@ var operator_ui:Control
 const Surface=preload("res://weld_surface.gdshader")
 const Ceramic=preload("res://weld_ceramic.gdshader")
 const Plasma=preload("res://weld_plasma.gdshader")
-const ELECTRODE_TIP:float=.004
+const ELECTRODE_TIP:float=Solver.ARC_NOMINAL_GAP*.001
 const WIRE_ENTRY_MM:float=Solver.WIRE_ENTRY_MM
 const W=24.0*U.FOOT
 const D=22.0*U.FOOT
@@ -483,7 +483,7 @@ func build_torch():
   cylinder(torch,Vector3(cos(ang)*.00265,.0158,sin(ang)*.00265),.00026,.00026,.0003,dark_steel)
  # Electrode shank, long ground point and hot-end collar.
  cylinder(torch,Vector3(0,.0174,0),.0012,.0012,.0172,metal)
- turned_part("Ground tungsten",[Vector2(.00009,ELECTRODE_TIP),Vector2(.00024,.0048),Vector2(.00072,.007),Vector2(.0012,.009),Vector2(.0012,.0100)],metal)
+ turned_part("Ground tungsten",[Vector2(.00009,ELECTRODE_TIP),Vector2(.00024,.0028),Vector2(.00072,.005),Vector2(.0012,.007),Vector2(.0012,.0100)],metal)
  turned_part("Collet nut",[Vector2(.0054,.034),Vector2(.0070,.034),Vector2(.0074,.0355),Vector2(.0074,.039),Vector2(.0066,.0405)],brass)
  cylinder(torch,Vector3(0,.042,0),.0072,.0072,.004,copper)
  turned_part("Water cooled barrel",[Vector2(.0070,.044),Vector2(.0090,.044),Vector2(.0098,.047),Vector2(.0098,.071),Vector2(.0088,.074),Vector2(.0088,.089),Vector2(.0071,.091)],body)
@@ -647,8 +647,8 @@ func update_visuals(upload:bool=true):
  arc_shell.position=(foot+tip)*.5
  # Physical display extent follows current and the measured gap.
  # Nominal radiance/width relationship, not a resolved plasma simulation.
- var arc_intensity:float=clampf(solver.current/160.0,.25,1.65)
- var arc_width:float=clampf(.0072*sqrt(arc_intensity)+.25*(gap-.004),.0045,.010)
+ var arc_intensity:float=clampf(solver.actual_current()/160.0,.025,1.65)
+ var arc_width:float=clampf(.0048*sqrt(arc_intensity)+.35*(gap-.002),.0025,.0075)
  arc_shell.scale=Vector3(arc_width,gap,arc_width)
  arc_light.position=(foot+tip)*.5
  arc_light.light_energy=.018*arc_intensity
@@ -668,9 +668,9 @@ func update_visuals(upload:bool=true):
  update_camera(p)
  update_plate_lod()
  apply_shade()
- if is_instance_valid(process_readout):process_readout.text="%.0f A / %.1f V  ·  %.2f mm gap"%[solver.current,solver.voltage,solver.arc_gap]
- if is_instance_valid(rod_readout):rod_readout.text="X %+.1f  Z %+.1f mm  |  %s"%[solver.rod_x,solver.rod_height,solver.rod_state]
- if is_instance_valid(avc_button):avc_button.text="AVC: %s  ·  %.2f mm"%["ON" if solver.avc_enabled else "OFF",solver.avc_offset]
+ if is_instance_valid(process_readout):process_readout.text="%.0f A / %.1f V  ·  %.3f in gap"%[solver.actual_current(),solver.voltage,solver.arc_gap/25.4]
+ if is_instance_valid(rod_readout):rod_readout.text="X %+.3f  Y %+.3f in  |  %s"%[solver.rod_x/25.4,solver.rod_height/25.4,solver.rod_state]
+ if is_instance_valid(avc_button):avc_button.text="AVC: %s  ·  %.3f in"%["ON" if solver.avc_enabled else "OFF",solver.avc_offset/25.4]
  if is_instance_valid(weave_button):weave_button.text="Weave: ON" if solver.weave_enabled else "Weave: OFF"
  if is_instance_valid(speed_readout):
   speed_readout.text="%.1f IPM  |  %s"%[solver.speed_ipm(),"HOLD" if solver.travel_hold else ("AUTO" if solver.heat_on else "IDLE")]

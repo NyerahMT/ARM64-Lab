@@ -26,14 +26,14 @@ void fragment(){
  for(int k=0;k<16;k++){
   vec3 q=proxy_eye+ray*(entry+(float(k)+.5)*ds);
   float axial=clamp(q.y+.5,0.0,1.0);
-  vec2 bend=vec2(sin(phase_time*34.0+axial*5.0),cos(phase_time*27.0-axial*4.0))*.019*sin(axial*3.14159);
-  float rad=length(q.xz-bend);
+  // Axially anchored DCEN column. No procedural side-to-side motion.
+  float rad=length(q.xz);
   float broad=mix(.30,.065,pow(axial,.75))*core_width;
   float shape=smoothstep(0.0,.025,axial)*(1.0-smoothstep(.98,1.0,axial));
   float core=exp(-rad*rad/max(broad*broad*.11,.0001));
   float mantle=exp(-rad*rad/max(broad*broad*.50,.0001));
   float halo=exp(-rad*rad/max(broad*broad*1.50,.0001))*(1.0-smoothstep(.30,.49,rad));
-  float envelope=shape*(.96+.04*sin(phase_time*48.0+axial*9.0));
+  float envelope=shape;
   glow+=(vec3(.25,.38,1.0)*halo*.48+vec3(.47,.62,1.0)*mantle*1.10+vec3(.93,.97,1.0)*core*7.0)*envelope*ds;
  }
  // Additive source already contains the integrated emission density.
