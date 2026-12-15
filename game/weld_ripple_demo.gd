@@ -47,6 +47,85 @@ var touches:int=0
 var last_touch:Vector2i=Vector2i(-1,-1)
 var marker_time:float=0.0
 var compact_preview:bool=false
+# Optional in-game 3D graphics presentation of exactly the same wave field.
+var spatial_preview:bool=false
+var spatial_texture:ImageTexture
+var spatial_view:SubViewport
+var spatial_camera:Camera3D
+var spatial_status:Label
+var spatial_upload_ms:float=0.0
+const SPATIAL_SHADER:String="""shader_type spatial;
+render_mode cull_disabled;
+uniform sampler2D wave_field : filter_linear, repeat_disable;
+void vertex() {
+ float d=1.0/32.0;
+ vec2 uv=(UV*31.0+0.5)/32.0;
+ float h=textureLod(wave_field,uv,0.0).r;
+ float gx=textureLod(wave_field,uv+vec2(d,0.0),0.0).r-textureLod(wave_field,uv-vec2(d,0.0),0.0).r;
+ float gz=textureLod(wave_field,uv+vec2(0.0,d),0.0).r-textureLod(wave_field,uv-vec2(0.0,d),0.0).r;
+ VERTEX.y+=h*0.22;
+ NORMAL=normalize(vec3(-gx*0.22/(2.0*2.4/31.0),1.0,-gz*0.22/(2.0*2.4/31.0)));
+}
+void fragment(){
+ ALBEDO=vec3(0.20,0.48,0.64);
+ METALLIC=0.32;
+ ROUGHNESS=0.23;
+}
+"""
+func build_spatial_preview():
+ var container=SubViewportContainer.new()
+ container.stretch=true;container.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ add_child(container);container.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+ container.offset_bottom=-44
+ spatial_view=SubViewport.new()
+ spatial_view.own_world_3d=true
+ spatial_view.render_target_update_mode=SubViewport.UPDATE_ALWAYS
+ container.add_child(spatial_view)
+ var root=Node3D.new();spatial_view.add_child(root)
+ var world=WorldEnvironment.new();world.environment=Environment.new()
+ world.environment.background_mode=Environment.BG_COLOR
+ world.environment.background_color=Color("#1d272d")
+ world.environment.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR
+ world.environment.ambient_light_color=Color("#b5c6d8")
+ world.environment.ambient_light_energy=0.65
+ root.add_child(world)
+ var light=DirectionalLight3D.new();light.rotation_degrees=Vector3(-55,-30,0);light.light_energy=1.5;root.add_child(light)
+ var fill=DirectionalLight3D.new();fill.rotation_degrees=Vector3(-25,145,0);fill.light_energy=.55;root.add_child(fill)
+ spatial_camera=Camera3D.new();root.add_child(spatial_camera)
+ spatial_camera.position=Vector3(2.6,2.8,3.3);spatial_camera.look_at(Vector3.ZERO);spatial_camera.fov=43.0
+ spatial_camera.current=true
+ var surface=MeshInstance3D.new()
+ var mesh=PlaneMesh.new();mesh.size=Vector2(2.4,2.4);mesh.subdivide_width=N-2;mesh.subdivide_depth=N-2
+ surface.mesh=mesh;root.add_child(surface)
+ var zeros=PackedFloat32Array();zeros.resize(2*N*N);zeros.fill(0.0)
+ spatial_texture=ImageTexture.create_from_image(Image.create_from_data(N,N,false,Image.FORMAT_RGF,zeros.to_byte_array()))
+ var mat=ShaderMaterial.new();var program=Shader.new();program.code=SPATIAL_SHADER
+ mat.shader=program;mat.set_shader_parameter("wave_field",spatial_texture);surface.material_override=mat
+ spatial_status=Label.new();spatial_status.mouse_filter=Control.MOUSE_FILTER_IGNORE;add_child(spatial_status)
+ spatial_status.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+ spatial_status.offset_top=-42;spatial_status.offset_bottom=0
+ spatial_status.add_theme_font_size_override("font_size",13)
+ spatial_status.text="Initializing independent 3D graphics field..."
+func update_spatial_preview():
+ if not spatial_preview or spatial_texture==null:return
+ if field.size()==2*N*N:
+  var start:int=Time.get_ticks_usec()
+  spatial_texture.update(Image.create_from_data(N,N,false,Image.FORMAT_RGF,field.to_byte_array()))
+  var ms:float=float(Time.get_ticks_usec()-start)/1000.0
+  spatial_upload_ms=ms if spatial_upload_ms==0.0 else lerpf(spatial_upload_ms,ms,.12)
+ if is_instance_valid(spatial_status):
+  spatial_status.text=message+"\n%.1f FPS | compute %.2f ms | texture submit %.2f ms | graphics only"%[1.0/maxf(frame_mean,.001),cost_mean,spatial_upload_ms]
+func spatial_touch_cell(point:Vector2)->Vector2i:
+ if spatial_camera==null or spatial_view==null:return Vector2i(-1,-1)
+ if point.x<0.0 or point.y<0.0 or point.x>=spatial_view.size.x or point.y>=spatial_view.size.y:return Vector2i(-1,-1)
+ var origin:Vector3=spatial_camera.project_ray_origin(point)
+ var ray:Vector3=spatial_camera.project_ray_normal(point)
+ if absf(ray.y)<.00001:return Vector2i(-1,-1)
+ var t:float=-origin.y/ray.y
+ if t<=0.0:return Vector2i(-1,-1)
+ var hit:Vector3=origin+ray*t
+ if absf(hit.x)>1.2 or absf(hit.z)>1.2:return Vector2i(-1,-1)
+ return Vector2i(clampi(roundi((hit.x/2.4+.5)*(N-1)),0,N-1),clampi(roundi((hit.z/2.4+.5)*(N-1)),0,N-1))
 var preview_draw_clock:float=0.0
 var draw_indices=PackedInt32Array()
 var draw_points=PackedVector2Array()
@@ -128,7 +207,8 @@ func prepare_draw_arrays():
   draw_indices[i]=v;draw_indices[i+1]=v+1;draw_indices[i+2]=v+2
   draw_indices[i+3]=v;draw_indices[i+4]=v+2;draw_indices[i+5]=v+3
 func _ready():
- prepare_draw_arrays()
+ if spatial_preview:build_spatial_preview()
+ else:prepare_draw_arrays()
  mouse_filter=Control.MOUSE_FILTER_STOP
  set_process(false)
  if RenderingServer.get_rendering_device()==null:
@@ -173,6 +253,7 @@ func fail_demo(reason:String):
  ready_gpu=false
  set_process(false)
  print(message)
+ if spatial_preview:update_spatial_preview()
  queue_redraw()
 func dispatch_steps(count:int):
  var constants:PackedByteArray=PackedInt32Array([N,0,0,0]).to_byte_array()
@@ -196,7 +277,7 @@ func upload_field(a:PackedFloat32Array):
  field=a
  steps_taken=0;elapsed_clock=0.0;cost_mean=0.0
  pending_touch=Vector2(-1,-1);touches=0;marker_time=0.0;touch_cooldown=0.0
- measure_field();queue_redraw()
+ measure_field();update_spatial_preview();queue_redraw()
 func clear_surface():
  if not ready_gpu:return
  var a=PackedFloat32Array();a.resize(2*N*N);a.fill(0.0)
@@ -247,14 +328,19 @@ func apply_touch()->bool:
  if pending_touch.x<0.0 or pending_touch.y<0.0 or touch_cooldown>0.0:return true
  var point:Vector2=pending_touch
  pending_touch=Vector2(-1,-1)
- var scale:float=minf(size.x/(2.0*N+4.0),size.y/(N*.9+12.0))
- if scale<=0.0:return true
- var closest:Vector2i=Vector2i.ZERO;var distance:float=INF
- for y in range(N):
-  for x in range(N):
-   var d:float=point.distance_squared_to(projected(x,y,scale))
-   if d<distance:distance=d;closest=Vector2i(x,y)
- if distance>scale*scale*6.25:return true
+ var closest:Vector2i=Vector2i.ZERO
+ if spatial_preview:
+  closest=spatial_touch_cell(point)
+  if closest.x<0:return true
+ else:
+  var scale:float=minf(size.x/(2.0*N+4.0),size.y/(N*.9+12.0))
+  if scale<=0.0:return true
+  var distance:float=INF
+  for y in range(N):
+   for x in range(N):
+    var d:float=point.distance_squared_to(projected(x,y,scale))
+    if d<distance:distance=d;closest=Vector2i(x,y)
+  if distance>scale*scale*6.25:return true
  field=add_graphics_impulse(field,closest)
  var data:PackedByteArray=field.to_byte_array()
  if rd.buffer_update(buffers[parity],0,data.size(),data)!=OK:
@@ -279,12 +365,15 @@ func _process(dt:float):
  measure_field()
  # Only the inset drawing is throttled; the wave update clock is unchanged.
  preview_draw_clock+=dt
- if not compact_preview or preview_draw_clock>=1.0/30.0:
+ if spatial_preview:
+  update_spatial_preview()
+ elif not compact_preview or preview_draw_clock>=1.0/30.0:
   preview_draw_clock=0.0;queue_redraw()
 func projected(x:int,y:int,s:float)->Vector2:
  var h:float=field[at_xy(x,y)]
  return Vector2(size.x*.5+(x-y)*s,size.y*.45+(x+y-(N-1))*s*.38-h*s*4.5)
 func _draw():
+ if spatial_preview:return
  var font:Font=ThemeDB.fallback_font
  if compact_preview:
   var status:String="GPU graphics PASS | steps %d"%steps_taken if ready_gpu else message
