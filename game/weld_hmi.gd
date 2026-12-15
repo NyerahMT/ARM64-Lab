@@ -591,6 +591,8 @@ func build_review():
  key(diagnostics,"ENDURANCE",func():run_endurance_check(),Color("#44484a"),36)
  key(diagnostics,"FLUID TEST",func():run_fluid_check(),Color("#44484a"),36)
  key(diagnostics,"FLOW 3D",func():run_flow3d_check(),Color("#44484a"),36)
+ var advanced=row(v)
+ key(advanced,"ADVANCED FLOW",func():run_advanced_flow(),Color("#44484a"),36)
  key(v,"INSPECT PLATE",func():show_page("LIVE"),Color("#44484a"),44)
  key(v,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),44)
  key(v,"NEXT PASS",func():arm_program(),Color("#44484a"),44)
@@ -602,6 +604,13 @@ func run_gpu_probe(phase_mode:bool=false):
  review_text.text=result
  event_log(result.get_slice("\n",0))
 var endurance_running:bool=false
+func run_advanced_flow():
+ if test_mode or lab.solver.heat_on or endurance_running:return
+ review_text.add_theme_font_size_override("font_size",14)
+ var cubic:String=preload("res://weld_flow3d_check.gd").run(true)
+ var multigrid:String=preload("res://weld_multigrid_check.gd").run()
+ review_text.text=cubic+"\n"+multigrid
+ event_log("Advanced flow diagnostics complete")
 func run_flow3d_check():
  if test_mode or lab.solver.heat_on or endurance_running:return
  review_text.add_theme_font_size_override("font_size",14)

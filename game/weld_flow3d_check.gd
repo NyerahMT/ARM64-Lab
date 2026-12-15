@@ -21,13 +21,26 @@ vec3 sample_velocity(vec3 x) {
  vec3 a3=mix(u[idx(b+ivec3(0,1,1))].v.xyz,u[idx(b+ivec3(1,1,1))].v.xyz,f.x);
  return mix(mix(a0,a1,f.y),mix(a2,a3,f.y),f.z);
 }
+vec4 cubic_weights(float t) {
+ float t2=t*t,t3=t2*t;
+ return vec4(-0.5*t+t2-0.5*t3,1.0-2.5*t2+1.5*t3,0.5*t+2.0*t2-1.5*t3,-0.5*t2+0.5*t3);
+}
+vec3 cubic_velocity(vec3 x) {
+ ivec3 b=ivec3(floor(x))-ivec3(1);vec3 f=fract(x);
+ vec4 wx=cubic_weights(f.x),wy=cubic_weights(f.y),wz=cubic_weights(f.z);
+ vec3 sum=vec3(0);
+ for(int z=0;z<4;z++) for(int y=0;y<4;y++) for(int k=0;k<4;k++)
+  sum+=wx[k]*wy[y]*wz[z]*u[idx(b+ivec3(k,y,z))].v.xyz;
+ return sum;
+}
 void main(){
  ivec3 a=ivec3(gl_GlobalInvocationID.xyz);
  if(any(greaterThanEqual(a,ivec3(int(p.n))))) return;
  uint i=idx(a);
  Cell c=u[i];
- if(p.mode==4u) {
-  c.v=vec4(sample_velocity(vec3(a)-c.v.xyz),0);
+ if(p.mode==4u || p.mode==5u) {
+  vec3 origin=vec3(a)-c.v.xyz;
+  c.v=vec4(p.mode==4u?sample_velocity(origin):cubic_velocity(origin),0);
   v[i]=c;return;
  }
  Cell l=u[idx(a-ivec3(1,0,0))],r=u[idx(a+ivec3(1,0,0))];
@@ -63,12 +76,14 @@ static func initial_field(n:int,transport:bool)->PackedFloat32Array:
      vel+=Vector3(manufactured_pressure(x+1,y,z,n)-p,manufactured_pressure(x,y+1,z,n)-p,manufactured_pressure(x,y,z+1,n)-p)
     a[i]=vel.x;a[i+1]=vel.y;a[i+2]=vel.z
  return a
-static func transport_oracle(n:int)->PackedVector2Array:
+static func transport_oracle(n:int,cubic:bool=false)->PackedVector2Array:
  var a=PackedVector2Array();a.resize(n)
  var b=PackedVector2Array();b.resize(n)
  for x in range(n):a[x]=Vector2(sin(TAU*float(x)/n),.5*cos(TAU*float(x)/n))
  for k in range(n):
-  for x in range(n):b[x]=.75*a[x]+.25*a[posmod(x-1,n)]
+  for x in range(n):
+   if cubic:b[x]=(-3.0*a[posmod(x-2,n)]+29.0*a[posmod(x-1,n)]+111.0*a[x]-9.0*a[(x+1)%n])/128.0
+   else:b[x]=.75*a[x]+.25*a[posmod(x-1,n)]
   var swap:PackedVector2Array=a;a=b;b=swap
  return a
 static func transport_error(a:PackedVector2Array,n:int)->float:
@@ -84,6 +99,9 @@ static func validate_cpu()->bool:
   if not is_finite(e) or e>=prior:return false
   prior=e
   print("FLOW3D CPU transport n=",n," continuum error=",e)
+  var cubic_error:float=transport_error(transport_oracle(n,true),n)
+  if cubic_error>=e*.1:return false
+  print("FLOW3D CPU cubic n=",n," continuum error=",cubic_error)
  # Verify compatible discrete gradient and divergence on an independent
  # analytic manufactured pressure field by subtracting its gradient.
  var n:int=8
@@ -109,9 +127,9 @@ static func dispatch_batch(rd:RenderingDevice,pipeline:RID,sets:Array[RID],n:int
   if k+1<count:rd.compute_list_add_barrier(list)
  rd.compute_list_end();rd.submit();rd.sync()
  return (parity+count)%2
-static func inspect_output(a:PackedFloat32Array,n:int,transport:bool)->Dictionary:
+static func inspect_output(a:PackedFloat32Array,n:int,transport:bool,cubic:bool=false)->Dictionary:
  var err:float=0.0;var div:float=0.0;var continuum:float=0.0
- var oracle:PackedVector2Array=transport_oracle(n) if transport else PackedVector2Array()
+ var oracle:PackedVector2Array=transport_oracle(n,cubic) if transport else PackedVector2Array()
  for z in range(n):
   for y in range(n):
    for x in range(n):
@@ -132,7 +150,7 @@ static func inspect_output(a:PackedFloat32Array,n:int,transport:bool)->Dictionar
      err=maxf(err,maxf(absf(vx-v.x),maxf(absf(vy-v.y),absf(vz-v.z))))
  return {"ok":err<.0001 and div<.0001,"error":err,"div":div,"continuum":continuum}
 static func gpu_case(rd:RenderingDevice,shader:RID,pipeline:RID,n:int,method:int)->Dictionary:
- var transport:bool=method==4
+ var transport:bool=method>=4
  var data:PackedByteArray=initial_field(n,transport).to_byte_array()
  var a:RID=rd.storage_buffer_create(data.size(),data)
  var b:RID=rd.storage_buffer_create(data.size(),data)
@@ -161,14 +179,14 @@ static func gpu_case(rd:RenderingDevice,shader:RID,pipeline:RID,n:int,method:int
  var output:PackedFloat32Array=rd.buffer_get_data(a if parity==0 else b).to_float32_array()
  rd.free_rid(sa);rd.free_rid(sb);rd.free_rid(a);rd.free_rid(b)
  if output.size()!=n*n*n*8:return {"ok":false,"text":"readback mismatch","continuum":INF}
- var result:Dictionary=inspect_output(output,n,transport)
- var name:String="ADV" if transport else ("J512" if method==1 else "SOR128")
+ var result:Dictionary=inspect_output(output,n,transport,method==5)
+ var name:String=("CUB" if method==5 else "ADV") if transport else ("J512" if method==1 else "SOR128")
  var line:String="%d³ %s %.2fms | e %.7f | d %.7f"%[n,name,ms,float(result["error"]),float(result["div"])]
  if transport:line+=" | cont %.5f"%float(result["continuum"])
  print("FLOW3D GPU ", "PASS " if bool(result["ok"]) else "FAIL ",line)
  result["text"]=line
  return result
-static func run()->String:
+static func run(cubic_only:bool=false)->String:
  if RenderingServer.get_rendering_device()==null:return "FLOW3D UNAVAILABLE: no RenderingDevice"
  var rd:RenderingDevice=RenderingServer.create_local_rendering_device()
  if rd==null:return "FLOW3D UNAVAILABLE: no local device"
@@ -189,16 +207,18 @@ static func run()->String:
  var ok:bool=true
  var prior:float=INF
  for n in [16,32,64]:
-  for method in [4,1,2]:
+  var methods:Array[int]=[5] if cubic_only else [4,1,2]
+  for method in methods:
    var result:Dictionary=gpu_case(rd,shader,pipeline,n,method)
    lines.append(str(result["text"]))
    ok=ok and bool(result["ok"])
-   if method==4:
+   if method>=4:
     var e:float=float(result["continuum"])
     ok=ok and e<prior
     prior=e
  rd.free_rid(pipeline);rd.free_rid(shader);rd.free()
- ok=ok and prior<.07
- var report:String=("FLOW3D COMPLETE" if ok else "FLOW3D FAIL")+"\n"+"\n".join(lines)
+ ok=ok and prior<(.002 if cubic_only else .07)
+ var prefix:String="CUBIC" if cubic_only else "FLOW3D"
+ var report:String=prefix+(" COMPLETE" if ok else " FAIL")+"\n"+"\n".join(lines)
  print(report)
  return report
