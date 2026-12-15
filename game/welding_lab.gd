@@ -70,6 +70,35 @@ var last_balance_revision:int=-1
 var balance_timer:float=0.0
 var measured_balance:float=0.0
 var surface_mat:ShaderMaterial
+var live_surface_feed
+func set_live_surface_fx(enabled:bool)->bool:
+ if not enabled:
+  surface_mat.set_shader_parameter("live_surface_fx",false)
+  if is_instance_valid(live_surface_feed):
+   live_surface_feed.set_process(false)
+   live_surface_feed.queue_free()
+  live_surface_feed=null
+  return true
+ if is_instance_valid(live_surface_feed):return true
+ var feed=preload("res://weld_ripple_demo.gd").new()
+ feed.material_feed=true
+ feed.hide()
+ add_child(feed)
+ if not feed.ready_gpu or feed.material_texture==null:
+  feed.queue_free()
+  return false
+ live_surface_feed=feed
+ surface_mat.set_shader_parameter("live_wave_texture",feed.material_texture)
+ surface_mat.set_shader_parameter("live_surface_fx",true)
+ feed.set_process(arc.visible)
+ return true
+func update_live_surface_fx():
+ if not is_instance_valid(live_surface_feed):return
+ if not live_surface_feed.ready_gpu:
+  set_live_surface_fx(false)
+  if is_instance_valid(operator_ui):operator_ui.event_log("Surface FX unavailable; original optical view retained")
+  return
+ live_surface_feed.set_process(arc.visible and not thermal)
 var camera:Camera3D
 var torch:Node3D
 var arc:Node3D
@@ -1005,6 +1034,7 @@ func _process(dt:float):
  if upload:upload_time=fmod(upload_time,interval)
  var scene_begin:int=Time.get_ticks_usec() if perf_enabled else 0
  update_visuals(upload)
+ update_live_surface_fx()
  var scene_end:int=Time.get_ticks_usec() if perf_enabled else 0
  if is_instance_valid(operator_ui):operator_ui.tick(dt)
  if perf_enabled:
