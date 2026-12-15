@@ -12,24 +12,34 @@ const MAP_W:int=97
 const MAP_H:int=21
 class VisualSurface:
  var pixels=PackedByteArray()
+ var appearance=PackedByteArray()
  var revision:int=0
  func _init():
   pixels.resize(MAP_W*MAP_H);pixels.fill(0)
+  appearance.resize(MAP_W*MAP_H);appearance.fill(128)
  func clear():
-  pixels.fill(0);revision+=1
- func paint_column(column:int):
+  pixels.fill(0);appearance.fill(128);revision+=1
+ func paint_column(column:int,pattern:PackedFloat32Array):
   if column<0 or column>=MAP_W:return
   for j in range(MAP_H):
-   pixels[j*MAP_W+column]=255
+   var i:int=j*MAP_W+column
+   pixels[i]=255
+   # Capture an abstract graphics pattern once, rather than animating
+   # already completed sections. This is a material finish decoration.
+   var value:float=pattern[j] if pattern.size()==MAP_H else 0.0
+   appearance[i]=clampi(roundi(128.0+clampf(value,-1.0,1.0)*100.0),0,255)
   revision+=1
  func erase_at(column:int,row:int):
   if column<0 or column>=MAP_W or row<0 or row>=MAP_H:return
   for j in range(maxi(0,row-2),mini(MAP_H,row+3)):
    for i in range(maxi(0,column-3),mini(MAP_W,column+4)):
     pixels[j*MAP_W+i]=0
+    appearance[j*MAP_W+i]=128
   revision+=1
  func image()->Image:
   return Image.create_from_data(MAP_W,MAP_H,false,Image.FORMAT_R8,pixels)
+ func appearance_image()->Image:
+  return Image.create_from_data(MAP_W,MAP_H,false,Image.FORMAT_R8,appearance)
  func coverage()->int:
   var total:int=0
   for p in pixels:
@@ -41,40 +51,47 @@ class GameState:
  var running:bool=false
  var held:bool=false
  var surface=VisualSurface.new()
- func advance(dt:float):
+ func advance(dt:float,pattern:PackedFloat32Array=PackedFloat32Array()):
   if not running or held:return
   position=minf(END,position+RATE*maxf(0.0,dt))
   var next:int=clampi(int(floor((position-START)/(END-START)*SEGMENTS)),0,SEGMENTS)
   if next>placed:
-   for i in range(placed+1,next+1):surface.paint_column(i)
-   if placed==0:surface.paint_column(0)
+   for i in range(placed+1,next+1):surface.paint_column(i,pattern)
+   if placed==0:surface.paint_column(0,pattern)
   placed=next
   if position>=END:running=false
  func reset():
   position=START;placed=0;running=false;held=false;surface.clear()
 static func validate_game()->bool:
  var a=GameState.new()
- a.running=true;a.advance(1.0)
+ var pattern=PackedFloat32Array();pattern.resize(MAP_H);pattern.fill(.5)
+ a.running=true;a.advance(1.0,pattern)
  if a.placed<=0 or a.position<=START:return false
  var last:float=a.position;var count:int=a.placed
  var saved:PackedByteArray=a.surface.pixels.duplicate()
+ var finish:PackedByteArray=a.surface.appearance.duplicate()
+ if finish[0]!=178:return false
  if a.surface.coverage()!=(count+1)*MAP_H:return false
- a.held=true;a.advance(1.0)
- if a.position!=last or a.placed!=count or a.surface.pixels!=saved:return false
- a.held=false;a.running=false;a.advance(1.0)
- if a.position!=last or a.placed!=count or a.surface.pixels!=saved:return false
+ pattern.fill(-.5)
+ a.held=true;a.advance(1.0,pattern)
+ if a.position!=last or a.placed!=count or a.surface.pixels!=saved or a.surface.appearance!=finish:return false
+ a.held=false;a.running=false;a.advance(1.0,pattern)
+ if a.position!=last or a.placed!=count or a.surface.pixels!=saved or a.surface.appearance!=finish:return false
  a.surface.erase_at(0,0)
  var edited:PackedByteArray=a.surface.pixels.duplicate()
  if edited==saved:return false
- a.running=true;a.advance(100.0)
+ a.running=true;a.advance(100.0,pattern)
  if a.running or a.placed!=SEGMENTS or a.position!=END:return false
  if a.surface.pixels[0]!=0 or a.surface.pixels[MAP_W*MAP_H-1]!=255:return false
  if a.surface.coverage()>=MAP_W*MAP_H:return false
+ if a.surface.appearance[0]!=128 or a.surface.appearance[count]!=178 or a.surface.appearance[MAP_W-1]!=78:return false
  a.reset()
  if a.surface.coverage()!=0:return false
+ for value in a.surface.appearance:
+  if value!=128:return false
  if a.placed!=0 or a.running or a.held or a.position!=START:return false
  if not validate_trail():return false
- print("ARCADE GAME STATE PASS / CONTINUOUS VISUAL MESH PASS / EDITABLE VISUAL STATE PASS")
+ print("ARCADE GAME STATE PASS / CONTINUOUS VISUAL MESH PASS / EDITABLE VISUAL STATE PASS / FINISH SNAPSHOT PASS")
  return true
 
 signal exit_requested
@@ -86,6 +103,7 @@ var effect:MeshInstance3D
 var trail:MeshInstance3D
 var trail_mat:ShaderMaterial
 var trail_texture:ImageTexture
+var appearance_texture:ImageTexture
 var last_surface_revision:int=-1
 var edit_mode:bool=false
 var edit_button:Button
@@ -106,11 +124,14 @@ var fps:float=0.0
 const TRAIL_SHADER:String="""shader_type spatial;
 render_mode cull_disabled;
 uniform sampler2D coverage : filter_linear, repeat_disable;
+uniform sampler2D finish_map : filter_linear, repeat_disable;
 void fragment(){
- if(texture(coverage,(UV*vec2(96.0,20.0)+vec2(.5))/vec2(97.0,21.0)).r<.5){discard;}
- ALBEDO=vec3(.32,.35,.38);
+ vec2 uv=(UV*vec2(96.0,20.0)+vec2(.5))/vec2(97.0,21.0);
+ if(texture(coverage,uv).r<.5){discard;}
+ float finish=texture(finish_map,uv).r;
+ ALBEDO=vec3(.32,.35,.38)*mix(.78,1.22,finish);
  METALLIC=.88;
- ROUGHNESS=.27;
+ ROUGHNESS=mix(.21,.35,finish);
 }
 """
 # Continuous decorative sweep, not simulated material geometry.
@@ -230,6 +251,8 @@ func _ready():
  trail_mat=ShaderMaterial.new();var trail_shader=Shader.new();trail_shader.code=TRAIL_SHADER;trail_mat.shader=trail_shader
  trail_texture=ImageTexture.create_from_image(game.surface.image())
  trail_mat.set_shader_parameter("coverage",trail_texture)
+ appearance_texture=ImageTexture.create_from_image(game.surface.appearance_image())
+ trail_mat.set_shader_parameter("finish_map",appearance_texture)
  trail=part(root,mesh,Vector3.ZERO,trail_mat)
  tool=Node3D.new();root.add_child(tool)
  var cup=CylinderMesh.new();cup.top_radius=.15;cup.bottom_radius=.11;cup.height=.45
@@ -267,6 +290,7 @@ func refresh():
  tool.position.x=game.position
  if last_surface_revision!=game.surface.revision:
   trail_texture.update(game.surface.image())
+  appearance_texture.update(game.surface.appearance_image())
   last_surface_revision=game.surface.revision
  edit_button.disabled=game.running;edit_button.text="ERASE ON" if edit_mode else "ERASE VISUAL"
  effect.visible=game.running
@@ -275,8 +299,17 @@ func refresh():
  if is_instance_valid(wave):wave.set_process(game.running and wave.ready_gpu)
  var state:String="COMPLETE" if game.position>=END else ("HOLD" if game.held else ("RUNNING" if game.running else "READY / STOPPED"))
  status.text="%s | progress %.0f%% | %.1f FPS | legacy steps 0 | %s | %s"%[state,100.0*game.placed/SEGMENTS,fps,"GPU wave" if wave.ready_gpu else "static FX","erase cosmetic surface" if edit_mode else "game graphics only"]
+func graphics_pattern()->PackedFloat32Array:
+ var pattern=PackedFloat32Array()
+ if not is_instance_valid(wave) or not wave.ready_gpu or wave.field.size()!=2*Wave.N*Wave.N:return pattern
+ pattern.resize(MAP_H)
+ for j in range(MAP_H):
+  var index:int=Wave.at_xy(Wave.N/2,roundi(float(j)*(Wave.N-1)/(MAP_H-1)))
+  var h:float=wave.field[index]
+  pattern[j]=clampf(h,-1.0,1.0) if is_finite(h) else 0.0
+ return pattern
 func _process(dt:float):
- game.advance(dt)
+ if game.running and not game.held:game.advance(dt,graphics_pattern())
  refresh_camera(dt)
  frame_clock+=dt;frame_count+=1
  if frame_clock>=.5:
