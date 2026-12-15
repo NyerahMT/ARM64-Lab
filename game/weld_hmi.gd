@@ -286,7 +286,8 @@ func build_home():
  txt(v,"MECHANIZED GTAW",21,Color("#c8cbca"))
  txt(v,"Select an operating mode. The arc remains off until START.",17)
  var r=row(v)
- key(r,"WELD",func():arm_program(),Color("#44484a"),42)
+ key(r,"WELD / LEGACY",func():arm_program(),Color("#44484a"),42)
+ key(r,"EXPERIMENTAL GAME",func():open_experimental_game(),Color("#31583e"),42)
  key(r,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),42)
  r=row(v)
  key(r,"SETUP / JOG",func():enter_manual(),Color("#44484a"),42)
@@ -296,6 +297,17 @@ func build_home():
  key(r,"NEW ROTATING PIPE",func():open_pipe_setup(),Color("#44484a"),34)
  workpiece_label=txt(v,"304L stainless  /  Plate  /  .035 in filler",15)
  txt(v,"Program setup, live control and review use the same physical simulation.",14,Color("#a5b6c6"))
+
+func open_experimental_game():
+ if test_mode or lab.solver.heat_on:return
+ halt();lab.paused=true
+ show_page("EXPERIMENTAL_GAME")
+ var backend=preload("res://weld_game_backend.gd").new()
+ add_child(backend)
+ backend.exit_requested.connect(func():
+  backend.hide();backend.process_mode=Node.PROCESS_MODE_DISABLED;backend.queue_free()
+  show_page("HOME")
+ )
 
 func open_pipe_setup():
  if emergency or lab.solver.heat_on:return
