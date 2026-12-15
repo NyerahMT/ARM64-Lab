@@ -6,33 +6,75 @@ const START:float=-1.6
 const END:float=1.6
 const SEGMENTS:int=96
 const RATE:float=.38
+# Persistent cosmetic coverage grid in normalized game coordinates.
+# This stores authored visual edits, not a material or fluid state.
+const MAP_W:int=97
+const MAP_H:int=21
+class VisualSurface:
+ var pixels=PackedByteArray()
+ var revision:int=0
+ func _init():
+  pixels.resize(MAP_W*MAP_H);pixels.fill(0)
+ func clear():
+  pixels.fill(0);revision+=1
+ func paint_column(column:int):
+  if column<0 or column>=MAP_W:return
+  for j in range(MAP_H):
+   pixels[j*MAP_W+column]=255
+  revision+=1
+ func erase_at(column:int,row:int):
+  if column<0 or column>=MAP_W or row<0 or row>=MAP_H:return
+  for j in range(maxi(0,row-2),mini(MAP_H,row+3)):
+   for i in range(maxi(0,column-3),mini(MAP_W,column+4)):
+    pixels[j*MAP_W+i]=0
+  revision+=1
+ func image()->Image:
+  return Image.create_from_data(MAP_W,MAP_H,false,Image.FORMAT_R8,pixels)
+ func coverage()->int:
+  var total:int=0
+  for p in pixels:
+   if p>0:total+=1
+  return total
 class GameState:
  var position:float=START
  var placed:int=0
  var running:bool=false
  var held:bool=false
+ var surface=VisualSurface.new()
  func advance(dt:float):
   if not running or held:return
   position=minf(END,position+RATE*maxf(0.0,dt))
-  placed=clampi(int(floor((position-START)/(END-START)*SEGMENTS)),0,SEGMENTS)
+  var next:int=clampi(int(floor((position-START)/(END-START)*SEGMENTS)),0,SEGMENTS)
+  if next>placed:
+   for i in range(placed+1,next+1):surface.paint_column(i)
+   if placed==0:surface.paint_column(0)
+  placed=next
   if position>=END:running=false
  func reset():
-  position=START;placed=0;running=false;held=false
+  position=START;placed=0;running=false;held=false;surface.clear()
 static func validate_game()->bool:
  var a=GameState.new()
  a.running=true;a.advance(1.0)
  if a.placed<=0 or a.position<=START:return false
  var last:float=a.position;var count:int=a.placed
+ var saved:PackedByteArray=a.surface.pixels.duplicate()
+ if a.surface.coverage()!=(count+1)*MAP_H:return false
  a.held=true;a.advance(1.0)
- if a.position!=last or a.placed!=count:return false
+ if a.position!=last or a.placed!=count or a.surface.pixels!=saved:return false
  a.held=false;a.running=false;a.advance(1.0)
- if a.position!=last or a.placed!=count:return false
+ if a.position!=last or a.placed!=count or a.surface.pixels!=saved:return false
+ a.surface.erase_at(0,0)
+ var edited:PackedByteArray=a.surface.pixels.duplicate()
+ if edited==saved:return false
  a.running=true;a.advance(100.0)
  if a.running or a.placed!=SEGMENTS or a.position!=END:return false
+ if a.surface.pixels[0]!=0 or a.surface.pixels[MAP_W*MAP_H-1]!=255:return false
+ if a.surface.coverage()>=MAP_W*MAP_H:return false
  a.reset()
+ if a.surface.coverage()!=0:return false
  if a.placed!=0 or a.running or a.held or a.position!=START:return false
  if not validate_trail():return false
- print("ARCADE GAME STATE PASS / CONTINUOUS VISUAL MESH PASS")
+ print("ARCADE GAME STATE PASS / CONTINUOUS VISUAL MESH PASS / EDITABLE VISUAL STATE PASS")
  return true
 
 signal exit_requested
@@ -43,6 +85,10 @@ var tool:Node3D
 var effect:MeshInstance3D
 var trail:MeshInstance3D
 var trail_mat:ShaderMaterial
+var trail_texture:ImageTexture
+var last_surface_revision:int=-1
+var edit_mode:bool=false
+var edit_button:Button
 var view:SubViewportContainer
 var orbit_yaw:float=0.0
 var orbit_pitch:float=.57
@@ -59,16 +105,16 @@ var frame_count:int=0
 var fps:float=0.0
 const TRAIL_SHADER:String="""shader_type spatial;
 render_mode cull_disabled;
-uniform float progress : hint_range(0.0,1.0)=0.0;
+uniform sampler2D coverage : filter_linear, repeat_disable;
 void fragment(){
- if(UV.x>progress || progress<=0.0){discard;}
+ if(texture(coverage,(UV*vec2(96.0,20.0)+vec2(.5))/vec2(97.0,21.0)).r<.5){discard;}
  ALBEDO=vec3(.32,.35,.38);
  METALLIC=.88;
  ROUGHNESS=.27;
 }
 """
 # Continuous decorative sweep, not simulated material geometry.
-# The UV carries normalized game progress, independent of the mesh detail.
+# The UV indexes persistent cosmetic coverage, independent of progress.
 static func trail_arrays()->Array:
  var vertices=PackedVector3Array()
  var normals=PackedVector3Array()
@@ -115,7 +161,24 @@ func refresh_camera(dt:float):
  var direction=Vector3(sin(orbit_yaw)*cos(orbit_pitch),sin(orbit_pitch),cos(orbit_yaw)*cos(orbit_pitch))
  camera.position=target+direction*orbit_distance
  camera.look_at(target)
+func edit_surface(point:Vector2):
+ if game.running:return
+ var ray:Vector3=camera.project_ray_normal(point)
+ var origin:Vector3=camera.project_ray_origin(point)
+ if absf(ray.y)<.0001:return
+ var t:float=-origin.y/ray.y
+ if t<=0.0:return
+ var hit:Vector3=origin+t*ray
+ if hit.x<START or hit.x>END or absf(hit.z)>.098:return
+ var i:int=roundi((hit.x-START)/(END-START)*(MAP_W-1))
+ var j:int=roundi(acos(clampf(hit.z/.098,-1.0,1.0))/PI*(MAP_H-1))
+ game.surface.erase_at(i,j)
 func orbit_input(event:InputEvent):
+ if edit_mode and not game.running:
+  if event is InputEventMouseButton and event.button_index==MOUSE_BUTTON_LEFT and event.pressed:edit_surface(event.position);return
+  if event is InputEventMouseMotion and event.button_mask & MOUSE_BUTTON_MASK_LEFT:edit_surface(event.position);return
+  if event is InputEventScreenTouch and event.pressed:edit_surface(event.position);return
+  if event is InputEventScreenDrag:edit_surface(event.position);return
  if event is InputEventMouseMotion and event.button_mask & MOUSE_BUTTON_MASK_LEFT:
   orbit_yaw-=event.relative.x*.008
   orbit_pitch=clampf(orbit_pitch+event.relative.y*.008,.15,1.42)
@@ -165,8 +228,9 @@ func _ready():
  box(root,Vector3(0,-.28,0),Vector3(4.5,.12,2.6),Color("#343a40"),.15)
  var mesh=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,trail_arrays())
  trail_mat=ShaderMaterial.new();var trail_shader=Shader.new();trail_shader.code=TRAIL_SHADER;trail_mat.shader=trail_shader
+ trail_texture=ImageTexture.create_from_image(game.surface.image())
+ trail_mat.set_shader_parameter("coverage",trail_texture)
  trail=part(root,mesh,Vector3.ZERO,trail_mat)
- trail.hide()
  tool=Node3D.new();root.add_child(tool)
  var cup=CylinderMesh.new();cup.top_radius=.15;cup.bottom_radius=.11;cup.height=.45
  part(tool,cup,Vector3(0,.40,0),material(Color("#c1a597"),.1))
@@ -181,11 +245,12 @@ func _ready():
  wave.set_process(false)
  var controls=HBoxContainer.new();layout.add_child(controls)
  go=button(controls,"START / RESUME",func():
-  if game.position<END:game.running=true;game.held=false)
+  if game.position<END:game.running=true;game.held=false;edit_mode=false)
  hold=button(controls,"HOLD",func(): 
   if game.running:game.held=not game.held)
  button(controls,"STOP",func():game.running=false;game.held=false)
  button(controls,"NEW WORKPIECE",func():game.reset())
+ edit_button=button(controls,"ERASE VISUAL",func():edit_mode=not edit_mode)
  button(controls,"FOLLOW / OVERVIEW",func():view_focus=not view_focus;orbit_distance=2.6 if view_focus else 5.6)
  status=Label.new();layout.add_child(status)
  status.text="Arcade graphics prototype | no engineering calculations"
@@ -200,15 +265,16 @@ func button(parent:Control,label:String,action:Callable)->Button:
  var b=Button.new();b.text=label;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.custom_minimum_size.y=36;parent.add_child(b);b.pressed.connect(action);return b
 func refresh():
  tool.position.x=game.position
- var progress:float=clampf((game.position-START)/(END-START),0.0,1.0)
- trail.visible=progress>0.0
- trail_mat.set_shader_parameter("progress",progress)
+ if last_surface_revision!=game.surface.revision:
+  trail_texture.update(game.surface.image())
+  last_surface_revision=game.surface.revision
+ edit_button.disabled=game.running;edit_button.text="ERASE ON" if edit_mode else "ERASE VISUAL"
  effect.visible=game.running
  go.disabled=game.position>=END or (game.running and not game.held)
  hold.disabled=not game.running;hold.text="RESUME" if game.held else "HOLD"
  if is_instance_valid(wave):wave.set_process(game.running and wave.ready_gpu)
  var state:String="COMPLETE" if game.position>=END else ("HOLD" if game.held else ("RUNNING" if game.running else "READY / STOPPED"))
- status.text="%s | progress %.0f%% | %.1f FPS | legacy steps 0 | %s | game graphics only"%[state,100.0*game.placed/SEGMENTS,fps,"GPU wave" if wave.ready_gpu else "static FX"]
+ status.text="%s | progress %.0f%% | %.1f FPS | legacy steps 0 | %s | %s"%[state,100.0*game.placed/SEGMENTS,fps,"GPU wave" if wave.ready_gpu else "static FX","erase cosmetic surface" if edit_mode else "game graphics only"]
 func _process(dt:float):
  game.advance(dt)
  refresh_camera(dt)
