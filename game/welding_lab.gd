@@ -180,10 +180,15 @@ var state_dirty:bool=true
 func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
+ if "--arcade-check" in args:
+  var ok:bool=preload("res://weld_game_backend.gd").validate_game()
+  get_tree().quit(0 if ok else 1)
+  return
  if "--gpu-probe" in args or "--gpu-phase" in args:
   var result:String=preload("res://weld_gpu_probe.gd").run("--gpu-phase" in args)
   print(result);get_tree().quit();return
  if smoke or "--quick-smoke" in args:
+  if not preload("res://weld_game_backend.gd").validate_game():push_error("WELD LAB FAIL independent game state");get_tree().quit(1);return
   if not preload("res://weld_gpu_probe.gd").validate_cpu():push_error("WELD LAB FAIL GPU reference");get_tree().quit(1);return
   if not preload("res://weld_phase_reference.gd").validate_cpu():push_error("WELD LAB FAIL phase reference");get_tree().quit(1);return
   if not preload("res://weld_stefan_check.gd").validate_cpu():push_error("WELD LAB FAIL Stefan reference");get_tree().quit(1);return
@@ -1000,6 +1005,8 @@ func make_legacy_hud():
  label(stack,"Drag: orbit  ·  Pinch: zoom  ·  Two fingers: pan",12,Color("#bfc9c6"))
 func _process(dt:float):
  if smoke or visual or field==null:return
+ # Experimental gameplay owns its state and does not tick the legacy engine.
+ if is_instance_valid(operator_ui) and operator_ui.mode=="EXPERIMENTAL_GAME":return
  var begin:int=Time.get_ticks_usec() if perf_enabled else 0
  update_audio(dt)
  if is_instance_valid(operator_ui) and operator_ui.mode!="LIVE":
