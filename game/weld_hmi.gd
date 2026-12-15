@@ -589,6 +589,7 @@ func build_review():
  var diagnostics=row(v)
  key(diagnostics,"STEFAN TEST",func():run_stefan_check(),Color("#44484a"),36)
  key(diagnostics,"ENDURANCE",func():run_endurance_check(),Color("#44484a"),36)
+ key(diagnostics,"FLUID TEST",func():run_fluid_check(),Color("#44484a"),36)
  key(v,"INSPECT PLATE",func():show_page("LIVE"),Color("#44484a"),44)
  key(v,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),44)
  key(v,"NEXT PASS",func():arm_program(),Color("#44484a"),44)
@@ -600,6 +601,10 @@ func run_gpu_probe(phase_mode:bool=false):
  review_text.text=result
  event_log(result.get_slice("\n",0))
 var endurance_running:bool=false
+func run_fluid_check():
+ if test_mode or lab.solver.heat_on or endurance_running:return
+ review_text.text=preload("res://weld_fluid_check.gd").run()
+ event_log(review_text.text.get_slice("\n",0))
 func run_stefan_check():
  if test_mode or lab.solver.heat_on or endurance_running:return
  review_text.text=preload("res://weld_stefan_check.gd").run()
