@@ -210,6 +210,8 @@ var rod_drops:Array[Vector4]=[]
 var rod_arc_power:float=0.0
 var rod_drop_count:int=0
 var efficiency:float=.68
+# Experimental virtual source metric; independent of the stock guard.
+var surface_distance_heating:bool=true
 # Ebrahimi et al. IJHMT 164 (2021) 120535, eq. 27; SI to mm.
 # Pipe-only migration until the plate comparator is calibrated.
 static func research_heat_sigma_mm(amps:float,gap_mm:float)->float:
@@ -564,6 +566,26 @@ func debit_contact_energy(nodes:Array[int],fractions:Array[float],required:float
    remaining-=actual;removed_total+=actual
    temp[wi]=kelvin(enthalpy[wi]);liquid[wi]=phase(enthalpy[wi])
  return removed_total
+func thermal_cross_distances()->PackedFloat64Array:
+ # Use the evolving virtual cross-section instead of the flat projected
+ # grid. This is a geodesic-distance approximation, not an arc solution.
+ var path=PackedFloat64Array();path.resize(NZ)
+ var prior:float=surface.sample(torch_x,-float(NZ-1)*.5*DX)
+ for z in range(1,NZ):
+  var zz:float=(float(z)-float(NZ-1)*.5)*DX
+  var h:float=surface.sample(torch_x,zz)
+  path[z]=path[z-1]+sqrt(DX*DX+(h-prior)*(h-prior))
+  prior=h
+ var center:float=clampf(torch_z/DX+float(NZ-1)*.5,0.0,float(NZ-1))
+ var i:int=floori(center)
+ var origin:float=lerpf(path[i],path[mini(i+1,NZ-1)],center-i)
+ for z in range(NZ):path[z]-=origin
+ return path
+func thermal_profile()->PackedFloat32Array:
+ var out=PackedFloat32Array()
+ var ix:int=posmod(roundi(torch_x/DX),pipe_cells) if pipe_mode() else clampi(roundi(torch_x/DX),0,NX-1)
+ for z in range(NZ):out.append(temp[index(ix,z)])
+ return out
 func advance():
  elapsed+=DT
  if stopped:heat_on=false
@@ -626,12 +648,15 @@ func advance():
  if heat_on:
   var sum_x:float=0.0
   var sum_z:float=0.0
+  var cross=PackedFloat64Array()
+  if pipe_mode() and surface_distance_heating:cross=thermal_cross_distances()
   for x in range(xs,xe+1):
    var px=periodic_delta(float(x)*DX-torch_x)
    if absf(px)>radius:continue
    gx[x]=exp(-px*px/(2.0*sigma*sigma));sum_x+=gx[x]
   for z in range(1,NZ-1):
    var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
+   if not cross.is_empty():pz=cross[z]
    if absf(pz)>radius:continue
    gz[z]=exp(-pz*pz/(2.0*sigma*sigma));sum_z+=gz[z]
   norm=sum_x*sum_z
@@ -932,13 +957,29 @@ func validate_side_beads(seed_root:bool,geometry_aware:bool=true)->bool:
  if seed_root and not geometry_aware:print("WELD GEOMETRY COMPARATOR PASS identical fixture with legacy source; compare profiles separately")
  return true
 func validate_stock_120()->bool:
+ var fixture=get_script().new()
+ fixture.configure_pipe(true,2.0,.250,4.0,37.5,.030)
+ fixture.torch_z=0.0
+ var cross:PackedFloat64Array=fixture.thermal_cross_distances()
+ var center:int=floori(float(NZ-1)*.5)
+ if absf(cross[center])>1e-8 or absf(cross[center+1]+cross[center-1])>1e-5 or cross[center+1]<=DX:return false
+ # Manufactured flat filled surface must recover the flat-grid metric.
+ for z in range(Fine.NZ):
+  for x in range(fixture.surface.period_x):fixture.surface.height[fixture.surface.idx(x,z)]=0.0
+ cross=fixture.thermal_cross_distances()
+ for z in range(NZ):
+  if absf(cross[z]-(z-center)*DX)>1e-5:return false
+ print("WELD SURFACE HEAT PASS virtual path metric symmetry and flat-surface limit")
  # Exact virtual HMI defaults except 120 A. Both wall choices are tested.
  # Offsets and short section length are fixture choices, not user data.
  for wall in [.125,.250]:
-  for guarded in [false,true]:
+  # Compare legacy, stock-only, and stock plus new virtual heat metric.
+  for variant in [0,1,2]:
+   var guarded:bool=variant>0
    var g=get_script().new()
    g.configure_pipe(true,2.0,wall,4.0,37.5,.030)
    g.surface.substrate_guard=guarded
+   g.surface_distance_heating=variant==2
    g.current=120.0;g.voltage_setpoint=12.0;g.set_speed_ipm(7.1);g.wire_feed=23.6*25.4/60.0
    g.preheat_seconds=1.3
    for offset in [0.0,-1.35,1.35]:
@@ -946,13 +987,18 @@ func validate_stock_120()->bool:
     if not g.begin_pass(12.0):return false
     var before:float=g.deposited;var feed:float=g.wire_commanded
     var steps:int=0
+    var sampled:bool=false
     while g.heat_on and steps<500:
      g.advance();steps+=1
+     if not sampled and g.torch_x>=24.0:
+      sampled=true
+      print("WELD LIVE HEAT wall=",wall," variant=",variant," offset=",offset," kelvin=",g.thermal_profile())
+    if not sampled:return false
     for k in range(90):g.advance()
     var section:Vector4=g.surface.section_metrics(24.0)
     var capture:float=(g.deposited-before)/maxf(.00001,g.wire_commanded-feed)
     var error:float=absf(g.surface.filler_volume()-g.deposited)
-    print("WELD STOCK120 PROFILE wall=",wall," guard=",int(guarded)," offset=",offset," capture=",capture," erosion=",section.w," tracer_error=",error," section=",section," samples mm=",g.surface.section_profile(24.0))
+    print("WELD STOCK120 PROFILE wall=",wall," guard=",int(guarded)," thermal=",int(g.surface_distance_heating)," offset=",offset," capture=",capture," erosion=",section.w," tracer_error=",error," section=",section," samples mm=",g.surface.section_profile(24.0))
     if g.torch_x<29.99 or not is_finite(section.x) or absf(g.volume()-g.deposited)>.05 or error>.0001:return false
  print("WELD STOCK120 PASS both wall fixtures and conservative filler inventory; shape comparison report-only")
  return true
