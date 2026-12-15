@@ -59,7 +59,8 @@ static func validate()->bool:
  var tilted=allocate(points,w,.8)
  for i in range(w.size()):
   if absf(tilted[i]-w[i])>1e-6:return false
- points[2].z+=.6
+ var center:Vector3=points[2]
+ center.z+=.6;points[2]=center
  var ridge=allocate(points,w,.8)
  if ridge[2]>=w[2] or ridge[5]!=0.0:return false
  var sum:float=0.0

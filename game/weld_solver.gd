@@ -882,8 +882,9 @@ func validate_deep_groove()->bool:
  if before.y<=0.0:return false
  print("WELD DEEP MULTIPASS PASS physical two-pass quarter-inch groove, radial volume and measured cross sections")
  if not validate_side_beads(false):return false
- return validate_side_beads(true)
-func validate_side_beads(seed_root:bool)->bool:
+ if not validate_side_beads(true):return false
+ return validate_side_beads(true,false)
+func validate_side_beads(seed_root:bool,geometry_aware:bool=true)->bool:
  # Same root and two offset passes, reverse the order in an independent
  # mirror fixture. Sequential L/R are not physically identical because
  # their thermal and deposited geometry histories differ.
@@ -892,6 +893,7 @@ func validate_side_beads(seed_root:bool)->bool:
  for direction in [-1.0,1.0]:
   var g=get_script().new()
   g.configure_pipe(true,2.0,.250,4.0,37.5,.030)
+  g.surface.geometry_aware_deposition=geometry_aware
   g.current=120.0;g.voltage_setpoint=11.0;g.set_speed_ipm(7.1)
   g.wire_feed=12.0*25.4/60.0;g.preheat_seconds=1.3
   for offset in [0.0,direction*1.35,-direction*1.35]:
@@ -908,7 +910,7 @@ func validate_side_beads(seed_root:bool)->bool:
    for k in range(90):g.advance()
    var capture:float=(g.deposited-mass)/maxf(.00001,g.wire_commanded-feed)
    var section:Vector4=g.surface.section_metrics(24.0)
-   print("WELD SIDE PROFILE seeded=",int(seed_root)," order=",direction," offset mm=",offset," capture=",capture," section=",section," samples mm=",g.surface.section_profile(24.0))
+   print("WELD SIDE PROFILE geometry=",int(geometry_aware)," seeded=",int(seed_root)," order=",direction," offset mm=",offset," capture=",capture," section=",section," samples mm=",g.surface.section_profile(24.0))
    if g.torch_x<29.99 or not is_finite(section.x) or absf(g.volume()-g.deposited)>.05:return false
    captures.append(capture)
   profiles.append(g.surface.section_profile(24.0))
@@ -917,15 +919,16 @@ func validate_side_beads(seed_root:bool)->bool:
   var d:float=profiles[0][k]-profiles[1][profiles[1].size()-1-k]
   rms+=d*d;worst=maxf(worst,absf(d))
  rms=sqrt(rms/profiles[0].size())
- print("WELD SIDE AUDIT seeded=",int(seed_root)," mirrored RMS mm=",rms," max mm=",worst," captures=",captures)
+ print("WELD SIDE AUDIT geometry=",int(geometry_aware)," seeded=",int(seed_root)," mirrored RMS mm=",rms," max mm=",worst," captures=",captures)
  var minimum:float=1.0
  for capture in captures:minimum=minf(minimum,capture)
- print("WELD SIDE QUALITY ", "PASS" if minimum>=.65 and worst<=.15 else "FAIL", " seeded=",int(seed_root)," minimum capture=",minimum," max mirrored mm=",worst)
+ print("WELD SIDE QUALITY ", "PASS" if minimum>=.65 and worst<=.15 else "FAIL", " geometry=",int(geometry_aware)," seeded=",int(seed_root)," minimum capture=",minimum," max mirrored mm=",worst)
  # Report-only shape metrics until the research solver is calibrated.
  # Require finite profiles and conserved volume; do not claim tie-in.
  if not is_finite(rms):return false
  print("WELD SIDE FIXTURE PASS mirrored histories; seeded=",int(seed_root))
- if seed_root:print("WELD SEEDED LAYER PASS 160 A root and 120 A side stringers; numerical integrity only")
+ if seed_root and geometry_aware:print("WELD SEEDED LAYER PASS 160 A root and 120 A side stringers; numerical integrity only")
+ if seed_root and not geometry_aware:print("WELD GEOMETRY COMPARATOR PASS identical fixture with legacy source; compare profiles separately")
  return true
 func validate()->bool:
  var t=get_script().new()
