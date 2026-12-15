@@ -15,6 +15,15 @@ uint at(uvec3 a) { return a.x+p.n*(a.y+p.n*a.z); }
 float theta(float h) { return p.phase_mode==0u?h:(h<1.0?h:(h<=2.0?1.0:h-1.0)); }
 void main() {
  uvec3 a=gl_GlobalInvocationID.xyz;
+ if(p.phase_mode==2u) {
+  if(a.y!=0u || a.z!=0u || a.x>=p.n) return;
+  uint x=a.x;
+  float t=theta(u[x]);
+  float l=x==0u?4.0-t:theta(u[x-1u]);
+  float r=x+1u==p.n?t:theta(u[x+1u]);
+  v[x]=u[x]+0.125*(l+r-2.0*t);
+  return;
+ }
  if(any(greaterThanEqual(a,uvec3(p.n)))) return;
  uint i=at(a); float t=theta(u[i]); uint last=p.n-1u;
  float lap=theta(u[at(uvec3(a.x>0u?a.x-1u:0u,a.y,a.z))])

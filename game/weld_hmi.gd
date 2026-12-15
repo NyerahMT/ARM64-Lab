@@ -586,6 +586,9 @@ func build_review():
  txt(v,"LAST SIMULATION RESULT",24,Color("#c8cbca"))
  review_text=txt(v,"No result yet.",19)
  review_text.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
+ var diagnostics=row(v)
+ key(diagnostics,"STEFAN TEST",func():run_stefan_check(),Color("#44484a"),36)
+ key(diagnostics,"ENDURANCE",func():run_endurance_check(),Color("#44484a"),36)
  key(v,"INSPECT PLATE",func():show_page("LIVE"),Color("#44484a"),44)
  key(v,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),44)
  key(v,"NEXT PASS",func():arm_program(),Color("#44484a"),44)
@@ -595,6 +598,25 @@ func run_gpu_probe(phase_mode:bool=false):
  # Explicit diagnostic only: synchronous GPU readback is not production physics.
  var result:String=preload("res://weld_gpu_probe.gd").run(phase_mode)
  review_text.text=result
+ event_log(result.get_slice("\n",0))
+var endurance_running:bool=false
+func run_stefan_check():
+ if test_mode or lab.solver.heat_on or endurance_running:return
+ review_text.text=preload("res://weld_stefan_check.gd").run()
+ event_log(review_text.text.get_slice("\n",0))
+func run_endurance_check():
+ if test_mode or lab.solver.heat_on or endurance_running:return
+ endurance_running=true
+ lab.paused=true
+ review.hide()
+ var notice=Label.new()
+ notice.text="GPU ENDURANCE: baseline and 600 loaded frames"
+ add_child(notice);notice.position=Vector2(12,12)
+ var result:String=await preload("res://weld_gpu_endurance.gd").run(get_tree())
+ notice.queue_free()
+ review.show()
+ review_text.text=result
+ endurance_running=false
  event_log(result.get_slice("\n",0))
 func show_page(next:String):
  mode=next
