@@ -58,6 +58,8 @@ var meters:Dictionary={}
 var program_meters:Dictionary={}
 var live_values:Dictionary={}
 var live_detail_base:Label
+var live_power_tabs:HBoxContainer
+var live_osc_tabs:HBoxContainer
 var live_status:Label
 var travel_controls:Array[Button]=[]
 var edit_button:Button
@@ -496,6 +498,14 @@ func build_live():
  var dh=row(detail)
  live_detail_title=txt(dh,"OVERRIDE",14);live_detail_title.size_flags_horizontal=Control.SIZE_EXPAND_FILL
  key(dh,"CLOSE",func():live_details.visible=false)
+ live_power_tabs=row(detail)
+ for item in [["PEAK","current"],["BASE","background"],["PPS","pulse_hz"],["DUTY","pulse_duty"]]:
+  var channel:String=item[1]
+  key(live_power_tabs,item[0],func():open_override(channel),Color("#44484a"),22)
+ live_osc_tabs=row(detail)
+ for item in [["WIDTH","width"],["SPEED","osc_speed"],["L DWELL","left_hold"],["R DWELL","right_hold"]]:
+  var channel:String=item[1]
+  key(live_osc_tabs,item[0],func():open_override(channel),Color("#44484a"),22)
  live_detail_base=txt(detail,"PROGRAM —  /  OVERRIDE —",13)
  var adjust=row(detail)
  key(adjust,"−",func():
@@ -507,7 +517,7 @@ func build_live():
   if not live_channel.is_empty():live_detail_spin.value=float(settings[live_channel]))
  live_detail_spin.value_changed.connect(func(value:float):
   if live_channel.is_empty():return
-  overrides[live_channel].set_value_no_signal(value)
+  if overrides.has(live_channel):overrides[live_channel].set_value_no_signal(value)
   set_parameter(live_channel,value)
   refresh_override_label())
  live_details.visible=false
@@ -516,7 +526,7 @@ func refresh_override_label():
  if live_channel.is_empty():return
  var base_value:float=float(settings[live_channel])
  var value:float=float(live_values.get(live_channel,base_value))
- live_detail_base.text="PROGRAM %.2f   /   OVERRIDE %+.2f"%[base_value,value-base_value]
+ live_detail_base.text=("PROGRAM %.3f / OVERRIDE %+.3f" if live_channel in ["width","osc_speed"] else "PROGRAM %.2f / OVERRIDE %+.2f")%[base_value,value-base_value]
 
 func open_override(channel:String):
  live_channel=""
@@ -525,6 +535,8 @@ func open_override(channel:String):
  live_detail_spin.min_value=c[2];live_detail_spin.max_value=c[3];live_detail_spin.step=c[4]
  live_detail_spin.set_value_no_signal(live_values.get(channel,settings[channel]))
  live_channel=channel
+ live_power_tabs.visible=channel in ["current","background","pulse_hz","pulse_duty"]
+ live_osc_tabs.visible=channel in ["width","osc_speed","left_hold","right_hold"]
  refresh_override_label()
  live_details.visible=true
 
@@ -612,7 +624,8 @@ func apply_program():
  lab.solver.avc_enabled=settings["avc"];lab.solver.weave_enabled=settings["osc"];lab.solver.filler=settings["filler"]
  lab.solver.weave_left_hold=settings["left_hold"];lab.solver.weave_right_hold=settings["right_hold"]
  lab.solver.filler_supply_mm=float(settings["supply"])*25.4
- lab.solver.pulse_enabled=settings["pulse"];lab.solver.pulse_background=settings["background"];lab.solver.pulse_hz=settings["pulse_hz"];lab.solver.pulse_duty=float(settings["pulse_duty"])*.01
+ lab.solver.pulse_enabled=settings["pulse"]
+ for k in ["background","pulse_hz","pulse_duty","left_hold","right_hold"]:set_parameter(k,float(settings[k]))
 
 func arm_program():
  if lab.solver.heat_on:return
@@ -721,6 +734,11 @@ func set_parameter(channel:String,value:float):
   "feed":s.wire_feed=value*25.4/60.0
   "width":s.weave_width=value*25.4
   "osc_speed":s.weave_speed=value*25.4
+  "background":s.pulse_background=value
+  "pulse_hz":s.pulse_hz=value
+  "pulse_duty":s.pulse_duty=value*.01
+  "left_hold":s.weave_left_hold=value
+  "right_hold":s.weave_right_hold=value
 
 func cycle_view():
  if not lab.overhead and not lab.overview:lab.overhead=true
@@ -815,6 +833,9 @@ func select_program(i:int):
   if values.has(c[0]) and (values[c[0]] is float or values[c[0]] is int):editor[c[0]].value=clampf(float(values[c[0]]),c[3],c[4])
  if not values.has("osc_speed") and values.has("frequency"):
   editor["osc_speed"].value=2.0*editor["width"].value*float(values["frequency"])
+ for k in ["background","pulse_hz","pulse_duty"]:
+  if not values.has(k):values[k]={"background":80.0,"pulse_hz":1.0,"pulse_duty":50.0}[k]
+ if not values.has("pulse"):values["pulse"]=false
  for k in ["preheat","length","left_hold","right_hold","supply","background","pulse_hz","pulse_duty"]:
   if values.has(k) and (values[k] is float or values[k] is int):editor[k].value=float(values[k])
  for k in ["avc","osc","filler","pulse"]:
@@ -857,6 +878,9 @@ func validate_controls()->bool:
  choose_module(0);refresh_profile()
  if absf(profile.duration-1.0)>.001:return false
  editor["pulse"].button_pressed=false
+ open_override("pulse_hz");live_detail_spin.value=3.0
+ if absf(lab.solver.pulse_hz-3.0)>.001 or settings["pulse_hz"]!=1.0:return false
+ live_details.visible=false
  print("WELD IMPERIAL PASS inch settings, unit conversion, pulse editor and oscillator profile")
  print("WELD PROFILE PASS module navigation, shared oscillator graph, dwell and program persistence")
  start_run()
