@@ -677,7 +677,7 @@ func validate_pipe()->bool:
  var p=get_script().new()
  p.configure_pipe(true,2.0,.125,4.0)
  if absf(p.circumference()-PI*50.8)>DX*.51 or p.index(-1,17)!=p.index(p.pipe_cells-1,17):return false
- p.heat_on=true;p.stopped=false;p.travel_hold=true;p.avc_enabled=false
+ p.heat_on=true;p.stopped=false;p.travel_hold=true;p.avc_enabled=false;p.filler=false
  p.current=160.0;p.voltage_setpoint=arc_voltage_at(160.0,2.0)
  for k in range(100):p.advance()
  if p.temp[p.index(1,17)]<1000.0 or absf(p.temp[p.index(1,17)]-p.temp[p.index(-1,17)])>1.0:return false
@@ -689,6 +689,22 @@ func validate_pipe()->bool:
  if absf(p.program_end-p.pass_origin-p.circumference())>.0001:return false
  for k in range(10):p.advance()
  if p.torch_x<=p.circumference():return false
+ # Direct periodic free-surface test with a donor on the last unique cell.
+ # Neither the duplicate render endpoint nor a disconnected boundary may
+ # acquire mass. Test both hydraulic and optical continuity.
+ var ring=Fine.new()
+ ring.period_x=p.pipe_cells*Fine.REFINE
+ var left:int=ring.idx(ring.period_x-1,34);var right:int=ring.idx(0,34)
+ ring.phase[left]=1.0;ring.phase[right]=1.0
+ ring.thermal[left]=1723.0;ring.thermal[right]=1723.0
+ ring.height[left]=.4
+ var mass:float=ring.volume()
+ if ring.x_right(left)!=right or ring.x_left(right)!=left:return false
+ if ring.move_edge(left,right,0.0,.001)<=0.0 or ring.height[right]<=0.0:return false
+ if absf(ring.volume()-mass)>.00001:return false
+ var optical:Image=ring.optical_image(true)
+ if optical.get_pixel(0,34)!=optical.get_pixel(ring.period_x,34):return false
+ print("WELD PIPE SEAM PASS mass, momentum and optical endpoint")
  print("WELD PIPE PASS periodic conduction, wrapped contact sampling, unbounded travel and full revolution command; OD in=",2.0*p.pipe_radius()/25.4)
  return true
 func validate()->bool:
