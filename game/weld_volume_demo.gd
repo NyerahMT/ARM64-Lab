@@ -5,6 +5,8 @@ const Probe=preload("res://weld_gpu_probe.gd")
 const N:int=32
 const W:int=256
 const H:int=192
+const HD_W:int=384
+const HD_H:int=288
 const SOURCE:String="""#version 450
 layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
 layout(set=0,binding=0,std430) readonly buffer InField { float u[]; };
@@ -29,7 +31,7 @@ const VIEW_SOURCE:String="""#version 450
 layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
 layout(set=0,binding=0,std430) readonly buffer InField { float u[]; };
 layout(set=0,binding=1,std430) writeonly buffer Pixels { uint pixels[]; };
-layout(push_constant,std430) uniform Params { uint n; uint w; uint h; uint pad; } p;
+layout(push_constant,std430) uniform Params { uint n; uint w; uint h; uint view_index; } p;
 float cell(ivec3 a){
  int n=int(p.n);
  if(any(lessThan(a,ivec3(0)))||any(greaterThanEqual(a,ivec3(n))))return 0.0;
@@ -48,7 +50,8 @@ void main(){
  if(px.x>=p.w||px.y>=p.h)return;
  vec2 uv=(vec2(px)+0.5)/vec2(p.w,p.h);
  float n=float(p.n);
- vec3 dir=normalize(vec3(-0.82,-0.55,-1.25));
+ float angle=float(p.view_index)*1.57079632679;
+ vec3 dir=normalize(vec3(-0.82*cos(angle)-1.25*sin(angle),-0.55,0.82*sin(angle)-1.25*cos(angle)));
  vec3 right=normalize(cross(dir,vec3(0,1,0)));
  vec3 up=normalize(cross(right,dir));
  vec2 s=(uv-0.5)*vec2(float(p.w)/float(p.h),-1.0)*n*1.18;
@@ -104,6 +107,12 @@ var initial_volume:float=0.0
 var volume_error:float=0.0
 var fraction_error:float=0.0
 var message:String="Initializing volume lab..."
+var high_detail:bool=false
+var view_index:int=0
+var initial_solid:int=0
+var solid_cells:int=0
+var initial_sharpness:float=0.0
+var sharpness:float=0.0
 static func field_index(x:int,y:int,z:int,n:int)->int:
  return posmod(x,n)+n*(posmod(y,n)+n*posmod(z,n))
 static func initial_shape(n:int)->PackedFloat32Array:
@@ -120,6 +129,12 @@ static func volume_stats(a:PackedFloat32Array)->Vector3:
   if not is_finite(f):return Vector3(NAN,NAN,NAN)
   total+=f;low=minf(low,f);high=maxf(high,f)
  return Vector3(total,low,high)
+static func shape_stats(a:PackedFloat32Array)->Vector2:
+ var mass:float=0.0;var squared:float=0.0;var solid:int=0
+ for f in a:
+  mass+=f;squared+=f*f
+  if f>=.5:solid+=1
+ return Vector2(squared/maxf(mass,1e-12),float(solid))
 static func cpu_flux_step(a:PackedFloat32Array,n:int,reverse:bool)->PackedFloat32Array:
  # Independent oracle: each periodic shared face contributes opposite signs.
  var delta=PackedFloat64Array();delta.resize(a.size());delta.fill(0.0)
@@ -145,10 +160,13 @@ static func validate_cpu()->bool:
  var n:int=8
  var a:PackedFloat32Array=initial_shape(n)
  var mass:float=volume_stats(a).x
+ var original:Vector2=shape_stats(a)
  for k in range(32):a=cpu_flux_step(a,n,k>=16)
  var s:Vector3=volume_stats(a)
  if not is_finite(s.x) or absf(s.x-mass)/mass>1e-6 or s.y<0.0 or s.z>1.000001:return false
- print("VOLUME LAB CPU PASS conservative bounded curved volume transport")
+ var after:Vector2=shape_stats(a)
+ if after.x>=original.x or after.x<0.0 or after.y<0.0:return false
+ print("VOLUME LAB CPU PASS conservative bounded curved volume transport; shape diagnostics agree")
  return true
 func fail_lab(reason:String):
  message="VOLUME LAB FAIL: "+reason
@@ -189,7 +207,7 @@ func _ready():
   if not rid.is_valid():
    fail_lab("field allocation");return
   buffers.append(rid)
- image_buffer=rd.storage_buffer_create(W*H*4)
+ image_buffer=rd.storage_buffer_create(HD_W*HD_H*4)
  if not image_buffer.is_valid():
   fail_lab("pixel allocation");return
  for k in range(2):
@@ -222,18 +240,20 @@ func advance_volume(count:int):
   if k+1<count:rd.compute_list_add_barrier(list)
  rd.compute_list_end();rd.submit();rd.sync()
 func render_volume():
- var constants:PackedByteArray=PackedInt32Array([N,W,H,0]).to_byte_array()
+ var w:int=HD_W if high_detail else W
+ var h:int=HD_H if high_detail else H
+ var constants:PackedByteArray=PackedInt32Array([N,w,h,view_index]).to_byte_array()
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipelines[1])
  rd.compute_list_set_push_constant(list,constants,constants.size())
  rd.compute_list_bind_uniform_set(list,view_sets[parity],0)
- rd.compute_list_dispatch(list,W>>3,H>>3,1)
+ rd.compute_list_dispatch(list,w>>3,h>>3,1)
  rd.compute_list_end();rd.submit();rd.sync()
- var pixels:PackedByteArray=rd.buffer_get_data(image_buffer)
- if pixels.size()!=W*H*4:
+ var pixels:PackedByteArray=rd.buffer_get_data(image_buffer,0,w*h*4)
+ if pixels.size()!=w*h*4:
   fail_lab("pixel readback size");return
- var img:Image=Image.create_from_data(W,H,false,Image.FORMAT_RGBA8,pixels)
- if texture==null:texture=ImageTexture.create_from_image(img)
+ var img:Image=Image.create_from_data(w,h,false,Image.FORMAT_RGBA8,pixels)
+ if texture==null or texture.get_width()!=w:texture=ImageTexture.create_from_image(img)
  else:texture.update(img)
 func reset_volume():
  if not active_gpu:return
@@ -241,9 +261,21 @@ func reset_volume():
  var data:PackedByteArray=a.to_byte_array()
  parity=0;reversed=false;step_count=0;clock=0.0;paused_demo=false
  initial_volume=volume_stats(a).x;volume_error=0.0
+ var shape:Vector2=shape_stats(a)
+ initial_sharpness=shape.x;sharpness=shape.x;initial_solid=int(shape.y);solid_cells=initial_solid
+ compute_mean=0.0
  if rd.buffer_update(buffers[0],0,data.size(),data)!=OK:
   fail_lab("reset upload");return
  message="GPU transport PASS | curved volume | forward"
+ render_volume();queue_redraw()
+func toggle_detail():
+ if not active_gpu:return
+ high_detail=not high_detail
+ compute_mean=0.0
+ render_volume();queue_redraw()
+func rotate_view():
+ if not active_gpu:return
+ view_index=(view_index+1)%4
  render_volume();queue_redraw()
 func reverse_motion():
  if not active_gpu:return
@@ -257,7 +289,9 @@ func measure_volume():
  var s:Vector3=volume_stats(a)
  volume_error=absf(s.x-initial_volume)/maxf(initial_volume,1.0)
  if not is_finite(s.x) or volume_error>.0001 or s.y<-.000001 or s.z>1.000001:
-  fail_lab("volume or fraction bounds")
+  fail_lab("volume or fraction bounds");return
+ var shape:Vector2=shape_stats(a)
+ sharpness=shape.x;solid_cells=int(shape.y)
 func _process(dt:float):
  if not active_gpu:return
  frame_mean=dt if frame_mean==0.0 else lerpf(frame_mean,dt,.08)
@@ -278,12 +312,15 @@ func _draw():
  var font:Font=ThemeDB.fallback_font
  draw_string(font,Vector2(10,18),message,HORIZONTAL_ALIGNMENT_LEFT,-1,15,Color("#e1e8ea"))
  if texture!=null:
-  var factor:float=maxf(0.0,minf(size.x/float(W),(size.y-70.0)/float(H)))
-  var image_size:Vector2=Vector2(W,H)*factor
+  var dimensions:Vector2=texture.get_size()
+  var factor:float=maxf(0.0,minf(size.x/dimensions.x,(size.y-96.0)/dimensions.y))
+  var image_size:Vector2=dimensions*factor
   draw_texture_rect(texture,Rect2(Vector2((size.x-image_size.x)*.5,25),image_size),false)
  if not active_gpu:return
- var info:String="32³ | GPU + display transfer %.2f ms | %.1f FPS | volume err %.8f"%[compute_mean,1.0/maxf(frame_mean,.001),volume_error]
- draw_string(font,Vector2(10,size.y-22),info,HORIZONTAL_ALIGNMENT_LEFT,-1,14,Color("#e1e8ea"))
+ var info:String="32³ | %s view | GPU + transfer %.2f ms | %.1f FPS | volume err %.8f"%["384x288" if high_detail else "256x192",compute_mean,1.0/maxf(frame_mean,.001),volume_error]
+ draw_string(font,Vector2(10,size.y-42),info,HORIZONTAL_ALIGNMENT_LEFT,-1,14,Color("#e1e8ea"))
+ var shape_info:String="Cells >= 0.5: %d / %d | sharpness %.3f / %.3f (1 = fully filled cells)"%[solid_cells,initial_solid,sharpness,initial_sharpness]
+ draw_string(font,Vector2(10,size.y-22),shape_info,HORIZONTAL_ALIGNMENT_LEFT,-1,14,Color("#e1e8ea"))
  draw_string(font,Vector2(10,size.y-4),"Prescribed 3D transport - not a coupled fluid solver | CPU err %.8f"%fraction_error,HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#a7b6be"))
 func _exit_tree():
  if rd==null:return
