@@ -6,40 +6,56 @@ const START:float=-1.6
 const END:float=1.6
 const SEGMENTS:int=96
 const RATE:float=.38
-# Persistent cosmetic coverage grid in normalized game coordinates.
-# This stores authored visual edits, not a material or fluid state.
+# Game-art sculpt map. Heights and colors are authored graphical relief,
+# in arbitrary scene units. It is not a metal deposition or fusion model.
 const MAP_W:int=97
-const MAP_H:int=21
+const MAP_H:int=65
+const HALF_SPAN:float=.52
+const LANE_SPACING:float=.18
+const RELIEF_SCALE:float=.12
 class VisualSurface:
  var pixels=PackedByteArray()
  var appearance=PackedByteArray()
+ var relief=PackedByteArray()
  var revision:int=0
  func _init():
   pixels.resize(MAP_W*MAP_H);pixels.fill(0)
   appearance.resize(MAP_W*MAP_H);appearance.fill(128)
+  relief.resize(MAP_W*MAP_H);relief.fill(0)
  func clear():
-  pixels.fill(0);appearance.fill(128);revision+=1
- func paint_column(column:int,pattern:PackedFloat32Array):
+  pixels.fill(0);appearance.fill(128);relief.fill(0);revision+=1
+ func paint_column(column:int,lane:int,pattern:PackedFloat32Array):
   if column<0 or column>=MAP_W:return
   for j in range(MAP_H):
+   var z:float=lerpf(-HALF_SPAN,HALF_SPAN,float(j)/(MAP_H-1))
+   var u:float=absf(z-float(lane)*LANE_SPACING)/.14
+   if u>=1.0:continue
    var i:int=j*MAP_W+column
-   pixels[i]=255
-   # Capture an abstract graphics pattern once, rather than animating
-   # already completed sections. This is a material finish decoration.
-   var value:float=pattern[j] if pattern.size()==MAP_H else 0.0
-   appearance[i]=clampi(roundi(128.0+clampf(value,-1.0,1.0)*100.0),0,255)
+   var detail:float=pattern[j] if pattern.size()==MAP_H else 0.0
+   # A bounded artist-authored brush profile. Overlap is a union of
+   # visual shapes, not additive physical material volume.
+   var mask:float=smoothstep(1.0,0.0,u)
+   var end_fade:float=smoothstep(0.0,3.0,float(column))*smoothstep(0.0,3.0,float(MAP_W-1-column))
+   var decor:float=.92+.07*sin(float(column)*1.7)+.06*clampf(detail,-1.0,1.0)
+   var stamp:int=clampi(roundi(165.0*mask*end_fade*decor),0,255)
+   if stamp>int(relief[i]):
+    relief[i]=stamp
+    pixels[i]=clampi(roundi(mask*255.0),0,255)
+    appearance[i]=clampi(roundi(128.0+clampf(detail,-1.0,1.0)*80.0),0,255)
   revision+=1
  func erase_at(column:int,row:int):
   if column<0 or column>=MAP_W or row<0 or row>=MAP_H:return
   for j in range(maxi(0,row-2),mini(MAP_H,row+3)):
    for i in range(maxi(0,column-3),mini(MAP_W,column+4)):
-    pixels[j*MAP_W+i]=0
-    appearance[j*MAP_W+i]=128
+    var k:int=j*MAP_W+i
+    pixels[k]=0;appearance[k]=128;relief[k]=0
   revision+=1
  func image()->Image:
   return Image.create_from_data(MAP_W,MAP_H,false,Image.FORMAT_R8,pixels)
  func appearance_image()->Image:
   return Image.create_from_data(MAP_W,MAP_H,false,Image.FORMAT_R8,appearance)
+ func relief_image()->Image:
+  return Image.create_from_data(MAP_W,MAP_H,false,Image.FORMAT_R8,relief)
  func coverage()->int:
   var total:int=0
   for p in pixels:
@@ -50,48 +66,56 @@ class GameState:
  var placed:int=0
  var running:bool=false
  var held:bool=false
+ var lane:int=0
+ var completed:int=0
  var surface=VisualSurface.new()
  func advance(dt:float,pattern:PackedFloat32Array=PackedFloat32Array()):
   if not running or held:return
   position=minf(END,position+RATE*maxf(0.0,dt))
   var next:int=clampi(int(floor((position-START)/(END-START)*SEGMENTS)),0,SEGMENTS)
   if next>placed:
-   for i in range(placed+1,next+1):surface.paint_column(i,pattern)
-   if placed==0:surface.paint_column(0,pattern)
+   for i in range(placed+1,next+1):surface.paint_column(i,lane,pattern)
+   if placed==0:surface.paint_column(0,lane,pattern)
   placed=next
-  if position>=END:running=false
+  if position>=END:running=false;completed+=1
+ func next_pass():
+  if running:return
+  position=START;placed=0;held=false
  func reset():
-  position=START;placed=0;running=false;held=false;surface.clear()
+  position=START;placed=0;running=false;held=false;lane=0;completed=0;surface.clear()
 static func validate_game()->bool:
  var a=GameState.new()
  var pattern=PackedFloat32Array();pattern.resize(MAP_H);pattern.fill(.5)
  a.running=true;a.advance(1.0,pattern)
- if a.placed<=0 or a.position<=START:return false
+ if a.placed<=0 or a.position<=START or a.surface.coverage()==0:return false
  var last:float=a.position;var count:int=a.placed
  var saved:PackedByteArray=a.surface.pixels.duplicate()
  var finish:PackedByteArray=a.surface.appearance.duplicate()
- if finish[0]!=178:return false
- if a.surface.coverage()!=(count+1)*MAP_H:return false
+ var shape:PackedByteArray=a.surface.relief.duplicate()
  pattern.fill(-.5)
  a.held=true;a.advance(1.0,pattern)
- if a.position!=last or a.placed!=count or a.surface.pixels!=saved or a.surface.appearance!=finish:return false
+ if a.position!=last or a.placed!=count or a.surface.relief!=shape:return false
  a.held=false;a.running=false;a.advance(1.0,pattern)
  if a.position!=last or a.placed!=count or a.surface.pixels!=saved or a.surface.appearance!=finish:return false
- a.surface.erase_at(0,0)
- var edited:PackedByteArray=a.surface.pixels.duplicate()
- if edited==saved:return false
  a.running=true;a.advance(100.0,pattern)
- if a.running or a.placed!=SEGMENTS or a.position!=END:return false
- if a.surface.pixels[0]!=0 or a.surface.pixels[MAP_W*MAP_H-1]!=255:return false
- if a.surface.coverage()>=MAP_W*MAP_H:return false
- if a.surface.appearance[0]!=128 or a.surface.appearance[count]!=178 or a.surface.appearance[MAP_W-1]!=78:return false
+ if a.running or a.placed!=SEGMENTS or a.position!=END or a.completed!=1:return false
+ var center:int=(MAP_H/2)*MAP_W+MAP_W/2
+ var old_height:int=a.surface.relief[center]
+ if old_height<=0:return false
+ var old_count:int=a.surface.coverage()
+ var old_shape:PackedByteArray=a.surface.relief.duplicate()
+ a.next_pass();a.lane=1
+ if a.surface.relief!=old_shape or a.position!=START:return false
+ a.running=true;a.advance(100.0,pattern)
+ if a.completed!=2 or a.surface.coverage()<=old_count or a.surface.relief[center]!=old_height:return false
+ a.surface.erase_at(MAP_W/2,MAP_H/2)
+ if a.surface.relief[center]!=0 or a.surface.pixels[center]!=0:return false
  a.reset()
- if a.surface.coverage()!=0:return false
- for value in a.surface.appearance:
-  if value!=128:return false
- if a.placed!=0 or a.running or a.held or a.position!=START:return false
+ if a.surface.coverage()!=0 or a.completed!=0:return false
+ for value in a.surface.relief:
+  if value!=0:return false
  if not validate_trail():return false
- print("ARCADE GAME STATE PASS / CONTINUOUS VISUAL MESH PASS / EDITABLE VISUAL STATE PASS / FINISH SNAPSHOT PASS")
+ print("ARCADE GAME STATE PASS / MULTI PASS SCULPT MAP PASS")
  return true
 
 signal exit_requested
@@ -104,6 +128,9 @@ var trail:MeshInstance3D
 var trail_mat:ShaderMaterial
 var trail_texture:ImageTexture
 var appearance_texture:ImageTexture
+var relief_texture:ImageTexture
+var lane_button:Button
+var next_button:Button
 var last_surface_revision:int=-1
 var edit_mode:bool=false
 var edit_button:Button
@@ -127,38 +154,42 @@ const TRAIL_SHADER:String="""shader_type spatial;
 render_mode cull_disabled;
 uniform sampler2D coverage : filter_linear, repeat_disable;
 uniform sampler2D finish_map : filter_linear, repeat_disable;
+uniform sampler2D relief_map : filter_linear, repeat_disable;
+vec2 texuv(vec2 p){return (p*vec2(96.0,64.0)+vec2(.5))/vec2(97.0,65.0);}
+float height_at(vec2 uv){return textureLod(relief_map,texuv(clamp(uv,vec2(0),vec2(1))),0.0).r*.12;}
+void vertex(){
+ float h=height_at(UV);
+ float hx=height_at(UV+vec2(1.0/96.0,0.0))-height_at(UV-vec2(1.0/96.0,0.0));
+ float hz=height_at(UV+vec2(0.0,1.0/64.0))-height_at(UV-vec2(0.0,1.0/64.0));
+ VERTEX.y+=h;
+ NORMAL=normalize(vec3(-hx/(6.4/96.0),1.0,-hz/(2.08/64.0)));
+}
 void fragment(){
- vec2 uv=(UV*vec2(96.0,20.0)+vec2(.5))/vec2(97.0,21.0);
- if(texture(coverage,uv).r<.5){discard;}
+ vec2 uv=texuv(UV);
+ float cover=texture(coverage,uv).r;
  float finish=texture(finish_map,uv).r;
- ALBEDO=vec3(.32,.35,.38)*mix(.78,1.22,finish);
- METALLIC=.88;
- ROUGHNESS=mix(.21,.35,finish);
+ ALBEDO=mix(vec3(.29,.33,.36),vec3(.43,.46,.49)*mix(.82,1.18,finish),smoothstep(0.0,.5,cover));
+ METALLIC=.78;
+ ROUGHNESS=mix(.39,mix(.24,.35,finish),cover);
 }
 """
-# Continuous decorative sweep, not simulated material geometry.
-# The UV indexes persistent cosmetic coverage, independent of progress.
+# A shared editable grid, rather than separate overlapping bead objects.
 static func trail_arrays()->Array:
  var vertices=PackedVector3Array()
  var normals=PackedVector3Array()
  var uv=PackedVector2Array()
  var indices=PackedInt32Array()
- var sides:int=20
- for i in range(SEGMENTS+1):
-  var t:float=float(i)/SEGMENTS
-  for j in range(sides+1):
-   var u:float=float(j)/sides
-   var theta:float=PI*u
-   var y:float=.048*sin(theta)
-   var z:float=.098*cos(theta)
-   vertices.append(Vector3(lerpf(START,END,t),y,z))
-   normals.append(Vector3(0.0,sin(theta)/.048,cos(theta)/.098).normalized())
-   uv.append(Vector2(t,u))
- for i in range(SEGMENTS):
-  for j in range(sides):
-   var a:int=i*(sides+1)+j
-   var b:int=a+sides+1
-   indices.append_array(PackedInt32Array([a,b,a+1,a+1,b,b+1]))
+ for i in range(MAP_W):
+  var t:float=float(i)/(MAP_W-1)
+  for j in range(MAP_H):
+   var u:float=float(j)/(MAP_H-1)
+   vertices.append(Vector3(lerpf(START,END,t),.001,lerpf(-HALF_SPAN,HALF_SPAN,u)))
+   normals.append(Vector3.UP);uv.append(Vector2(t,u))
+ for i in range(MAP_W-1):
+  for j in range(MAP_H-1):
+   var k:int=i*MAP_H+j
+   var l:int=k+MAP_H
+   indices.append_array(PackedInt32Array([k,l,k+1,k+1,l,l+1]))
  var arrays:Array=[];arrays.resize(Mesh.ARRAY_MAX)
  arrays[Mesh.ARRAY_VERTEX]=vertices;arrays[Mesh.ARRAY_NORMAL]=normals
  arrays[Mesh.ARRAY_TEX_UV]=uv;arrays[Mesh.ARRAY_INDEX]=indices
@@ -169,10 +200,10 @@ static func validate_trail()->bool:
  var n:PackedVector3Array=a[Mesh.ARRAY_NORMAL]
  var uv:PackedVector2Array=a[Mesh.ARRAY_TEX_UV]
  var ix:PackedInt32Array=a[Mesh.ARRAY_INDEX]
- if v.size()!=(SEGMENTS+1)*21 or n.size()!=v.size() or uv.size()!=v.size() or ix.size()!=SEGMENTS*20*6:return false
+ if v.size()!=MAP_W*MAP_H or n.size()!=v.size() or uv.size()!=v.size() or ix.size()!=(MAP_W-1)*(MAP_H-1)*6:return false
  for i in range(v.size()):
-  if not v[i].is_finite() or not n[i].is_finite() or absf(n[i].length()-1.0)>.0001:return false
-  if uv[i].x<0.0 or uv[i].x>1.0:return false
+  if not v[i].is_finite() or n[i]!=Vector3.UP:return false
+  if uv[i].x<0.0 or uv[i].x>1.0 or uv[i].y<0.0 or uv[i].y>1.0:return false
  for i in ix:
   if i<0 or i>=v.size():return false
  return is_equal_approx(v[0].x,START) and is_equal_approx(v[-1].x,END)
@@ -180,7 +211,7 @@ func refresh_camera(dt:float):
  if camera==null:return
  var target_x:float=game.position if view_focus else 0.0
  follow_x=lerpf(follow_x,target_x,1.0-exp(-maxf(dt,0.0)*12.0))
- var target=Vector3(follow_x,.12,0)
+ var target=Vector3(follow_x,.12,float(game.lane)*LANE_SPACING if view_focus else 0.0)
  var direction=Vector3(sin(orbit_yaw)*cos(orbit_pitch),sin(orbit_pitch),cos(orbit_yaw)*cos(orbit_pitch))
  camera.position=target+direction*orbit_distance
  camera.look_at(target)
@@ -192,9 +223,9 @@ func edit_surface(point:Vector2):
  var t:float=-origin.y/ray.y
  if t<=0.0:return
  var hit:Vector3=origin+t*ray
- if hit.x<START or hit.x>END or absf(hit.z)>.098:return
+ if hit.x<START or hit.x>END or absf(hit.z)>HALF_SPAN:return
  var i:int=roundi((hit.x-START)/(END-START)*(MAP_W-1))
- var j:int=roundi(acos(clampf(hit.z/.098,-1.0,1.0))/PI*(MAP_H-1))
+ var j:int=roundi((hit.z+HALF_SPAN)/(2.0*HALF_SPAN)*(MAP_H-1))
  game.surface.erase_at(i,j)
 func orbit_input(event:InputEvent):
  if edit_mode and not game.running:
@@ -255,7 +286,10 @@ func _ready():
  trail_mat.set_shader_parameter("coverage",trail_texture)
  appearance_texture=ImageTexture.create_from_image(game.surface.appearance_image())
  trail_mat.set_shader_parameter("finish_map",appearance_texture)
+ relief_texture=ImageTexture.create_from_image(game.surface.relief_image())
+ trail_mat.set_shader_parameter("relief_map",relief_texture)
  trail=part(root,mesh,Vector3.ZERO,trail_mat)
+ trail.extra_cull_margin=RELIEF_SCALE
  tool=Node3D.new();root.add_child(tool)
  var cup=CylinderMesh.new();cup.top_radius=.15;cup.bottom_radius=.11;cup.height=.45
  part(tool,cup,Vector3(0,.40,0),material(Color("#c1a597"),.1))
@@ -274,7 +308,9 @@ func _ready():
   if game.running:game.held=not game.held)
  button(controls,"STOP",func():game.running=false;game.held=false)
  button(controls,"NEW WORKPIECE",func():game.reset();fluid.reset_state();fluid_clock=0.0)
- button(controls,"STIR",func():stir_enabled=not stir_enabled)
+ next_button=button(controls,"NEXT PASS",func():game.next_pass();fluid.reset_state();fluid_clock=0.0)
+ lane_button=button(controls,"LANE: CENTER",func():
+  if not game.running and game.placed==0:game.lane=1 if game.lane==0 else (-1 if game.lane==1 else 0))
  edit_button=button(controls,"ERASE VISUAL",func():edit_mode=not edit_mode)
  button(controls,"FOLLOW / OVERVIEW",func():view_focus=not view_focus;orbit_distance=2.6 if view_focus else 5.6)
  status=Label.new();layout.add_child(status)
@@ -290,18 +326,23 @@ func button(parent:Control,label:String,action:Callable)->Button:
  var b=Button.new();b.text=label;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.custom_minimum_size.y=36;parent.add_child(b);b.pressed.connect(action);return b
 func refresh():
  tool.position.x=game.position
+ tool.position.z=float(game.lane)*LANE_SPACING
  if last_surface_revision!=game.surface.revision:
   trail_texture.update(game.surface.image())
   appearance_texture.update(game.surface.appearance_image())
+  relief_texture.update(game.surface.relief_image())
   last_surface_revision=game.surface.revision
  edit_button.disabled=game.running;edit_button.text="ERASE ON" if edit_mode else "ERASE VISUAL"
+ next_button.disabled=game.running or game.placed==0
+ lane_button.disabled=game.running or game.placed!=0
+ lane_button.text="LANE: "+("CENTER" if game.lane==0 else ("RIGHT" if game.lane==1 else "LEFT"))
  effect.visible=game.running
  go.disabled=game.position>=END or (game.running and not game.held)
  hold.disabled=not game.running;hold.text="RESUME" if game.held else "HOLD"
  if is_instance_valid(fluid) and not fluid.ready_gpu:effect_mat.set_shader_parameter("animated",false)
  var state:String="COMPLETE" if game.position>=END else ("HOLD" if game.held else ("RUNNING" if game.running else "READY / STOPPED"))
  var fluid_info:String="game fluid %d steps / %.2f ms / div %.5f | stir %s"%[fluid.ticks,fluid.cost_ms,fluid.divergence,"ON" if stir_enabled else "OFF"] if fluid.ready_gpu else fluid.message
- status.text="%s | %.0f%% | %.1f FPS | legacy steps 0 | %s"%[state,100.0*game.placed/SEGMENTS,fps,fluid_info]
+ status.text="%s | passes %d | %.0f%% | %.1f FPS | legacy steps 0 | %s"%[state,game.completed,100.0*game.placed/SEGMENTS,fps,fluid_info]
 func graphics_pattern()->PackedFloat32Array:
  var pattern=PackedFloat32Array()
  if not is_instance_valid(fluid) or not fluid.ready_gpu or fluid.field.size()!=4*Fluid.N*Fluid.N:return pattern
