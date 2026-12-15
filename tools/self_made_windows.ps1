@@ -85,7 +85,7 @@ if (Test-Path (Join-Path $AssetCache 'complete.flag')) {
 }
 Invoke-Logged $Godot @('--headless','--path',$Game,'--editor','--import','--quit') 'import.log'
 # Check individual scripts even when editor import reports only a downstream preload error.
-foreach ($script in @('weld_free_surface.gd','weld_solver.gd','weld_gpu_probe.gd','weld_phase_reference.gd','weld_stefan_check.gd','weld_gpu_endurance.gd','weld_fluid_check.gd','weld_flow3d_check.gd','weld_multigrid_check.gd','weld_surface_check.gd','weld_hmi.gd','welding_lab.gd')) {
+foreach ($script in @('weld_free_surface.gd','weld_solver.gd','weld_gpu_probe.gd','weld_phase_reference.gd','weld_stefan_check.gd','weld_gpu_endurance.gd','weld_fluid_check.gd','weld_flow3d_check.gd','weld_multigrid_check.gd','weld_surface_check.gd','weld_ripple_demo.gd','weld_hmi.gd','welding_lab.gd')) {
     Invoke-Logged $Godot @('--headless','--path',$Game,'--check-only','--script',"res://$script") "parse-$script.log"
     Require-Log "parse-$script.log" @()
 }
@@ -96,13 +96,13 @@ Require-Log 'reference.log' @('WELD REFERENCE PASS')
 Require-Log 'reconstruction.log' @('WELD RECONSTRUCTION PASS')
 if ($FastBuild) {
     Invoke-Logged $Godot @('--headless','--path',$Game,'--quit-after','300','--','--quick-smoke') 'quick-smoke.log'
-    Require-Log 'quick-smoke.log' @('WELD QUICK SMOKE PASS','GPU PROBE CPU PASS','GPU PHASE CPU PASS','STEFAN CPU PASS','FLUID CPU PASS','FLOW3D CPU PASS','MULTIGRID CPU PASS','SURFACE CPU PASS')
+    Require-Log 'quick-smoke.log' @('WELD QUICK SMOKE PASS','GPU PROBE CPU PASS','GPU PHASE CPU PASS','STEFAN CPU PASS','FLUID CPU PASS','FLOW3D CPU PASS','MULTIGRID CPU PASS','SURFACE CPU PASS','RIPPLE CPU PASS')
     Write-Host 'WINDOWS FAST BUILD PREFLIGHT PASS (full simulation regressions not run)'
     return
 }
 Invoke-Logged $Godot @('--headless','--path',$Game,'--quit-after','300','--','--smoke') 'smoke.log'
 Invoke-Logged $Python @('-u',(Join-Path $PSScriptRoot 'weld_profile_audit.py'),(Join-Path $EvidenceDir 'smoke.log')) 'quality-audit.log'
-Require-Log 'smoke.log' @('WELD LAB SMOKE PASS','WELD MASS PASS','WELD SOLIDIFICATION PASS','WELD THERMAL PASS','WELD TRAVEL PASS','WELD INERTIA PASS','WELD FINE SURFACE PASS','WELD HMI PASS','WELD LONG FEED PASS','WELD STOCK PASS','WELD FREEZE HISTORY PASS','WELD LOD PASS','WELD OPTICAL PASS','WELD MULTIPASS PASS','WELD OPERATOR AXES PASS','WELD KNOBS PASS','WELD BUTTER PASS','WELD CONTROLLER PASS','WELD SUBSTRATE PASS','WELD MOMENTUM PASS','WELD RADIANCE PASS','WELD PULSE PASS','WELD IMPERIAL PASS','WELD ARC MODEL PASS','WELD PIPE PASS','WELD BEVEL PASS','WELD PIPE ACTIVE PASS','WELD PIPE MESH PASS','WELD GROOVE CONTACT PASS','WELD RADIAL VOLUME PASS','WELD DEEP APPROACH PASS','WELD DEEP MULTIPASS PASS','WELD WET FACE PASS','WELD CONTACT ENERGY PASS','WELD FILLED OPTICS PASS','WELD OVERLAP BOUNDARY PASS','WELD SIDE FIXTURE PASS','WELD RESEARCH HEAT PASS','WELD SEEDED LAYER PASS','WELD GEOMETRY ALLOCATOR PASS','WELD GEOMETRY COMPARATOR PASS','WELD PARENT STOCK PASS','WELD STOCK120 PASS','WELD SURFACE HEAT PASS','WELD COUPLED HEAT PASS','WELD CURRENT SWEEP PASS','GPU PROBE CPU PASS','GPU PHASE CPU PASS','STEFAN CPU PASS','FLUID CPU PASS','FLOW3D CPU PASS','MULTIGRID CPU PASS','SURFACE CPU PASS')
+Require-Log 'smoke.log' @('WELD LAB SMOKE PASS','WELD MASS PASS','WELD SOLIDIFICATION PASS','WELD THERMAL PASS','WELD TRAVEL PASS','WELD INERTIA PASS','WELD FINE SURFACE PASS','WELD HMI PASS','WELD LONG FEED PASS','WELD STOCK PASS','WELD FREEZE HISTORY PASS','WELD LOD PASS','WELD OPTICAL PASS','WELD MULTIPASS PASS','WELD OPERATOR AXES PASS','WELD KNOBS PASS','WELD BUTTER PASS','WELD CONTROLLER PASS','WELD SUBSTRATE PASS','WELD MOMENTUM PASS','WELD RADIANCE PASS','WELD PULSE PASS','WELD IMPERIAL PASS','WELD ARC MODEL PASS','WELD PIPE PASS','WELD BEVEL PASS','WELD PIPE ACTIVE PASS','WELD PIPE MESH PASS','WELD GROOVE CONTACT PASS','WELD RADIAL VOLUME PASS','WELD DEEP APPROACH PASS','WELD DEEP MULTIPASS PASS','WELD WET FACE PASS','WELD CONTACT ENERGY PASS','WELD FILLED OPTICS PASS','WELD OVERLAP BOUNDARY PASS','WELD SIDE FIXTURE PASS','WELD RESEARCH HEAT PASS','WELD SEEDED LAYER PASS','WELD GEOMETRY ALLOCATOR PASS','WELD GEOMETRY COMPARATOR PASS','WELD PARENT STOCK PASS','WELD STOCK120 PASS','WELD SURFACE HEAT PASS','WELD COUPLED HEAT PASS','WELD CURRENT SWEEP PASS','GPU PROBE CPU PASS','GPU PHASE CPU PASS','STEFAN CPU PASS','FLUID CPU PASS','FLOW3D CPU PASS','MULTIGRID CPU PASS','SURFACE CPU PASS','RIPPLE CPU PASS')
 if ($HeadlessOnly) {
     Write-Host 'WINDOWS HEADLESS VALIDATION PASS'
     return

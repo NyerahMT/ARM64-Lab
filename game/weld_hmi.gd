@@ -595,6 +595,7 @@ func build_review():
  key(advanced,"CUBIC TEST",func():run_cubic_check(),Color("#44484a"),36)
  key(advanced,"MULTIGRID",func():run_multigrid_check(),Color("#44484a"),36)
  key(advanced,"SURFACE TEST",func():run_surface_check(),Color("#44484a"),36)
+ key(advanced,"RIPPLE DEMO",func():run_ripple_demo(),Color("#44484a"),36)
  key(v,"INSPECT PLATE",func():show_page("LIVE"),Color("#44484a"),44)
  key(v,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),44)
  key(v,"NEXT PASS",func():arm_program(),Color("#44484a"),44)
@@ -612,6 +613,24 @@ func run_cubic_check():
  var result:String=preload("res://weld_flow3d_check.gd").run(true)
  review_text.text=result if not result.is_empty() else "CUBIC FAIL: diagnostic returned no report; inspect engine log"
  event_log(review_text.text.get_slice("\n",0))
+func run_ripple_demo():
+ if test_mode or lab.solver.heat_on or endurance_running:return
+ endurance_running=true
+ lab.paused=true
+ review.hide()
+ var overlay:Control=page()
+ background(overlay)
+ var demo=preload("res://weld_ripple_demo.gd").new()
+ overlay.add_child(demo)
+ demo.anchor_left=.035;demo.anchor_top=.13;demo.anchor_right=.965;demo.anchor_bottom=.96
+ var h=header(overlay,"GPU SURFACE LAB")
+ key(h,"NEW RIPPLE",func():demo.new_ripple())
+ key(h,"CLEAR",func():demo.clear_surface())
+ key(h,"BACK",func():
+  overlay.queue_free()
+  endurance_running=false
+  review.show()
+ )
 func run_surface_check():
  if test_mode or lab.solver.heat_on or endurance_running:return
  review_text.add_theme_font_size_override("font_size",14)
