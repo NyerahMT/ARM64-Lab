@@ -14,6 +14,8 @@ uniform bool pipe_mode=false;
 uniform float pipe_radius=.0254;
 uniform float pipe_travel=0.0;
 uniform float pipe_cells=200.0;
+uniform float groove_depth_mm=0.0;
+uniform float groove_tan=.767326988;
 varying vec2 pipe_radial;
 uniform float thermal_radiance_gain=4.5;
 uniform float arc_radiance=1.0;
@@ -127,14 +129,29 @@ vec4 smooth_state(vec2 uv){
  +state_read(vec2(a.x,c.y))*g0.x*g1.y
  +state_read(vec2(c.x,c.y))*g1.x*g1.y;
 }
+// Five periodic bilinear samples per welded vertex instead of sixteen.
+float pipe_height(vec2 p){
+ p.x=mod(p.x,pipe_cells*2.0);
+ p.y=clamp(p.y,0.0,fine_grid_size.y-1.0);
+ return height_read((p+vec2(.5))/fine_grid_size);
+}
+vec3 pipe_shape(vec2 uv){
+ vec2 p=height_coordinate(uv);
+ float h=pipe_height(p);
+ vec2 ds=physical_size*1000.0/(fine_grid_size-vec2(1.0));
+ return vec3(h,(pipe_height(p+vec2(1,0))-pipe_height(p-vec2(1,0)))/(2.0*ds.x),(pipe_height(p+vec2(0,1))-pipe_height(p-vec2(0,1)))/(2.0*ds.y));
+}
 void vertex(){
  plate_pos=VERTEX.xz+vec2(MODEL_MATRIX[3].x,0.0);
  vec2 domain=plate_pos/physical_size+vec2(.5);
  field_uv=(domain*(grid_size-vec2(1.0))+vec2(.5))/grid_size;
  if(pipe_mode){
   field_uv=vec2((VERTEX.x/(6.28318530718*pipe_radius)*pipe_cells+.5)/grid_size.x,(domain.y*(grid_size.y-1.0)+.5)/grid_size.y);
-  eco_shape=reconstructed_surface(field_uv);
-  surface_y=eco_shape.x*.001;
+  float z_mm=VERTEX.z*1000.0;
+  eco_shape=abs(z_mm)<=physical_size.y*500.0?pipe_shape(field_uv):vec3(0.0);
+  float prep=min(0.0,-groove_depth_mm+abs(z_mm)/max(groove_tan,.01));
+  surface_y=(eco_shape.x+prep)*.001;
+  if(prep<0.0){eco_shape.z+=sign(z_mm)/max(groove_tan,.01);}
   float theta=(VERTEX.x-pipe_travel)/pipe_radius;
   pipe_radial=vec2(sin(theta),cos(theta));
   VERTEX.x=pipe_radial.x*(pipe_radius+surface_y);
@@ -198,7 +215,7 @@ void fragment(){
  float t=state.g*2500.0+293.0;
  float peak=state.a*2500.0+293.0;
  float liquid=state.b;
- vec3 reconstructed=vec3(surface_y*1000.0,0.0,0.0);
+ vec3 reconstructed=pipe_mode?eco_shape:vec3(surface_y*1000.0,0.0,0.0);
  if(!thermal_view && (peak>800.0 || abs(surface_y)>.000001)){
   // Mobile computes the same continuous slopes per vertex and interpolates
   // them across the dense mesh, avoiding 16 reads for every covered pixel.
@@ -233,7 +250,7 @@ void fragment(){
  // Analytic height-field normals are continuous across mesh triangles
  // and stitched LOD boundaries. Plate texture stays off the deposited metal.
  vec3 detail=texture(steel_normal,material_uv).rgb*2.0-1.0;
- vec3 tangent=normalize((VIEW_MATRIX*vec4(1.0,0.0,0.0,0.0)).xyz);
+ vec3 tangent=normalize((VIEW_MATRIX*vec4(pipe_mode?vec3(pipe_radial.y,-pipe_radial.x,0.0):vec3(1.0,0.0,0.0),0.0)).xyz);
  vec3 bitangent=normalize((VIEW_MATRIX*vec4(0.0,0.0,1.0,0.0)).xyz);
  if(!thermal_view){
   vec3 world_normal=normalize(vec3(-reconstructed.y,1.0,-reconstructed.z));
