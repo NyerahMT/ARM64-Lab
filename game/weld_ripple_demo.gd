@@ -49,6 +49,28 @@ var marker_time:float=0.0
 var compact_preview:bool=false
 # Optional in-game 3D graphics presentation of exactly the same wave field.
 var spatial_preview:bool=false
+# Render-only texture feed for the live game material, no standalone canvas.
+var material_feed:bool=false
+var material_texture:ImageTexture
+var material_impulse_clock:int=0
+func update_material_feed():
+ if not material_feed or field.size()!=2*N*N:return
+ var image:Image=Image.create_from_data(N,N,false,Image.FORMAT_RGF,field.to_byte_array())
+ if material_texture==null:material_texture=ImageTexture.create_from_image(image)
+ else:material_texture.update(image)
+func decorative_impulse()->bool:
+ if not material_feed:return true
+ material_impulse_clock+=1
+ if material_impulse_clock<20:return true
+ material_impulse_clock=0
+ var centers:Array[Vector2i]=[Vector2i(10,12),Vector2i(21,18),Vector2i(16,24),Vector2i(24,7)]
+ var center:Vector2i=centers[ripple_index%centers.size()]
+ ripple_index+=1
+ field=add_graphics_impulse(field,center)
+ var data:PackedByteArray=field.to_byte_array()
+ if rd.buffer_update(buffers[parity],0,data.size(),data)!=OK:
+  fail_demo("material graphics upload");return false
+ return true
 var spatial_texture:ImageTexture
 var spatial_view:SubViewport
 var spatial_camera:Camera3D
@@ -208,8 +230,8 @@ func prepare_draw_arrays():
   draw_indices[i+3]=v;draw_indices[i+4]=v+2;draw_indices[i+5]=v+3
 func _ready():
  if spatial_preview:build_spatial_preview()
- else:prepare_draw_arrays()
- mouse_filter=Control.MOUSE_FILTER_STOP
+ elif not material_feed:prepare_draw_arrays()
+ mouse_filter=Control.MOUSE_FILTER_IGNORE if material_feed else Control.MOUSE_FILTER_STOP
  set_process(false)
  if RenderingServer.get_rendering_device()==null:
   message="RIPPLE UNAVAILABLE: no RenderingDevice";queue_redraw();return
@@ -277,7 +299,8 @@ func upload_field(a:PackedFloat32Array):
  field=a
  steps_taken=0;elapsed_clock=0.0;cost_mean=0.0
  pending_touch=Vector2(-1,-1);touches=0;marker_time=0.0;touch_cooldown=0.0
- measure_field();update_spatial_preview();queue_redraw()
+ measure_field();update_spatial_preview();update_material_feed()
+ if not material_feed:queue_redraw()
 func clear_surface():
  if not ready_gpu:return
  var a=PackedFloat32Array();a.resize(2*N*N);a.fill(0.0)
@@ -357,7 +380,7 @@ func _process(dt:float):
  var count:int=clampi(int(elapsed_clock*60.0),1,2)
  elapsed_clock=fmod(elapsed_clock,1.0/60.0)
  var start:int=Time.get_ticks_usec()
- if not apply_touch():return
+ if not apply_touch() or not decorative_impulse():return
  dispatch_steps(count)
  var ms:float=float(Time.get_ticks_usec()-start)/1000.0
  cost_mean=ms if cost_mean==0.0 else lerpf(cost_mean,ms,.12)
@@ -365,7 +388,9 @@ func _process(dt:float):
  measure_field()
  # Only the inset drawing is throttled; the wave update clock is unchanged.
  preview_draw_clock+=dt
- if spatial_preview:
+ if material_feed:
+  update_material_feed()
+ elif spatial_preview:
   update_spatial_preview()
  elif not compact_preview or preview_draw_clock>=1.0/30.0:
   preview_draw_clock=0.0;queue_redraw()
@@ -373,7 +398,7 @@ func projected(x:int,y:int,s:float)->Vector2:
  var h:float=field[at_xy(x,y)]
  return Vector2(size.x*.5+(x-y)*s,size.y*.45+(x+y-(N-1))*s*.38-h*s*4.5)
 func _draw():
- if spatial_preview:return
+ if spatial_preview or material_feed:return
  var font:Font=ThemeDB.fallback_font
  if compact_preview:
   var status:String="GPU graphics PASS | steps %d"%steps_taken if ready_gpu else message
