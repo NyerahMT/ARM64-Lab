@@ -278,7 +278,9 @@ func slope_term(dh:float)->float:
 # For outward wall inclination beta, the equilibrium free-surface
 # inclination is beta - theta. Blend only across the resolved mushy zone.
 func wet_neighbor_weight(j:int)->float:
- return smoothstep(LIQ,.65,phase[j])
+ # A contact angle is a boundary condition at a pinned solid contact
+ # line, not an extra pressure source inside a connected mobile region.
+ return 1.0 if phase[j]>=LIQ else 0.0
 func capillary_face(i:int,j:int)->float:
  var actual:float=slope_term(height[i]-height[j])
  if not groove_enabled():return actual
@@ -383,6 +385,20 @@ func sample(x_mm:float,z_mm:float)->float:
  var h=lerpf(a,b,v-iz)
  if period_x>0:h+=groove_at(z_mm)-lerpf(groove_rows[iz],groove_rows[jz],v-iz)
  return h
+func validate_filled_optics()->bool:
+ var g=get_script().new()
+ g.period_x=200;g.groove_depth=5.588;g.groove_tan=tan(deg_to_rad(37.5));g.reset()
+ var virgin:Image=g.optical_image(true)
+ if absf(virgin.get_pixel(100,34).r)>.0001:return false
+ # Manufactured planar free surface through the root of a deep groove.
+ # The renderer must reproduce the plane, rather than the original V.
+ for z in range(29,40):
+  for x in range(95,106):g.height[g.idx(x,z)]=-2.0
+ var im:Image=g.optical_image(true)
+ for z in range(32,37):
+  if absf(im.get_pixel(100,z).r+g.groove_rows[z]+2.0)>.004:return false
+ print("WELD FILLED OPTICS PASS planar filled groove has no inherited centerline V")
+ return true
 func validate_groove_contact()->bool:
  var g=get_script().new()
  g.period_x=200;g.groove_depth=2.413;g.groove_tan=tan(deg_to_rad(37.5));g.pipe_wall_mm=3.175;g.reset()
@@ -395,6 +411,9 @@ func validate_groove_contact()->bool:
  if g.mobile_depth(c)>.66301:return false
  var expected:float=sin(GROOVE_CONTACT_ANGLE-atan((g.groove_rows[36]-g.groove_rows[35])/DX))
  if absf(g.capillary_face(side,g.idx(100,36))-expected)>.00001:return false
+ if absf(g.capillary_face(c,side)-g.slope_term(g.height[c]-g.height[side]))>.00001:return false
+ if absf(g.capillary_face(c,side)+g.capillary_face(side,c))>.00001:return false
+ print("WELD WET FACE PASS antisymmetric curvature on connected liquid/mushy faces")
  var mass:float=g.volume()
  for k in range(20):g.move_edge(c,side,0.0,.001)
  if g.height[side]<original-.05001 or absf(g.volume()-mass)>.0001:return false
@@ -487,7 +506,18 @@ func optical_image(snap:bool=false)->Image:
    optical_raw[z*NX+x]=optical_prefilter(x,z)
  for z in range(changed.position.y,changed.end.y):
   for x in range(changed.position.x,changed.end.x):
-   optical_height[z*NX+x]=.125*optical_raw[maxi(0,z-1)*NX+x]+.75*optical_raw[z*NX+x]+.125*optical_raw[mini(NZ-1,z+1)*NX+x]
+   if period_x>0:
+    # Filter the actual total surface, not the deposit residual alone.
+    # Otherwise smoothing the residual over a sharp V and adding that V
+    # back produces a line even on a perfectly planar filled groove.
+    var zm:int=maxi(0,z-1);var zp:int=mini(NZ-1,z+1)
+    var a:float=optical_raw[zm*NX+x];var b:float=optical_raw[z*NX+x];var c:float=optical_raw[zp*NX+x]
+    var change:float=maxf(absf(a),maxf(absf(b),absf(c)))
+    var blend:float=smoothstep(.0001,.02,change)
+    var total:float=.125*(a+groove_rows[zm])+.75*(b+groove_rows[z])+.125*(c+groove_rows[zp])
+    optical_height[z*NX+x]=lerpf(b,total-groove_rows[z],blend)
+   else:
+    optical_height[z*NX+x]=.125*optical_raw[maxi(0,z-1)*NX+x]+.75*optical_raw[z*NX+x]+.125*optical_raw[mini(NZ-1,z+1)*NX+x]
  for z in range(work.position.y,work.end.y):
   for x in range(work.position.x,work.end.x):
    var i=z*NX+x

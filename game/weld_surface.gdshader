@@ -133,7 +133,9 @@ vec4 smooth_state(vec2 uv){
 float pipe_height(vec2 p){
  p.x=mod(p.x,pipe_cells*2.0);
  p.y=clamp(p.y,0.0,fine_grid_size.y-1.0);
- return height_read((p+vec2(.5))/fine_grid_size);
+ float z_mm=(p.y/(fine_grid_size.y-1.0)-.5)*physical_size.y*1000.0;
+ float prep=min(0.0,-groove_depth_mm+abs(z_mm)/max(groove_tan,.01));
+ return height_read((p+vec2(.5))/fine_grid_size)+prep;
 }
 vec3 pipe_shape(vec2 uv){
  vec2 p=height_coordinate(uv);
@@ -149,9 +151,9 @@ void vertex(){
   field_uv=vec2((VERTEX.x/(6.28318530718*pipe_radius)*pipe_cells+.5)/grid_size.x,(domain.y*(grid_size.y-1.0)+.5)/grid_size.y);
   float z_mm=VERTEX.z*1000.0;
   eco_shape=abs(z_mm)<=physical_size.y*500.0?pipe_shape(field_uv):vec3(0.0);
-  float prep=min(0.0,-groove_depth_mm+abs(z_mm)/max(groove_tan,.01));
-  surface_y=(eco_shape.x+prep)*.001;
-  if(prep<0.0){eco_shape.z+=sign(z_mm)/max(groove_tan,.01);}
+  // Derive the normal from total reconstructed height, including the
+  // prepared substrate. Never add a separate sharp V normal to a bead.
+  surface_y=eco_shape.x*.001;
   float theta=(VERTEX.x-pipe_travel)/pipe_radius;
   pipe_radial=vec2(sin(theta),cos(theta));
   VERTEX.x=pipe_radial.x*(pipe_radius+surface_y);
@@ -222,6 +224,10 @@ void fragment(){
   reconstructed=(eco_mode||pipe_mode)?eco_shape:reconstructed_surface(field_uv);
  }
  float h=reconstructed.x;
+ if(pipe_mode){
+  float z_mm=plate_pos.y*1000.0;
+  h-=min(0.0,-groove_depth_mm+abs(z_mm)/max(groove_tan,.01));
+ }
  float melted=smoothstep(1450.0,1760.0,peak);
  float bead=max(smoothstep(.008,.08,abs(h)),melted*.30);
  float melt=smoothstep(.07,.86,liquid);

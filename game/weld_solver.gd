@@ -503,6 +503,42 @@ static func oscillation_position(seconds:float,width:float,speed:float,left_hold
  if t<right_hold:return width*.5
  t-=right_hold
  return width*.5-width*t/traverse
+# Allocate the actual contact-energy debit only from the local melt
+# enthalpy budget used to authorize filler. Weight the capacities by
+# the contact footprint, saturate each cell and redistribute remainder.
+# Returns removed J; never spends below-solidus energy from a melt cell.
+func debit_contact_energy(nodes:Array[int],fractions:Array[float],required:float)->float:
+ var capacity=PackedFloat64Array()
+ var weights=PackedFloat64Array()
+ capacity.resize(nodes.size());weights.resize(nodes.size())
+ var sum_capacity:float=0.0
+ for k in range(nodes.size()):
+  capacity[k]=maxf(0.0,enthalpy[nodes[k]]-HS)*DX*DX
+  sum_capacity+=capacity[k]
+  weights[k]=capacity[k]*maxf(fractions[k],.000001)
+ var remaining:float=minf(required,sum_capacity)
+ var removed_total:float=0.0
+ # Bounded weighted allocation: each pass either finishes or exhausts
+ # at least one cell, so at most nodes.size()+1 iterations are needed.
+ for sweep in range(nodes.size()+1):
+  if remaining<.000000001:break
+  var total_weight:float=0.0
+  for k in range(nodes.size()):
+   if capacity[k]>.000000001:total_weight+=weights[k]
+  if total_weight<=0.0:break
+  var budget:float=remaining
+  for k in range(nodes.size()):
+   if capacity[k]<=.000000001:continue
+   var take:float=minf(capacity[k],budget*weights[k]/total_weight)
+   if take<=0.0:continue
+   var wi:int=nodes[k]
+   var prior:float=enthalpy[wi]
+   enthalpy[wi]=maxf(HS,prior-take/(DX*DX))
+   var actual:float=maxf(0.0,(prior-enthalpy[wi])*DX*DX)
+   capacity[k]=maxf(0.0,capacity[k]-actual)
+   remaining-=actual;removed_total+=actual
+   temp[wi]=kelvin(enthalpy[wi]);liquid[wi]=phase(enthalpy[wi])
+ return removed_total
 func advance():
  elapsed+=DT
  if stopped:heat_on=false
@@ -709,11 +745,7 @@ func advance():
  rejected+=commanded-retained
  update_rod_temperature()
  if required>0.0 and total>0.0:
-  for k in range(nodes.size()):
-   var wi=nodes[k]
-   var removed=minf(enthalpy[wi],required*fractions[k]/(total*DX*DX))
-   enthalpy[wi]-=removed;wire_energy+=removed*DX*DX
-   temp[wi]=kelvin(enthalpy[wi]);liquid[wi]=phase(enthalpy[wi])
+  wire_energy+=debit_contact_energy(nodes,fractions,required)
 func volume()->float:return surface.volume()
 func surface_range()->Vector2:return surface.surface_range()
 func freeze_image()->Image:
@@ -776,7 +808,7 @@ func validate_pipe()->bool:
  var optical:Image=ring.optical_image(true)
  if optical.get_pixel(0,34)!=optical.get_pixel(ring.period_x,34):return false
  print("WELD PIPE SEAM PASS mass, momentum and optical endpoint")
- if not p.surface.validate_groove_contact():return false
+ if not p.surface.validate_groove_contact() or not p.surface.validate_filled_optics():return false
  print("WELD PIPE PASS periodic conduction, wrapped contact sampling, unbounded travel and full revolution command; OD in=",2.0*p.pipe_radius()/25.4)
  return validate_deep_groove()
 func validate_deep_groove()->bool:
@@ -816,6 +848,16 @@ func validate_deep_groove()->bool:
  return true
 func validate()->bool:
  var t=get_script().new()
+ # A narrow contact with a small central energy reserve must not go
+ # below solidus just because neighboring cells have more stored heat.
+ var fixture=get_script().new()
+ var nodes:Array[int]=[fixture.index(10,17),fixture.index(11,17)]
+ var fractions:Array[float]=[1.0,.1]
+ fixture.enthalpy[nodes[0]]=HS+.01
+ fixture.enthalpy[nodes[1]]=HS+2.0
+ var debit:float=fixture.debit_contact_energy(nodes,fractions,.5)
+ if absf(debit-.5)>.00001 or fixture.enthalpy[nodes[0]]<HS-.00001 or fixture.enthalpy[nodes[1]]<HS-.00001:return false
+ print("WELD CONTACT ENERGY PASS conservative bounded heat debit; J=",debit)
  # Check enthalpy landmarks and stable explicit conduction coefficient.
  if absf(t.kelvin(0)-AMBIENT)>.01 or absf(t.kelvin(HS)-TS)>.01 or absf(t.kelvin(HL)-TL)>.01 or DIFF*DT/(DX*DX)>.25:return false
  for n in range(240):
