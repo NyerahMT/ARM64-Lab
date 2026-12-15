@@ -33,6 +33,8 @@ var arc_pressure:PackedFloat32Array
 var surface_tension:PackedFloat32Array
 var height:PackedFloat32Array
 var phase:PackedFloat32Array
+# Local impermeable substrate during each melting episode, in mm.
+var solid_floor:PackedFloat32Array
 var thermal:PackedFloat32Array
 var potential:PackedFloat32Array
 var flux_x:PackedFloat32Array
@@ -50,9 +52,9 @@ var optical_raw:PackedFloat32Array
 func _init():
  reset()
 func reset():
- for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension"]:
+ for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension","solid_floor"]:
   var data=PackedFloat32Array()
-  data.resize(N);data.fill(0.0);set(key,data)
+  data.resize(N);data.fill(-DEPTH if key=="solid_floor" else 0.0);set(key,data)
  previous=Rect2i();last_retained=0.0;last_rejected=0.0;height_revision+=1
  optical_height.resize(N);optical_height.fill(0.0)
  optical_pair.resize(N*2);optical_pair.fill(0.0)
@@ -105,7 +107,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
   var arc_z=arc_peak_pa*exp(-pz*pz*.000001/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
   for x in range(active.position.x,active.end.x):
    var i=idx(x,z)
-   phase[i]=coarse_sample(coarse_phase,x,z)
+   update_melt_phase(i,coarse_sample(coarse_phase,x,z))
    thermal[i]=coarse_sample(coarse_temp,x,z)
    weights[i]=0.0
    if phase[i]<LIQ:
@@ -174,6 +176,15 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  if count>0 or last_retained>0.0:
   height_revision+=1
   mark_optical_dirty(active)
+# A newly melted cell receives a finite mobile layer measured from its
+# existing surface. The rest of the prior bead remains solid. This is a
+# reduced-order nominal remelt-depth closure, not a penetration prediction.
+func update_melt_phase(i:int,next:float):
+ if phase[i]<LIQ and next>=LIQ:
+  solid_floor[i]=maxf(-DEPTH,height[i]-DEPTH)
+ phase[i]=next
+func mobile_depth(i:int)->float:
+ return maxf(0.0,height[i]-solid_floor[i])
 func gamma_at(i:int)->float:
  return surface_tension[i] if surface_tension[i]>.0 else maxf(.6,GAMMA_L+gamma_slope*(thermal[i]-1723.0))
 func slope_term(dh:float)->float:
@@ -189,7 +200,8 @@ func move_edge(i:int,j:int,_old:float,dt:float)->float:
  var melt=minf(phase[i],phase[j])
  if melt<LIQ:return 0.0
  var mobility=smoothstep(LIQ,1.0,melt)
- var depth=maxf(.03,DEPTH+(height[i]+height[j])*.5)*.001
+ # Hydraulic depth is measured above the solid substrate, not the plate.
+ var depth=maxf(.03,(mobile_depth(i)+mobile_depth(j))*.5)*.001
  # Lubrication closure: pressure-driven mobility D^3/(3mu);
  # Marangoni surface shear D^2/(2mu) grad(gamma).
  var conductance=dt*depth*depth*depth*1000.0*mobility/(3.0*MU*DX_M*DX_M)
@@ -204,7 +216,7 @@ func move_edge(i:int,j:int,_old:float,dt:float)->float:
  var si=local_stiffness(i);var sj=local_stiffness(j)
  var shared=slope_derivative(hi-hj)
  var stiffness=(gi*(si+shared)+gj*(sj+shared))/(DX_M*DX)+2.0*RHO*G*.001
- var delta=clampf(drive/(maxf(stiffness,1.0)+1.0/conductance),-maxf(0.0,hj+DEPTH),maxf(0.0,hi+DEPTH))
+ var delta=clampf(drive/(maxf(stiffness,1.0)+1.0/conductance),-mobile_depth(j),mobile_depth(i))
  # Accept only a transfer that reduces the implicit residual; backtrack
  # without discarding mass or capping the receiving surface height.
  for attempt in range(6):
@@ -350,6 +362,33 @@ func validate()->bool:
  var state=image()
  if state.get_format()!=Image.FORMAT_RH or state.get_width()!=NX or state.get_height()!=NZ:return false
  if absf(state.get_pixel(20,20).r-height[m])>.003:return false
+ # Identical relief translated vertically must retain its mobility.
+ # The former depth closure incorrectly scaled conductance with buildup.
+ var flat=get_script().new()
+ var stacked=get_script().new()
+ var a=idx(35,35);var b=a+1
+ for z in range(33,38):
+  for x in range(33,39):
+   stacked.height[idx(x,z)]=3.0
+ for model in [flat,stacked]:
+  model.update_melt_phase(a,1.0);model.update_melt_phase(b,1.0)
+  model.thermal[a]=1723.0;model.thermal[b]=1723.0
+  model.height[a]+=.3
+ var fa:float=flat.move_edge(a,b,0.0,1.0/120.0)
+ var fb:float=stacked.move_edge(a,b,0.0,1.0/120.0)
+ if fa<=0.0 or absf(fa-fb)>.00002:return false
+ var floor_before:float=stacked.solid_floor[a]
+ var initial_volume:float=stacked.volume()
+ for k in range(20):
+  stacked.move_edge(a,b,0.0,1.0/120.0)
+ if stacked.height[a]<floor_before-.00001 or stacked.height[b]<stacked.solid_floor[b]-.00001:return false
+ if absf(stacked.volume()-initial_volume)>.0001:return false
+ stacked.update_melt_phase(b,0.0)
+ var solid:float=stacked.height[b]
+ if stacked.move_edge(a,b,0.0,1.0/120.0)!=0.0 or stacked.height[b]!=solid:return false
+ stacked.update_melt_phase(b,1.0)
+ if absf(stacked.solid_floor[b]-maxf(-DEPTH,solid-DEPTH))>.00001:return false
+ print("WELD SUBSTRATE PASS local mobile depth, height-translation invariance, solid donor limit and remelt mass conservation")
  if not validate_optical():return false
  print("WELD INERTIA PASS legacy gate: implicit capillary pressure relaxation, phase gate, mass and signed surface")
  print("WELD CAPILLARY PASS pressure drop ",p0," -> ",p1," Pa; rho=",RHO," mu=",MU," gamma=",GAMMA_L)
