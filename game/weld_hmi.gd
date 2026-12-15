@@ -594,6 +594,7 @@ func build_review():
  var advanced=row(v)
  key(advanced,"CUBIC TEST",func():run_cubic_check(),Color("#44484a"),36)
  key(advanced,"MULTIGRID",func():run_multigrid_check(),Color("#44484a"),36)
+ key(advanced,"SURFACE TEST",func():run_surface_check(),Color("#44484a"),36)
  key(v,"INSPECT PLATE",func():show_page("LIVE"),Color("#44484a"),44)
  key(v,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),44)
  key(v,"NEXT PASS",func():arm_program(),Color("#44484a"),44)
@@ -610,6 +611,12 @@ func run_cubic_check():
  review_text.add_theme_font_size_override("font_size",14)
  var result:String=preload("res://weld_flow3d_check.gd").run(true)
  review_text.text=result if not result.is_empty() else "CUBIC FAIL: diagnostic returned no report; inspect engine log"
+ event_log(review_text.text.get_slice("\n",0))
+func run_surface_check():
+ if test_mode or lab.solver.heat_on or endurance_running:return
+ review_text.add_theme_font_size_override("font_size",14)
+ var result:String=preload("res://weld_surface_check.gd").run()
+ review_text.text=result if not result.is_empty() else "SURFACE FAIL: diagnostic returned no report"
  event_log(review_text.text.get_slice("\n",0))
 func run_multigrid_check():
  if test_mode or lab.solver.heat_on or endurance_running:return
