@@ -180,8 +180,11 @@ var state_dirty:bool=true
 func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
+ if "--game-fluid-check" in args:
+  call_deferred("check_game_fluid")
+  return
  if "--arcade-check" in args:
-  var ok:bool=preload("res://weld_game_backend.gd").validate_game()
+  var ok:bool=preload("res://weld_game_backend.gd").validate_game() and preload("res://game_fluid.gd").validate_cpu()
   get_tree().quit(0 if ok else 1)
   return
  if "--gpu-probe" in args or "--gpu-phase" in args:
@@ -216,6 +219,24 @@ func _ready():
   for arg in args:
    if arg.begins_with("--visual-dir="):folder=arg.substr(13)
   call_deferred("capture",folder)
+func check_game_fluid():
+ var fixture=preload("res://game_fluid.gd").new()
+ add_child(fixture)
+ if not fixture.ready_gpu:
+  push_error("GAME FLUID DEVICE FAIL: "+fixture.message);get_tree().quit(1);return
+ for i in range(32):fixture.advance(true)
+ var dye:float=0.0
+ if fixture.ready_gpu:
+  for i in range(fixture.field.size()/4):dye+=fixture.field[i*4+2]
+ if not fixture.ready_gpu or fixture.ticks!=32 or dye<=0.0 or fixture.divergence>.15:
+  push_error("GAME FLUID DEVICE FAIL: active fixture");get_tree().quit(1);return
+ print("GAME FLUID DEVICE PASS | ticks ",fixture.ticks," dye ",dye," divergence ",fixture.divergence," dispatch + readback + upload ms ",fixture.cost_ms)
+ fixture.reset_state()
+ if not fixture.ready_gpu or fixture.ticks!=0 or fixture.field!=fixture.zero_field():
+  push_error("GAME FLUID DEVICE FAIL: reset");get_tree().quit(1);return
+ print("GAME FLUID RESET PASS")
+ fixture.free()
+ get_tree().quit()
 func pose_door(amount:float):
  door_track.pose(amount)
 func light_lab():
