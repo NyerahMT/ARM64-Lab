@@ -94,6 +94,31 @@ var run_button:Button
 var filler_button:Button
 var view_button:Button
 var paused=false
+# Generic wall-clock frame profiling; does not modify simulation or rendering.
+var perf_enabled:bool=false
+var perf_sums=PackedFloat64Array([0,0,0,0,0,0,0])
+var perf_samples:int=0
+var perf_elapsed:float=0.0
+var perf_report:String="Collecting frame samples..."
+var perf_upload_us:int=0
+func reset_perf(enabled:bool):
+ perf_enabled=enabled;perf_sums.fill(0.0);perf_samples=0;perf_elapsed=0.0
+ perf_report="Collecting frame samples..."
+func record_perf(dt:float,solver_us:int,visual_us:int,hud_us:int,other_us:int,steps:int):
+ perf_sums[0]+=dt*1000.0
+ perf_sums[1]+=float(solver_us)*.001
+ perf_sums[2]+=float(visual_us)*.001
+ perf_sums[3]+=float(perf_upload_us)*.001
+ perf_sums[4]+=float(hud_us)*.001
+ perf_sums[5]+=float(other_us)*.001
+ perf_sums[6]+=steps
+ perf_samples+=1;perf_elapsed+=dt
+ if perf_elapsed<.75:return
+ var count:float=float(perf_samples)
+ var frame:float=perf_sums[0]/count
+ var unmeasured:float=maxf(0.0,frame-(perf_sums[1]+perf_sums[2]+perf_sums[4]+perf_sums[5])/count)
+ perf_report="%.1f FPS | frame %.1f | sim %.1f | scene %.1f (upload %.1f) | HUD %.1f | other %.1f | remainder %.1f ms | %.1f steps/f"%[1000.0/maxf(frame,.001),frame,perf_sums[1]/count,perf_sums[2]/count,perf_sums[3]/count,perf_sums[4]/count,perf_sums[5]/count,unmeasured,perf_sums[6]/count]
+ perf_sums.fill(0.0);perf_samples=0;perf_elapsed=0.0
 var overhead=false
 var thermal=false
 var overview=false
@@ -670,6 +695,8 @@ func update_audio(dt:float):
  arc_audio.volume_db=move_toward(arc_audio.volume_db,-12.0 if arc_on else -80.0,dt*110.0)
  gas_audio.volume_db=move_toward(gas_audio.volume_db,-20.0 if gas_on else -80.0,dt*70.0)
 func update_visuals(upload:bool=true):
+ perf_upload_us=0
+ var upload_start:int=Time.get_ticks_usec() if perf_enabled else 0
  # Present a one-snapshot delayed, continuously interpolated view.
  # The simulation and controller retain their fixed 60 Hz time step.
  if (upload and state_dirty) or visual or snapshot_time<0.0:
@@ -699,6 +726,7 @@ func update_visuals(upload:bool=true):
    pipe_previous=pipe_current
    snapshot_clock=snapshot_duration
   state_dirty=false
+  if perf_enabled:perf_upload_us=Time.get_ticks_usec()-upload_start
  var blend=clampf(snapshot_clock/snapshot_duration,0.0,1.0)
  surface_mat.set_shader_parameter("snapshot_mix",blend)
  var p=pose_previous.lerp(pose_current,blend)
@@ -943,11 +971,14 @@ func make_legacy_hud():
  label(stack,"Drag: orbit  ·  Pinch: zoom  ·  Two fingers: pan",12,Color("#bfc9c6"))
 func _process(dt:float):
  if smoke or visual or field==null:return
+ var begin:int=Time.get_ticks_usec() if perf_enabled else 0
  update_audio(dt)
  if is_instance_valid(operator_ui) and operator_ui.mode!="LIVE":
   if state_dirty:update_visuals()
   return
  if is_instance_valid(operator_ui):operator_ui.drive_axes(dt)
+ var sim_begin:int=Time.get_ticks_usec() if perf_enabled else 0
+ var measured_steps:int=0
  report_time+=dt
  if not paused:
   if jog_direction!=0:
@@ -958,6 +989,8 @@ func _process(dt:float):
   var steps=0
   while accum>=Solver.DT and steps<5:
    solver.advance();state_dirty=true;accum-=Solver.DT;steps+=1;frame_steps+=1
+  measured_steps=steps
+ var sim_end:int=Time.get_ticks_usec() if perf_enabled else 0
  if report_time>=1.0:
   sim_rate=float(frame_steps)/report_time;frame_steps=0;report_time=0.0
  balance_timer+=dt
@@ -970,8 +1003,13 @@ func _process(dt:float):
  var interval:float=1.0/15.0 if eco_mode and solver.pipe_mode() else (1.0/20.0 if eco_mode else OPTICAL_INTERVAL)
  var upload:bool=upload_time>=interval or (paused and state_dirty)
  if upload:upload_time=fmod(upload_time,interval)
+ var scene_begin:int=Time.get_ticks_usec() if perf_enabled else 0
  update_visuals(upload)
+ var scene_end:int=Time.get_ticks_usec() if perf_enabled else 0
  if is_instance_valid(operator_ui):operator_ui.tick(dt)
+ if perf_enabled:
+  var end:int=Time.get_ticks_usec()
+  record_perf(dt,sim_end-sim_begin,scene_end-scene_begin,end-scene_end,(sim_begin-begin)+(scene_begin-sim_end),measured_steps)
 func shader_check():
  # Force the actual mobile renderer to compile the active material and
  # draw the reflected viewport before starting the longer capture suite.
