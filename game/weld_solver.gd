@@ -210,6 +210,14 @@ var rod_drops:Array[Vector4]=[]
 var rod_arc_power:float=0.0
 var rod_drop_count:int=0
 var efficiency:float=.68
+# Ebrahimi et al. IJHMT 164 (2021) 120535, eq. 27; SI to mm.
+# Pipe-only migration until the plate comparator is calibrated.
+static func research_heat_sigma_mm(amps:float,gap_mm:float)->float:
+ return 1000.0*(.161*pow(maxf(.00025,gap_mm*.001),.976)+2.23e-4*pow(maxf(1.0,amps),.395))
+static func research_efficiency(amps:float)->float:
+ return .8-.1*(clampf(amps,50.0,300.0)-50.0)/250.0
+func effective_arc_efficiency()->float:
+ return research_efficiency(actual_current()) if pipe_mode() else efficiency
 var travel:float=3.0
 var wire_feed:float=10.0
 var wire_diameter:float=WIRE_DIAMETER_MM
@@ -412,7 +420,7 @@ func rod_arc_heating()->float:
  var cross_section:float=clampf(wire_area()/(PI*radius_mm*radius_mm),0.0,1.0)
  var exposure:float=smoothstep(-.10,.12,clearance) if clearance>.12 else .65
  var interception:float=cross_section*ROD_ARC_ABSORPTION*exp(-.5*(radial*radial+axial*axial))*exposure
- return maxf(0.0,arc_power(DT)*efficiency*interception)
+ return maxf(0.0,arc_power(DT)*effective_arc_efficiency()*interception)
 func rod_detach_if_unstable():
  if rod_attached<=0.0 or rod_falling>0.0:return
  var r=rod_radius_mm(rod_attached)
@@ -602,12 +610,12 @@ func advance():
  else:
   for x in range(lo,hi+1):columns.append(x);left_columns.append(x-1);right_columns.append(x+1)
  var a=DIFF*CAP/(DX*DX)
- var total_power=arc_power(DT)*efficiency if heat_on else 0.0
+ var total_power=arc_power(DT)*effective_arc_efficiency() if heat_on else 0.0
  rod_arc_power=clampf(rod_arc_heating(),0.0,total_power)
  var power=total_power-rod_arc_power
  # Integrate the Gaussian over the finite grid to conserve input energy.
- var sigma=2.25
- var radius=8.0
+ var sigma:float=research_heat_sigma_mm(rms_current(DT),arc_gap) if pipe_mode() else 2.25
+ var radius:float=maxf(8.0,3.6*sigma) if pipe_mode() else 8.0
  var xs=lo if pipe_mode() else maxi(lo,int(floor((torch_x-radius)/DX)))
  var xe=hi if pipe_mode() else mini(hi,int(ceil((torch_x+radius)/DX)))
  # Separable Gaussian: exactly the same normalized heat source, but
@@ -797,6 +805,10 @@ func image()->Image:
  return result
 func validate_pipe()->bool:
  var p=get_script().new()
+ var sigma120:float=research_heat_sigma_mm(120.0,1.92)
+ var sigma160:float=research_heat_sigma_mm(160.0,2.56)
+ if sigma120>=sigma160 or research_heat_sigma_mm(120.0,4.0)<=sigma120 or absf(research_efficiency(120.0)-.772)>.000001:return false
+ print("WELD RESEARCH HEAT PASS sigma 120 A mm=",sigma120," sigma 160 A mm=",sigma160," eta 120=",research_efficiency(120.0))
  p.configure_pipe(true,2.0,.125,4.0,37.5,.030)
  if absf(p.surface.sample(0,0)+(.125-.030)*25.4)>.001 or absf(p.surface.sample(0,8.0))>.001 or absf(p.volume())>.001:return false
  if absf(p.surface.groove_at(p.surface.groove_depth*p.surface.groove_tan))>.001:return false
@@ -869,8 +881,9 @@ func validate_deep_groove()->bool:
   previous_mass=g.deposited;previous_area=metrics.x
  if before.y<=0.0:return false
  print("WELD DEEP MULTIPASS PASS physical two-pass quarter-inch groove, radial volume and measured cross sections")
- return validate_side_beads()
-func validate_side_beads()->bool:
+ if not validate_side_beads(false):return false
+ return validate_side_beads(true)
+func validate_side_beads(seed_root:bool)->bool:
  # Same root and two offset passes, reverse the order in an independent
  # mirror fixture. Sequential L/R are not physically identical because
  # their thermal and deposited geometry histories differ.
@@ -882,6 +895,10 @@ func validate_side_beads()->bool:
   g.current=120.0;g.voltage_setpoint=11.0;g.set_speed_ipm(7.1)
   g.wire_feed=12.0*25.4/60.0;g.preheat_seconds=1.3
   for offset in [0.0,direction*1.35,-direction*1.35]:
+   if seed_root and offset==0.0:
+    g.current=160.0;g.voltage_setpoint=12.0;g.wire_feed=23.6*25.4/60.0
+   else:
+    g.current=120.0;g.voltage_setpoint=11.0;g.wire_feed=12.0*25.4/60.0
    g.position_pass(18.0,offset)
    if not g.begin_pass(12.0):return false
    var mass:float=g.deposited;var feed:float=g.wire_commanded
@@ -891,7 +908,7 @@ func validate_side_beads()->bool:
    for k in range(90):g.advance()
    var capture:float=(g.deposited-mass)/maxf(.00001,g.wire_commanded-feed)
    var section:Vector4=g.surface.section_metrics(24.0)
-   print("WELD SIDE PROFILE order=",direction," offset mm=",offset," capture=",capture," section=",section," samples mm=",g.surface.section_profile(24.0))
+   print("WELD SIDE PROFILE seeded=",int(seed_root)," order=",direction," offset mm=",offset," capture=",capture," section=",section," samples mm=",g.surface.section_profile(24.0))
    if g.torch_x<29.99 or not is_finite(section.x) or absf(g.volume()-g.deposited)>.05:return false
    captures.append(capture)
   profiles.append(g.surface.section_profile(24.0))
@@ -900,11 +917,15 @@ func validate_side_beads()->bool:
   var d:float=profiles[0][k]-profiles[1][profiles[1].size()-1-k]
   rms+=d*d;worst=maxf(worst,absf(d))
  rms=sqrt(rms/profiles[0].size())
- print("WELD SIDE AUDIT mirrored RMS mm=",rms," max mm=",worst," captures=",captures)
+ print("WELD SIDE AUDIT seeded=",int(seed_root)," mirrored RMS mm=",rms," max mm=",worst," captures=",captures)
+ var minimum:float=1.0
+ for capture in captures:minimum=minf(minimum,capture)
+ print("WELD SIDE QUALITY ", "PASS" if minimum>=.65 and worst<=.15 else "FAIL", " seeded=",int(seed_root)," minimum capture=",minimum," max mirrored mm=",worst)
  # Report-only shape metrics until the research solver is calibrated.
  # Require finite profiles and conserved volume; do not claim tie-in.
  if not is_finite(rms):return false
- print("WELD SIDE FIXTURE PASS 120 A root plus left/right stringers, mirrored histories")
+ print("WELD SIDE FIXTURE PASS mirrored histories; seeded=",int(seed_root))
+ if seed_root:print("WELD SEEDED LAYER PASS 160 A root and 120 A side stringers; numerical integrity only")
  return true
 func validate()->bool:
  var t=get_script().new()

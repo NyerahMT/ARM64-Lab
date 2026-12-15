@@ -14,9 +14,10 @@ def audit(text):
         mid=len(h)//2
         # Excess above local neighbor mean, not a cap height specification.
         center_excess=h[mid]-(h[mid-1]+h[mid+1])/2
+        center_span={str(k):h[mid]-(h[mid-k]+h[mid+k])/2 for k in (1,2,3,4)}
         out.append(dict(pass_index=n,capture=capture,volume_mm3=volume,
             added_area_mm2=section[0],remaining_area_mm2=section[1],
-            erosion_mm=section[3],center_cell_excess_mm=center_excess,
+            erosion_mm=section[3],center_cell_excess_mm=center_excess,center_span_excess_mm=center_span,
             capture_screen=capture>=.85,erosion_screen=section[3]<=.25,
             center_cell_screen=abs(center_excess)<=.15))
     if len(out)!=2:
