@@ -152,6 +152,10 @@ const DEFAULT_SUPPLY_MM:float=10000.0 # mechanized feeder reserve, finite
 var filler_supply_mm:float=DEFAULT_SUPPLY_MM
 const ROD_K:float=25.0 # nominal hot stainless thermal conductivity W/m/K
 const ROD_HEAT_LENGTH_MM:float=1.0
+# Fraction of projected plasma heat flux absorbed by a cold/hot wire tip.
+# Provisional reduced-order heat-transfer closure, NOT measured absorptivity.
+# The previous 1.3 multiplier overestimated interception at long gaps.
+const ROD_ARC_ABSORPTION:float=.55
 var rod_height:float=0.0
 var rod_x:float=0.0
 var rod_heat:float=0.0
@@ -340,13 +344,17 @@ func rod_arc_heating()->float:
  # Liquid contact is heated by the pool; a dry stub can still intercept
  # the arc. Do not make proximity to steel an artificial thermal switch.
  if clearance<=.12 and rod_wet_fraction()>Fine.LIQ:return 0.0
- # Reduced heat interception of the argon column by the finite rod tip.
- # It is an energy partition, not additional heat created by the rod.
- var radial=tip.x/2.0
- var axial=(clearance-arc_gap*.5)/maxf(arc_gap*.65,.5)
- var cross_section=wire_area()/maxf(PI*2.0*2.0,.001)
- var exposure=smoothstep(-.10,.12,clearance) if clearance>.12 else .65
- return maxf(0.0,arc_power(DT)*efficiency*cross_section*1.3*exp(-.5*(radial*radial+axial*axial))*exposure)
+ # Finite projected wire area intercepts a fraction of the arc flux.
+ # A tip outside the hot column, below the surface or above the
+ # electrode does not receive the full column power. Preserve the
+ # independent mechanical nozzle and all wire/energy accounting.
+ var radius_mm:float=2.0
+ var radial:float=tip.x/radius_mm
+ var axial:float=(clearance-arc_gap*.5)/maxf(arc_gap*.65,.5)
+ var cross_section:float=clampf(wire_area()/(PI*radius_mm*radius_mm),0.0,1.0)
+ var exposure:float=smoothstep(-.10,.12,clearance) if clearance>.12 else .65
+ var interception:float=cross_section*ROD_ARC_ABSORPTION*exp(-.5*(radial*radial+axial*axial))*exposure
+ return maxf(0.0,arc_power(DT)*efficiency*interception)
 func rod_detach_if_unstable():
  if rod_attached<=0.0 or rod_falling>0.0:return
  var r=rod_radius_mm(rod_attached)
@@ -895,6 +903,10 @@ func validate()->bool:
  var dry=get_script().new()
  dry.rod_height=-.1;dry.advance_wire(dry.wire_area()*.1)
  if dry.rod_state!="STUB" or dry.rod_arc_heating()<=0.0:return false
+ var intercepted:float=dry.rod_arc_heating()
+ var intercepted_bound:float=dry.arc_power(DT)*dry.efficiency*dry.wire_area()/(PI*4.0)*ROD_ARC_ABSORPTION
+ if intercepted>intercepted_bound+.00001:return false
+ print("WELD ROD INTERCEPTION PASS bounded arc power partition; watts=",intercepted," ceiling=",intercepted_bound)
  print("WELD DRY CONTACT PASS arc heat reaches stalled tip")
  # Independent pendant drop and ballistic test, with volume preserved.
  var drip=get_script().new()
@@ -940,7 +952,7 @@ func validate()->bool:
    var dd:float=long_run.deposited-prior_dep
    var capture_segment:float=dd/maxf(dc,.00001)
    min_capture=minf(min_capture,capture_segment)
-   print("WELD LONG FEED distance=",distance," segment capture=",capture_segment," reserve=",long_run.rod_supply_available()," state=",long_run.rod_state," tip=",long_run.wire_tip_mm()," wet=",long_run.rod_wet_fraction())
+   print("WELD LONG FEED distance=",distance," segment capture=",capture_segment," reserve=",long_run.rod_supply_available()," state=",long_run.rod_state," tip=",long_run.wire_tip_mm()," wet=",long_run.rod_wet_fraction()," gap=",long_run.arc_gap," clearance=",long_run.rod_clearance()," wire arc W=",long_run.rod_arc_power)
    prior_dep=long_run.deposited;prior_command=long_run.wire_commanded;mark+=25.0
  if long_run.torch_x<START+119.99 or min_capture<.65 or long_run.rod_remaining_mm()>=DEFAULT_SUPPLY_MM-ROD_STOCK_MM or absf(long_run.volume()-long_run.deposited)>.05:
   print("WELD LONG FEED FAIL capture=",min_capture," distance=",long_run.torch_x-START," remaining=",long_run.rod_remaining_mm());return false
