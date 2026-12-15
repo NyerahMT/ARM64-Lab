@@ -11,10 +11,22 @@ const SOURCE:String="""#version 450
 layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
 layout(set=0,binding=0,std430) readonly buffer InField { float u[]; };
 layout(set=0,binding=1,std430) writeonly buffer OutField { float v[]; };
-layout(push_constant,std430) uniform Params { uint n; uint direction; uint pad0; uint pad1; } p;
+layout(push_constant,std430) uniform Params { uint n; uint direction; uint method; uint pad1; } p;
 uint at(ivec3 a) {
  int n=int(p.n);ivec3 w=(a+ivec3(n))%n;
  return uint(w.x+n*(w.y+n*w.z));
+}
+float limited_slope(ivec3 a){
+ float f=u[at(a)];
+ float l=f-u[at(a-ivec3(1,0,0))];
+ float r=u[at(a+ivec3(1,0,0))]-f;
+ if(l*r<=0.0)return 0.0;
+ return sign(l)*min(min(2.0*abs(l),2.0*abs(r)),0.5*abs(l+r));
+}
+float graphics_flux(ivec3 a,float speed){
+ ivec3 b=a+ivec3(1,0,0);
+ if(speed>=0.0)return speed*(u[at(a)]+0.5*(1.0-speed)*limited_slope(a));
+ return speed*(u[at(b)]-0.5*(1.0+speed)*limited_slope(b));
 }
 void main(){
  ivec3 a=ivec3(gl_GlobalInvocationID.xyz);
@@ -23,8 +35,12 @@ void main(){
  if(p.direction==1u)speed=-speed;
  uint i=at(a);
  float f=u[i];
- v[i]=f+max(speed,0.0)*(u[at(a-ivec3(1,0,0))]-f)
-       +max(-speed,0.0)*(u[at(a+ivec3(1,0,0))]-f);
+ if(p.method==0u){
+  v[i]=f+max(speed,0.0)*(u[at(a-ivec3(1,0,0))]-f)
+        +max(-speed,0.0)*(u[at(a+ivec3(1,0,0))]-f);
+ }else{
+  v[i]=f+graphics_flux(a-ivec3(1,0,0),speed)-graphics_flux(a,speed);
+ }
 }
 """
 const VIEW_SOURCE:String="""#version 450
@@ -99,6 +115,7 @@ var active_gpu:bool=false
 var paused_demo:bool=false
 var parity:int=0
 var reversed:bool=false
+var sharp_transport:bool=true
 var clock:float=0.0
 var frame_mean:float=0.0
 var compute_mean:float=0.0
@@ -135,7 +152,13 @@ static func shape_stats(a:PackedFloat32Array)->Vector2:
   mass+=f;squared+=f*f
   if f>=.5:solid+=1
  return Vector2(squared/maxf(mass,1e-12),float(solid))
-static func cpu_flux_step(a:PackedFloat32Array,n:int,reverse:bool)->PackedFloat32Array:
+static func cpu_slope(a:PackedFloat32Array,n:int,x:int,y:int,z:int)->float:
+ var f:float=a[field_index(x,y,z,n)]
+ var left:float=f-a[field_index(x-1,y,z,n)]
+ var right:float=a[field_index(x+1,y,z,n)]-f
+ if left*right<=0.0:return 0.0
+ return signf(left)*minf(minf(2.0*absf(left),2.0*absf(right)),.5*absf(left+right))
+static func cpu_flux_step(a:PackedFloat32Array,n:int,reverse:bool,limited:bool=false)->PackedFloat32Array:
  # Independent oracle: each periodic shared face contributes opposite signs.
  var delta=PackedFloat64Array();delta.resize(a.size());delta.fill(0.0)
  for z in range(n):
@@ -145,6 +168,9 @@ static func cpu_flux_step(a:PackedFloat32Array,n:int,reverse:bool)->PackedFloat3
     var i:int=field_index(x,y,z,n)
     var j:int=field_index(x+1,y,z,n)
     var flux:float=speed*(a[i] if speed>=0.0 else a[j])
+    if limited:
+     if speed>=0.0:flux+=speed*.5*(1.0-speed)*cpu_slope(a,n,x,y,z)
+     else:flux-=speed*.5*(1.0+speed)*cpu_slope(a,n,x+1,y,z)
     delta[i]-=flux;delta[j]+=flux
  var b=PackedFloat32Array();b.resize(a.size())
  for i in range(a.size()):b[i]=a[i]+delta[i]
@@ -169,7 +195,15 @@ static func validate_cpu()->bool:
  var seed_field:PackedFloat32Array=initial_shape(n)
  var return_error:float=max_error(a,seed_field)
  if not is_finite(return_error) or return_error<.01:return false
- print("VOLUME LAB CPU PASS conservative bounded curved volume transport; shape diagnostics agree")
+ var improved:PackedFloat32Array=seed_field.duplicate()
+ for k in range(32):improved=cpu_flux_step(improved,n,k>=16,true)
+ var bounds:Vector3=volume_stats(improved)
+ if not is_finite(bounds.x) or absf(bounds.x-mass)/mass>1e-6 or bounds.y<-.000001 or bounds.z>1.000001:return false
+ var base_l1:float=0.0;var new_l1:float=0.0
+ for i in range(a.size()):
+  base_l1+=absf(a[i]-seed_field[i]);new_l1+=absf(improved[i]-seed_field[i])
+ if new_l1>=base_l1*.8:return false
+ print("VOLUME LAB CPU PASS conservative bounded curved volume transport; shape diagnostics agree; limited L1 improvement ",base_l1/new_l1)
  return true
 func fail_lab(reason:String):
  message="VOLUME LAB FAIL: "+reason
@@ -222,17 +256,25 @@ func _ready():
   if not b.is_valid():
    fail_lab("view uniform set");return
   view_sets.append(b)
- advance_volume(1)
- var output:PackedFloat32Array=rd.buffer_get_data(buffers[parity]).to_float32_array()
- fraction_error=max_error(output,cpu_flux_step(initial,N,false))
- if not is_finite(fraction_error) or fraction_error>.00001:
-  fail_lab("startup CPU comparison %.8f"%fraction_error);return
- print("VOLUME LAB GPU PASS one-step CPU agreement error=",fraction_error)
+ fraction_error=0.0
+ for limited in [false,true]:
+  sharp_transport=limited
+  parity=0
+  if rd.buffer_update(buffers[0],0,data.size(),data)!=OK:
+   fail_lab("startup field upload");return
+  advance_volume(1)
+  var output:PackedFloat32Array=rd.buffer_get_data(buffers[parity]).to_float32_array()
+  var error:float=max_error(output,cpu_flux_step(initial,N,false,limited))
+  if not is_finite(error) or error>.00001:
+   fail_lab("startup CPU comparison %.8f"%error);return
+  fraction_error=maxf(fraction_error,error)
+ print("VOLUME LAB GPU PASS both graphics transport modes; CPU agreement error=",fraction_error)
+ sharp_transport=true
  active_gpu=true
  reset_volume()
  set_process(active_gpu)
 func advance_volume(count:int):
- var constants:PackedByteArray=PackedInt32Array([N,int(reversed),0,0]).to_byte_array()
+ var constants:PackedByteArray=PackedInt32Array([N,int(reversed),int(sharp_transport),0]).to_byte_array()
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipelines[0])
  rd.compute_list_set_push_constant(list,constants,constants.size())
@@ -269,7 +311,7 @@ func reset_volume():
  compute_mean=0.0
  if rd.buffer_update(buffers[0],0,data.size(),data)!=OK:
   fail_lab("reset upload");return
- message="GPU transport PASS | curved volume | forward"
+ message="GPU transport PASS | %s | forward"%method_name()
  render_volume();queue_redraw()
 func toggle_detail():
  if not active_gpu:return
@@ -280,6 +322,12 @@ func rotate_view():
  if not active_gpu:return
  view_index=(view_index+1)%4
  render_volume();queue_redraw()
+func method_name()->String:
+ return "LIMITED" if sharp_transport else "DONOR"
+func toggle_transport():
+ if not active_gpu:return
+ sharp_transport=not sharp_transport
+ reset_volume()
 func round_trip_test():
  if not active_gpu:return
  reset_volume()
@@ -300,7 +348,7 @@ func round_trip_test():
  var error:float=l1/maxf(initial_volume,1.0)
  var maximum:float=max_error(a,original)
  var duration:float=float(Time.get_ticks_usec()-start)/1000.0
- message="ROUND TRIP | shape L1 %.4f | max %.4f | %.2f ms"%[error,maximum,duration]
+ message="ROUND TRIP %s | shape L1 %.4f | max %.4f | %.2f ms"%[method_name(),error,maximum,duration]
  print("VOLUME ROUND TRIP ",message," scalar volume err=",volume_error)
  render_volume();queue_redraw()
 func reverse_motion():
@@ -332,7 +380,7 @@ func _process(dt:float):
  if step_count%10==0:measure_volume()
  var ms:float=float(Time.get_ticks_usec()-start)/1000.0
  compute_mean=ms if compute_mean==0.0 else lerpf(compute_mean,ms,.12)
- if active_gpu:message="GPU transport PASS | step %d | %s"%[step_count,"reverse" if reversed else "forward"]
+ if active_gpu:message="GPU transport PASS | %s | step %d | %s"%[method_name(),step_count,"reverse" if reversed else "forward"]
  queue_redraw()
 func _draw():
  var font:Font=ThemeDB.fallback_font
