@@ -10,9 +10,17 @@ const WIRE_COS:float=13.6/sqrt(13.6*13.6+10.0*10.0)
 # Fixed initial mechanical alignment of actual end rim, not a moving target.
 const WIRE_GUIDE_X_MM:float=WIRE_ENTRY_MM+(WIRE_GUIDE_Y_MM-WIRE_DIAMETER_MM*.5*WIRE_COS)*WIRE_COS/Fine.WIRE_SIN-WIRE_DIAMETER_MM*.5*Fine.WIRE_SIN-.35
 const WIRE_NOMINAL_LENGTH:float=(WIRE_GUIDE_Y_MM-WIRE_DIAMETER_MM*.5*WIRE_COS)/Fine.WIRE_SIN
-# Game-model voltage/length calibration, not a measured machine curve.
+# Electrode-to-plate mechanical zero is independent of the AVC target.
 const ARC_NOMINAL_GAP:float=2.0
-const ARC_VOLTS_PER_MM:float=1.6 # provisional short-arc voltage calibration
+# Ebrahimi et al., J Phys D 54 (2021) 275303, equation 26.
+# doi:10.1088/1361-6463/abf808. Argon GTAW correlation, not machine calibration.
+const ARC_ELECTRODE_FALL:float=8.0
+const ARC_VOLTS_PER_AMP:float=.013
+const ARC_VOLTS_PER_MM:float=.75
+static func arc_voltage_at(amps:float,gap_mm:float)->float:
+ return ARC_ELECTRODE_FALL+ARC_VOLTS_PER_AMP*amps+ARC_VOLTS_PER_MM*gap_mm
+static func arc_length_at(amps:float,volts:float)->float:
+ return (volts-ARC_ELECTRODE_FALL-ARC_VOLTS_PER_AMP*amps)/ARC_VOLTS_PER_MM
 const AVC_FILTER_S:float=.10
 const AVC_DEADBAND_V:float=.08
 const AVC_MAX_RATE:float=2.0
@@ -79,7 +87,14 @@ func mean_current(dt:float)->float:
 func rms_current(dt:float)->float:
  var bg=minf(current,pulse_background)
  return sqrt(lerpf(bg*bg,current*current,pulse_fraction(dt)))
+# Exact mean I*V over the rectangular pulse at a locally fixed gap.
+# E[I*V] = (U0+E*L) E[I] + UI E[I^2], not E[I]*E[V].
+func arc_power(dt:float)->float:
+ var bg=minf(current,pulse_background)
+ var fraction=pulse_fraction(dt)
+ return (ARC_ELECTRODE_FALL+ARC_VOLTS_PER_MM*arc_gap)*lerpf(bg,current,fraction)+ARC_VOLTS_PER_AMP*lerpf(bg*bg,current*current,fraction)
 var voltage:float=12.0
+var avc_feedback:float=12.0
 var voltage_setpoint:float=12.0
 var preheat_seconds:float=PREHEAT
 var program_end:float=END
@@ -174,7 +189,7 @@ func reset():
   arr.fill(AMBIENT if a in ["temp","peak"] else 0.0)
   set(a,arr)
  operator_torch=Vector2.ZERO;operator_wire=Vector2.ZERO;avc_manual_override=false
- avc_offset=0.0;avc_velocity=0.0;arc_gap=ARC_NOMINAL_GAP;voltage=voltage_setpoint;torch_z=0.0;weave_phase=0.0
+ avc_offset=0.0;avc_velocity=0.0;arc_gap=ARC_NOMINAL_GAP;voltage=arc_voltage_at(current,arc_gap);avc_feedback=voltage;torch_z=0.0;weave_phase=0.0
  wire_length=WIRE_NOMINAL_LENGTH;wire_commanded=0.0;wire_blocked=0.0;wire_net_fed=0.0;wire_in_contact=false;wire_actual_feed=0.0;wire_motor_mm=0.0;wire_transfer_rate=0.0
  rod_heat=0.0;rod_temperature=AMBIENT;rod_force=0.0;rod_deflection=Vector2.ZERO;rod_tip_cached=rod_free_tip();rod_state="FREE"
  rod_attached=0.0;rod_falling=0.0;rod_spilled=0.0;rod_drops.clear();rod_drop_count=0;rod_arc_power=0.0
@@ -212,7 +227,9 @@ func begin_pass(length_mm:float)->bool:
  pass_origin=torch_x;pass_started=elapsed;pass_deposit_start=deposited
  program_end=minf(END,torch_x+maxf(.5,length_mm))
  cross_center=clampf(cross_center,-8.0,8.0);torch_z=cross_center;weave_phase=0.0
- pass_count+=1;stopped=false;heat_on=true;voltage=voltage_setpoint
+ pass_count+=1;stopped=false;heat_on=true
+ arc_gap=ARC_NOMINAL_GAP+avc_offset-surface.sample(torch_x,torch_z)
+ voltage=arc_voltage_at(actual_current(),arc_gap);avc_feedback=arc_voltage_at(current,arc_gap)
  resume_travel()
  return true
 func index(x:int,z:int)->int:return z*NX+x
@@ -229,14 +246,17 @@ func update_avc(dt:float):
   avc_velocity=0.0
   voltage=0.0
   return
- var raw=12.0+ARC_VOLTS_PER_MM*(arc_gap-ARC_NOMINAL_GAP)
- voltage=lerpf(voltage,raw,1.0-exp(-dt/AVC_FILTER_S))
- var error=voltage_setpoint-voltage
+ # A pulse-aware AVC uses peak-equivalent voltage, not raw background
+ # voltage. This avoids driving the height motor at the pulse frequency.
+ var peak_equivalent=arc_voltage_at(current,arc_gap)
+ avc_feedback=lerpf(avc_feedback,peak_equivalent,1.0-exp(-dt/AVC_FILTER_S))
+ var error=voltage_setpoint-avc_feedback
  var command=clampf(error*3.0,-AVC_MAX_RATE,AVC_MAX_RATE) if avc_enabled and not avc_manual_override and absf(error)>AVC_DEADBAND_V else 0.0
  if avc_manual_override:avc_velocity=0.0
  avc_velocity=move_toward(avc_velocity,command,AVC_ACCEL*dt)
  avc_offset=clampf(avc_offset+avc_velocity*dt,-3.0,8.0)
  arc_gap=ARC_NOMINAL_GAP+avc_offset-surface.sample(torch_x,torch_z)
+ voltage=arc_voltage_at(actual_current(),arc_gap)
  if arc_gap<.25:
   heat_on=false;stopped=true;avc_velocity=0.0;voltage=0.0
 func wire_tip_mm()->Vector2:
@@ -301,7 +321,7 @@ func rod_arc_heating()->float:
  var axial=(clearance-arc_gap*.5)/maxf(arc_gap*.65,.5)
  var cross_section=wire_area()/maxf(PI*2.0*2.0,.001)
  var exposure=smoothstep(-.10,.12,clearance) if clearance>.12 else .65
- return maxf(0.0,mean_current(DT)*voltage*efficiency*cross_section*1.3*exp(-.5*(radial*radial+axial*axial))*exposure)
+ return maxf(0.0,arc_power(DT)*efficiency*cross_section*1.3*exp(-.5*(radial*radial+axial*axial))*exposure)
 func rod_detach_if_unstable():
  if rod_attached<=0.0 or rod_falling>0.0:return
  var r=rod_radius_mm(rod_attached)
@@ -440,7 +460,7 @@ func advance():
  var lo=active_lo
  var hi=active_hi
  var a=DIFF*CAP/(DX*DX)
- var total_power=mean_current(DT)*voltage*efficiency if heat_on else 0.0
+ var total_power=arc_power(DT)*efficiency if heat_on else 0.0
  rod_arc_power=clampf(rod_arc_heating(),0.0,total_power)
  var power=total_power-rod_arc_power
  # Integrate the Gaussian over the finite grid to conserve input energy.
@@ -743,7 +763,7 @@ func validate()->bool:
  for n in range(4):servo.update_avc(DT)
  if servo.avc_offset<=0.0 or servo.avc_offset>.06:return false
  for n in range(120):servo.update_avc(DT)
- if absf(servo.arc_gap-ARC_NOMINAL_GAP)>.20:return false
+ if absf(servo.arc_gap-arc_length_at(servo.current,servo.voltage_setpoint))>.20:return false
  servo.avc_enabled=false;servo.avc_velocity=0.0
  var height_before:float=servo.avc_offset
  for n in range(60):servo.update_avc(DT)
@@ -761,6 +781,20 @@ func validate()->bool:
  pulse.pulse_enabled=false
  if pulse.mean_current(DT)!=200.0 or pulse.actual_current()!=200.0:return false
  print("WELD PULSE PASS integrated mean and RMS current, short nominal arc and continuous mode")
+ if absf(arc_length_at(200.0,12.0)-1.8666666667)>.0001 or absf(arc_voltage_at(200.0,2.0)-12.1)>.0001:return false
+ var tracked=get_script().new()
+ tracked.current=200.0;tracked.pulse_background=80.0;tracked.pulse_hz=2.0;tracked.pulse_duty=.40;tracked.pulse_enabled=true
+ tracked.voltage_setpoint=arc_voltage_at(200.0,ARC_NOMINAL_GAP);tracked.avc_feedback=tracked.voltage_setpoint
+ var joules:float=0.0
+ var v_lo:float=100.0;var v_hi:float=0.0
+ for k in range(60):
+  tracked.elapsed=float(k+1)*DT;tracked.update_avc(DT)
+  joules+=tracked.arc_power(DT)*DT
+  v_lo=minf(v_lo,tracked.voltage);v_hi=maxf(v_hi,tracked.voltage)
+ if absf(tracked.avc_offset)>.00001 or absf(v_hi-v_lo-1.56)>.0001:return false
+ var expected=.4*200.0*arc_voltage_at(200.0,2.0)+.6*80.0*arc_voltage_at(80.0,2.0)
+ if absf(joules-expected)>.001:return false
+ print("WELD ARC MODEL PASS published voltage-gap correlation, pulse compensated AVC, correlated I*V energy; gap=",tracked.arc_gap," voltage swing=",v_hi-v_lo," joules=",joules)
  var oscillation=get_script().new()
  oscillation.weave_enabled=true
  for n in range(160):oscillation.advance()
@@ -870,6 +904,7 @@ func validate()->bool:
  if multi.deposited<=first_volume or multi.rod_remaining_mm()>=first_stock or absf(multi.volume()-multi.deposited)>.05:return false
  print("WELD MULTIPASS PASS retained first pass ",first_volume," mm3; total ",multi.deposited," mm3; fresh preheat, offset, stock and mass preserved")
  var sticks=get_script().new()
+ sticks.voltage_setpoint=arc_voltage_at(sticks.current,ARC_NOMINAL_GAP)
  sticks.heat_on=true;sticks.avc_enabled=true
  sticks.set_operator_axes(Vector2(.6,.8),Vector2(-.8,.6))
  if not sticks.apply_operator_axes(.5):return false

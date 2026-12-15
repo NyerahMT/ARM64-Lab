@@ -791,6 +791,7 @@ func tick(dt:float):
   program_meters[k].text=("PGM %.3f  OVR %+.3f" if k in ["width","osc_speed"] else "PGM %.1f  OVR %+.1f")%[base_value,override_value]
  live_status.text=stage+"\n"+("ARC ON" if s.heat_on else "ARC OFF")+"  /  "+("AVC OVERRIDE" if s.avc_manual_override else ("AVC AUTO" if s.avc_enabled else "AVC OFF"))
  live_status.text+="\nGAP %.3f in"%(s.arc_gap/25.4)
+ if s.pulse_enabled and s.heat_on:live_status.text+="\nAVC REF %.1f V"%s.avc_feedback
  live_status.add_theme_color_override("font_color",Color("#ef9a94") if emergency else (Color("#a5d7b1") if s.heat_on else Color("#d2d6d3")))
  home_button.disabled=s.heat_on;edit_button.disabled=s.heat_on;setup_button.disabled=s.heat_on;weld_button.disabled=s.heat_on
  avc_button.text="AVC: MANUAL Y" if s.avc_manual_override else ("AVC: "+("ON" if s.avc_enabled else "OFF"))
