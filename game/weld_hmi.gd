@@ -579,6 +579,7 @@ func open_override(channel:String):
 func build_review():
  review=page();background(review)
  var h=header(review,"WELD REVIEW")
+ key(h,"GPU TEST",func():run_gpu_probe())
  key(h,"HOME",func():go_home())
  var v=stack(region(review,.16,.16,.68,.70))
  txt(v,"LAST SIMULATION RESULT",24,Color("#c8cbca"))
@@ -588,6 +589,12 @@ func build_review():
  key(v,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),44)
  key(v,"NEXT PASS",func():arm_program(),Color("#44484a"),44)
 
+func run_gpu_probe():
+ if test_mode or lab.solver.heat_on:return
+ # Explicit diagnostic only: synchronous GPU readback is not production physics.
+ var result:String=preload("res://weld_gpu_probe.gd").run()
+ review_text.text=result
+ event_log(result.get_slice("\n",0))
 func show_page(next:String):
  mode=next
  home.visible=next=="HOME";setup.visible=next=="SETUP";live.visible=next=="LIVE";review.visible=next=="REVIEW"
