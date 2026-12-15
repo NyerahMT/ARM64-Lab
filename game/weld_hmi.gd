@@ -49,6 +49,7 @@ var live_channel:String=""
 var mode:String="HOME"
 var stage:String="READY"
 var live:Control
+var live_gpu_panel:PanelContainer
 var home:Control
 var workpiece_label:Label
 var pipe_dialog:ConfirmationDialog
@@ -527,6 +528,7 @@ func build_live():
  txt(r,"EVENT LOG",13,Color("#c8cbca"))
  key(r,"RESET VIEW",func():lab.reset_camera(),Color("#44484a"),26)
  key(r,"SOUND",func():lab.audio_muted=not lab.audio_muted,Color("#44484a"),26)
+ key(r,"GPU PREVIEW",func():toggle_live_gpu_preview(),Color("#44484a"),26)
  key(r,"REVIEW",func():show_review(),Color("#44484a"),26)
  log_view=txt(bottom,"",11,Color("#b9c9d7"))
  live_details=region(live,.46,.195,.35,.32)
@@ -694,7 +696,33 @@ func run_endurance_check():
  review_text.text=result
  endurance_running=false
  event_log(result.get_slice("\n",0))
+func close_live_gpu_preview():
+ if not is_instance_valid(live_gpu_panel):return
+ live_gpu_panel.hide()
+ live_gpu_panel.process_mode=Node.PROCESS_MODE_DISABLED
+ live_gpu_panel.queue_free()
+ live_gpu_panel=null
+
+func toggle_live_gpu_preview():
+ if test_mode or mode!="LIVE":return
+ if is_instance_valid(live_gpu_panel):
+  close_live_gpu_preview();event_log("Independent GPU graphics preview off");return
+ live_gpu_panel=region(live,.145,.195,.28,.36)
+ var content:VBoxContainer=stack(live_gpu_panel)
+ txt(content,"EXPERIMENTAL SURFACE / GRAPHICS ONLY",10,Color("#c8cbca"))
+ var demo=preload("res://weld_ripple_demo.gd").new()
+ demo.compact_preview=true
+ demo.size_flags_vertical=Control.SIZE_EXPAND_FILL
+ demo.clip_contents=true
+ content.add_child(demo)
+ var controls:HBoxContainer=row(content)
+ key(controls,"CLEAR",func():demo.clear_surface(),Color("#44484a"),20)
+ key(controls,"RIPPLE",func():demo.new_ripple(),Color("#44484a"),20)
+ key(controls,"CLOSE",func():close_live_gpu_preview(),Color("#44484a"),20)
+ event_log("Independent GPU graphics preview on; game solver unchanged")
+
 func show_page(next:String):
+ if next!="LIVE":close_live_gpu_preview()
  mode=next
  home.visible=next=="HOME";setup.visible=next=="SETUP";live.visible=next=="LIVE";review.visible=next=="REVIEW"
 
