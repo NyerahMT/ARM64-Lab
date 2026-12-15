@@ -46,6 +46,11 @@ var touch_cooldown:float=0.0
 var touches:int=0
 var last_touch:Vector2i=Vector2i(-1,-1)
 var marker_time:float=0.0
+var draw_indices=PackedInt32Array()
+var draw_points=PackedVector2Array()
+var draw_colors=PackedColorArray()
+var projected_grid=PackedVector2Array()
+var draw_mean:float=0.0
 static func at_xy(x:int,y:int)->int:
  return 2*(posmod(x,N)+N*posmod(y,N))
 static func mode_value(x:int,y:int)->float:
@@ -112,7 +117,16 @@ static func validate_cpu()->bool:
  if drift>.00001 or peak>2.0 or peak<.01:return false
  print("RIPPLE CPU PASS discrete periodic wave mode error=",err," touch fixture drift=",drift," peak=",peak)
  return true
+func prepare_draw_arrays():
+ var quads:int=(N-1)*(N-1)
+ draw_indices.resize(quads*6);draw_points.resize(quads*4);draw_colors.resize(quads*4)
+ projected_grid.resize(N*N)
+ for q in range(quads):
+  var v:int=q*4;var i:int=q*6
+  draw_indices[i]=v;draw_indices[i+1]=v+1;draw_indices[i+2]=v+2
+  draw_indices[i+3]=v;draw_indices[i+4]=v+2;draw_indices[i+5]=v+3
 func _ready():
+ prepare_draw_arrays()
  mouse_filter=Control.MOUSE_FILTER_STOP
  set_process(false)
  if RenderingServer.get_rendering_device()==null:
@@ -270,25 +284,36 @@ func _draw():
  draw_string(font,Vector2(10,18),message,HORIZONTAL_ALIGNMENT_LEFT,-1,15,Color("#e1e8ea"))
  if not ready_gpu or field.size()!=2*N*N:return
  var s:float=minf(size.x/(2.0*N+4.0),size.y/(N*.9+12.0))
+ var started:int=Time.get_ticks_usec()
  var low:Color=Color("#183b55");var high:Color=Color("#8ed9e6")
- # Back-to-front surface quads, shaded from the local height gradient.
+ var light:Vector3=Vector3(-.5,.8,-.3).normalized()
+ for y in range(N):
+  for x in range(N):projected_grid[x+N*y]=projected(x,y,s)
+ # Preserve original quad order and flat shading, submit one indexed batch.
+ var q:int=0
  for y in range(N-1):
   for x in range(N-1):
    var h:float=field[at_xy(x,y)]
    var gx:float=field[at_xy(x+1,y)]-h
    var gy:float=field[at_xy(x,y+1)]-h
    var normal:Vector3=Vector3(-gx*4.5,1.0,-gy*4.5).normalized()
-   var lit:float=clampf(.45+.55*normal.dot(Vector3(-.5,.8,-.3).normalized())+h*.16,0.0,1.0)
+   var lit:float=clampf(.45+.55*normal.dot(light)+h*.16,0.0,1.0)
    var color:Color=low.lerp(high,lit)
-   var points=PackedVector2Array([projected(x,y,s),projected(x+1,y,s),projected(x+1,y+1,s),projected(x,y+1,s)])
-   draw_colored_polygon(points,color)
+   var v:int=q*4;var i:int=x+N*y
+   draw_points[v]=projected_grid[i];draw_points[v+1]=projected_grid[i+1]
+   draw_points[v+2]=projected_grid[i+N+1];draw_points[v+3]=projected_grid[i+N]
+   for k in range(4):draw_colors[v+k]=color
+   q+=1
+ RenderingServer.canvas_item_add_triangle_array(get_canvas_item(),draw_indices,draw_points,draw_colors)
+ var cost:float=float(Time.get_ticks_usec()-started)/1000.0
+ draw_mean=cost if draw_mean==0.0 else lerpf(draw_mean,cost,.12)
  if marker_time>0.0:
   var point:Vector2=projected(last_touch.x,last_touch.y,s)
   draw_arc(point,maxf(5.0,s*1.5),0.0,TAU,32,Color(0.8,0.95,1.0,marker_time*4.0),1.5,true)
  var fps:float=1.0/maxf(frame_mean,.001)
- var info:String="GPU + readback %.2f ms | display %.1f FPS | mode error %.8f"%[cost_mean,fps,startup_error]
+ var info:String="GPU %.2f ms | draw prep %.2f ms | display %.1f FPS | cap %d"%[cost_mean,draw_mean,fps,Engine.max_fps]
  draw_string(font,Vector2(10,size.y-22),info,HORIZONTAL_ALIGNMENT_LEFT,-1,15,Color("#e1e8ea"))
- draw_string(font,Vector2(10,size.y-4),"Tap or drag across the surface | interactive graphics wave preview",HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#a7b6be"))
+ draw_string(font,Vector2(10,size.y-4),"Tap or drag | interactive graphics wave preview | mode error %.8f"%startup_error,HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#a7b6be"))
 func _exit_tree():
  if rd==null:return
  for rid in sets:
