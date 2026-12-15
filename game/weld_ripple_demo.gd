@@ -41,6 +41,11 @@ var max_height:float=0.0
 var steps_taken:int=0
 var ripple_index:int=0
 var startup_error:float=INF
+var pending_touch:Vector2=Vector2(-1,-1)
+var touch_cooldown:float=0.0
+var touches:int=0
+var last_touch:Vector2i=Vector2i(-1,-1)
+var marker_time:float=0.0
 static func at_xy(x:int,y:int)->int:
  return 2*(posmod(x,N)+N*posmod(y,N))
 static func mode_value(x:int,y:int)->float:
@@ -76,15 +81,39 @@ static func mode_error(a:PackedFloat32Array,count:int)->float:
    if not is_finite(a[i]) or not is_finite(a[i+1]):return INF
    err=maxf(err,maxf(absf(a[i]-expected.x*m),absf(a[i+1]-expected.y*m)))
  return err
+static func add_graphics_impulse(a:PackedFloat32Array,center:Vector2i)->PackedFloat32Array:
+ var weights=PackedFloat32Array();weights.resize(N*N)
+ var sum:float=0.0
+ for y in range(N):
+  for x in range(N):
+   var dx:int=absi(x-center.x);var dy:int=absi(y-center.y)
+   dx=mini(dx,N-dx);dy=mini(dy,N-dy)
+   var w:float=exp(-float(dx*dx+dy*dy)/5.0)
+   weights[x+N*y]=w;sum+=w
+ var average:float=sum/float(N*N)
+ var b:PackedFloat32Array=a.duplicate()
+ for i in range(N*N):b[2*i+1]+=.16*(weights[i]-average)
+ return b
 static func validate_cpu()->bool:
  var a:PackedFloat32Array=analytic_mode_initial()
  for k in range(CHECK_STEPS):a=cpu_step(a)
  var err:float=mode_error(a,CHECK_STEPS)
  if not is_finite(err) or err>.00001:return false
- print("RIPPLE CPU PASS discrete periodic wave mode error=",err)
+ var interactive=PackedFloat32Array();interactive.resize(2*N*N);interactive.fill(0.0)
+ var drift:float=0.0;var peak:float=0.0
+ for k in range(120):
+  if k%5==0:interactive=add_graphics_impulse(interactive,Vector2i((k*3)%N,(k*7)%N))
+  interactive=cpu_step(interactive)
+  var mean:float=0.0
+  for i in range(N*N):
+   if not is_finite(interactive[2*i]) or not is_finite(interactive[2*i+1]):return false
+   mean+=interactive[2*i];peak=maxf(peak,absf(interactive[2*i]))
+  drift=maxf(drift,absf(mean/float(N*N)))
+ if drift>.00001 or peak>2.0 or peak<.01:return false
+ print("RIPPLE CPU PASS discrete periodic wave mode error=",err," touch fixture drift=",drift," peak=",peak)
  return true
 func _ready():
- mouse_filter=Control.MOUSE_FILTER_IGNORE
+ mouse_filter=Control.MOUSE_FILTER_STOP
  set_process(false)
  if RenderingServer.get_rendering_device()==null:
   message="RIPPLE UNAVAILABLE: no RenderingDevice";queue_redraw();return
@@ -150,6 +179,7 @@ func upload_field(a:PackedFloat32Array):
   fail_demo("buffer update");return
  field=a
  steps_taken=0;elapsed_clock=0.0;cost_mean=0.0
+ pending_touch=Vector2(-1,-1);touches=0;marker_time=0.0;touch_cooldown=0.0
  measure_field();queue_redraw()
 func clear_surface():
  if not ready_gpu:return
@@ -183,19 +213,53 @@ func measure_field():
  mean_height=sum/float(N*N);max_height=peak
  if absf(mean_height)>.001:
   fail_demo("mean-height drift");return
- message="GPU mode PASS | 32 x 32 | steps %d | mean h %.7f | peak %.3f"%[steps_taken,mean_height,max_height]
+ message="GPU mode PASS | 32 x 32 | steps %d | touches %d | mean h %.7f | peak %.3f"%[steps_taken,touches,mean_height,max_height]
+func _gui_input(event:InputEvent):
+ if not ready_gpu:return
+ if event is InputEventScreenTouch:
+  if event.pressed:pending_touch=event.position
+  accept_event()
+ elif event is InputEventScreenDrag:
+  pending_touch=event.position;accept_event()
+ elif event is InputEventMouseButton:
+  if event.button_index==MOUSE_BUTTON_LEFT and event.pressed:pending_touch=event.position
+  accept_event()
+ elif event is InputEventMouseMotion:
+  if event.button_mask & MOUSE_BUTTON_MASK_LEFT:pending_touch=event.position
+  accept_event()
+func apply_touch()->bool:
+ if pending_touch.x<0.0 or pending_touch.y<0.0 or touch_cooldown>0.0:return true
+ var point:Vector2=pending_touch
+ pending_touch=Vector2(-1,-1)
+ var scale:float=minf(size.x/(2.0*N+4.0),size.y/(N*.9+12.0))
+ if scale<=0.0:return true
+ var closest:Vector2i=Vector2i.ZERO;var distance:float=INF
+ for y in range(N):
+  for x in range(N):
+   var d:float=point.distance_squared_to(projected(x,y,scale))
+   if d<distance:distance=d;closest=Vector2i(x,y)
+ if distance>scale*scale*6.25:return true
+ field=add_graphics_impulse(field,closest)
+ var data:PackedByteArray=field.to_byte_array()
+ if rd.buffer_update(buffers[parity],0,data.size(),data)!=OK:
+  fail_demo("touch upload");return false
+ touches+=1;last_touch=closest;marker_time=.25;touch_cooldown=.083
+ return true
 func _process(dt:float):
  if not ready_gpu:return
  frame_mean=dt if frame_mean==0.0 else lerpf(frame_mean,dt,.08)
+ touch_cooldown=maxf(0.0,touch_cooldown-dt);marker_time=maxf(0.0,marker_time-dt)
  elapsed_clock+=dt
- # Two dimensionless updates per 30 Hz visual refresh. Bounded workload.
- if elapsed_clock<1.0/30.0:return
- elapsed_clock=fmod(elapsed_clock,1.0/30.0)
+ # Preserve 60 numerical updates/sec at either display mode, cap catch-up.
+ if elapsed_clock<1.0/60.0:return
+ var count:int=clampi(int(elapsed_clock*60.0),1,2)
+ elapsed_clock=fmod(elapsed_clock,1.0/60.0)
  var start:int=Time.get_ticks_usec()
- dispatch_steps(2)
+ if not apply_touch():return
+ dispatch_steps(count)
  var ms:float=float(Time.get_ticks_usec()-start)/1000.0
  cost_mean=ms if cost_mean==0.0 else lerpf(cost_mean,ms,.12)
- steps_taken+=2
+ steps_taken+=count
  measure_field()
  queue_redraw()
 func projected(x:int,y:int,s:float)->Vector2:
@@ -218,10 +282,13 @@ func _draw():
    var color:Color=low.lerp(high,lit)
    var points=PackedVector2Array([projected(x,y,s),projected(x+1,y,s),projected(x+1,y+1,s),projected(x,y+1,s)])
    draw_colored_polygon(points,color)
+ if marker_time>0.0:
+  var point:Vector2=projected(last_touch.x,last_touch.y,s)
+  draw_arc(point,maxf(5.0,s*1.5),0.0,TAU,32,Color(0.8,0.95,1.0,marker_time*4.0),1.5,true)
  var fps:float=1.0/maxf(frame_mean,.001)
  var info:String="GPU + readback %.2f ms | display %.1f FPS | mode error %.8f"%[cost_mean,fps,startup_error]
  draw_string(font,Vector2(10,size.y-22),info,HORIZONTAL_ALIGNMENT_LEFT,-1,15,Color("#e1e8ea"))
- draw_string(font,Vector2(10,size.y-4),"Dimensionless graphics wave preview - not coupled CFD",HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#a7b6be"))
+ draw_string(font,Vector2(10,size.y-4),"Tap or drag across the surface | interactive graphics wave preview",HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#a7b6be"))
 func _exit_tree():
  if rd==null:return
  for rid in sets:
