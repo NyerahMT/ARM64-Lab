@@ -61,16 +61,24 @@ var surface=Fine.new()
 var pipe_cells:int=0
 var pipe_wall_mm:float=3.175
 var pipe_length_mm:float=101.6
+var pipe_bevel_deg:float=37.5
+var pipe_land_mm:float=.762
+var pipe_hot:PackedByteArray
+var pipe_active_columns:int=0
 func pipe_mode()->bool:return pipe_cells>0
 func circumference()->float:return float(pipe_cells)*DX
 func pipe_radius()->float:return circumference()/TAU
 func pipe_rpm()->float:return travel*60.0/maxf(circumference(),.001)
 func start_coordinate()->float:return 0.0 if pipe_mode() else START
-func configure_pipe(enabled:bool,diameter_in:float=2.0,wall_in:float=.125,length_in:float=4.0):
+func configure_pipe(enabled:bool,diameter_in:float=2.0,wall_in:float=.125,length_in:float=4.0,bevel_deg:float=37.5,land_in:float=.030):
  pipe_cells=clampi(roundi(diameter_in*25.4*PI/DX),80,NX-1) if enabled else 0
  pipe_wall_mm=clampf(wall_in*25.4,1.0,maxf(1.0,pipe_radius()*.45)) if enabled else 3.175
  pipe_length_mm=clampf(length_in*25.4,WIDTH+4.0,152.4)
+ pipe_bevel_deg=clampf(bevel_deg,0.0,55.0)
+ pipe_land_mm=clampf(land_in*25.4,.254,pipe_wall_mm)
  surface.period_x=pipe_cells*Fine.REFINE
+ surface.groove_depth=pipe_wall_mm-pipe_land_mm if enabled and pipe_bevel_deg>0.0 else 0.0
+ surface.groove_tan=tan(deg_to_rad(maxf(pipe_bevel_deg,1.0)))
  reset();heat_on=false;stopped=true
 func periodic_delta(x:float)->float:
  return fposmod(x+circumference()*.5,circumference())-circumference()*.5 if pipe_mode() else x
@@ -212,6 +220,7 @@ func _init():
  reset()
 func reset():
  surface.reset();freeze_revision+=1
+ pipe_hot.resize(NX);pipe_hot.fill(0);pipe_active_columns=0
  render_pixels.resize(N*4);render_pixels.fill(0.0);render_dirty=Rect2i(0,0,NX,NZ)
  for a in ["enthalpy","temp","liquid","peak","freeze_rate","freeze_time"]:
   var arr=PackedFloat32Array();arr.resize(N)
@@ -493,6 +502,20 @@ func advance():
  while active_hi>target_hi and column_cold(active_hi):active_hi-=1
  var lo=0 if pipe_mode() else active_lo
  var hi=pipe_cells-1 if pipe_mode() else active_hi
+ # Process the warm ring wake and its immediate conduction halo.
+ # Dormant cells retain all enthalpy, phase and peak-temperature data.
+ var columns=PackedInt32Array()
+ var left_columns=PackedInt32Array()
+ var right_columns=PackedInt32Array()
+ if pipe_mode():
+  for x in range(pipe_cells):
+   var left=x-1 if x>0 else pipe_cells-1
+   var right=x+1 if x+1<pipe_cells else 0
+   if absf(periodic_delta(float(x)*DX-torch_x))<=11.05 or pipe_hot[x]>0 or pipe_hot[left]>0 or pipe_hot[right]>0:
+    columns.append(x);left_columns.append(left);right_columns.append(right)
+  pipe_hot.fill(0);pipe_active_columns=columns.size()
+ else:
+  for x in range(lo,hi+1):columns.append(x);left_columns.append(x-1);right_columns.append(x+1)
  var a=DIFF*CAP/(DX*DX)
  var total_power=arc_power(DT)*efficiency if heat_on else 0.0
  rod_arc_power=clampf(rod_arc_heating(),0.0,total_power)
@@ -524,10 +547,12 @@ func advance():
  # Explicit finite-difference heat conduction on the previous temperature field.
  for z in range(1,NZ-1):
   var row_power=power_density*gz[z]
-  for x in range(lo,hi+1):
-   var i=z*NX+x
+  var row=z*NX
+  for c in range(columns.size()):
+   var x=columns[c]
+   var i=row+x
    var t=temp[i]
-   var lap=temp[index(x-1,z)]+temp[index(x+1,z)]+temp[i-NX]+temp[i+NX]-4.0*t
+   var lap=temp[row+left_columns[c]]+temp[row+right_columns[c]]+temp[i-NX]+temp[i+NX]-4.0*t
    var input=row_power*gx[x]
    enthalpy[i]=maxf(0.0,enthalpy[i]+DT*(a*lap+input-LOSS*CAP*(t-AMBIENT)))
  render_dirty=render_dirty.merge(Rect2i(lo,1,hi-lo+1,NZ-2)) if render_dirty.has_area() else Rect2i(lo,1,hi-lo+1,NZ-2)
@@ -536,11 +561,12 @@ func advance():
  var max_z=-1
  var fine_min_x=NX;var fine_max_x=-1;var fine_min_z=NZ;var fine_max_z=-1
  for z in range(1,NZ-1):
-  for x in range(lo,hi+1):
-   var i=index(x,z)
+  for x in columns:
+   var i=z*NX+x
    var old_t=temp[i]
    var old_phase=liquid[i]
    var t=kelvin(enthalpy[i]);temp[i]=t;peak[i]=maxf(peak[i],t)
+   if pipe_mode() and t>AMBIENT+.1:pipe_hot[x]=1
    liquid[i]=phase(enthalpy[i])
    if old_phase>=Fine.LIQ and liquid[i]<Fine.LIQ:
     freeze_rate[i]=maxf(0.0,(old_t-t)/DT)
@@ -683,12 +709,17 @@ func image()->Image:
  return result
 func validate_pipe()->bool:
  var p=get_script().new()
- p.configure_pipe(true,2.0,.125,4.0)
+ p.configure_pipe(true,2.0,.125,4.0,37.5,.030)
+ if absf(p.surface.sample(0,0)+(.125-.030)*25.4)>.001 or absf(p.surface.sample(0,8.0))>.001 or absf(p.volume())>.001:return false
+ if absf(p.surface.groove_at(p.surface.groove_depth*p.surface.groove_tan))>.001:return false
+ print("WELD BEVEL PASS physical V preparation, root land and zero initial filler volume")
  if absf(p.circumference()-PI*50.8)>DX*.51 or p.index(-1,17)!=p.index(p.pipe_cells-1,17):return false
  p.heat_on=true;p.stopped=false;p.travel_hold=true;p.avc_enabled=false;p.filler=false
- p.current=160.0;p.voltage_setpoint=arc_voltage_at(160.0,2.0)
+ p.current=160.0;p.avc_offset=-p.surface.groove_depth;p.voltage_setpoint=arc_voltage_at(160.0,2.0)
  for k in range(100):p.advance()
  if p.temp[p.index(1,17)]<1000.0 or absf(p.temp[p.index(1,17)]-p.temp[p.index(-1,17)])>1.0:return false
+ if p.pipe_active_columns>=p.pipe_cells:return false
+ print("WELD PIPE ACTIVE PASS ",p.pipe_active_columns," / ",p.pipe_cells," thermal columns")
  if absf(p.surface.sample(-.2,0)-p.surface.sample(p.circumference()-.2,0))>.00001:return false
  p.heat_on=false;p.stopped=true
  p.position_pass(p.circumference()-.5,0.0)
