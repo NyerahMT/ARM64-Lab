@@ -50,6 +50,7 @@ var mode:String="HOME"
 var stage:String="READY"
 var live:Control
 var live_gpu_panel:PanelContainer
+var performance_label:Label
 var home:Control
 var workpiece_label:Label
 var pipe_dialog:ConfirmationDialog
@@ -529,8 +530,11 @@ func build_live():
  key(r,"RESET VIEW",func():lab.reset_camera(),Color("#44484a"),26)
  key(r,"SOUND",func():lab.audio_muted=not lab.audio_muted,Color("#44484a"),26)
  key(r,"GPU PREVIEW",func():toggle_live_gpu_preview(),Color("#44484a"),26)
+ key(r,"PERF",func():toggle_perf(),Color("#44484a"),26)
  key(r,"REVIEW",func():show_review(),Color("#44484a"),26)
  log_view=txt(bottom,"",11,Color("#b9c9d7"))
+ performance_label=txt(bottom,"",11,Color("#b9c9d7"))
+ performance_label.hide()
  live_details=region(live,.46,.195,.35,.32)
  var detail=stack(live_details)
  var dh=row(detail)
@@ -696,6 +700,13 @@ func run_endurance_check():
  review_text.text=result
  endurance_running=false
  event_log(result.get_slice("\n",0))
+func toggle_perf():
+ if test_mode:return
+ lab.reset_perf(not lab.perf_enabled)
+ performance_label.visible=lab.perf_enabled
+ log_view.visible=not lab.perf_enabled
+ performance_label.text=lab.perf_report
+
 func close_live_gpu_preview():
  if not is_instance_valid(live_gpu_panel):return
  live_gpu_panel.hide()
@@ -722,7 +733,9 @@ func toggle_live_gpu_preview():
  event_log("Independent GPU graphics preview on; game solver unchanged")
 
 func show_page(next:String):
- if next!="LIVE":close_live_gpu_preview()
+ if next!="LIVE":
+  close_live_gpu_preview()
+  if not test_mode and lab.perf_enabled:toggle_perf()
  mode=next
  home.visible=next=="HOME";setup.visible=next=="SETUP";live.visible=next=="LIVE";review.visible=next=="REVIEW"
 
@@ -939,6 +952,7 @@ func show_review():
 
 func tick(dt:float):
  if mode!="LIVE":return
+ if not test_mode and lab.perf_enabled:performance_label.text=lab.perf_report
  var s=lab.solver
  if stage=="PREHEAT" and s.pass_time()>=s.preheat_seconds and s.heat_on:stage="WELD";event_log("Preheat complete / travel enabled")
  if stage in ["WELD","PREHEAT","HOLD"] and not s.heat_on:stage="COOLING";halt();event_log("Arc ended / cooling")
