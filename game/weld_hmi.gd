@@ -55,6 +55,8 @@ var pipe_dialog:ConfirmationDialog
 var pipe_diameter:SpinBox
 var pipe_wall:SpinBox
 var pipe_length:SpinBox
+var pipe_bevel:SpinBox
+var pipe_land:SpinBox
 var setup:Control
 var review:Control
 var editor:Dictionary={}
@@ -288,7 +290,7 @@ func build_home():
  key(r,"SETUP / JOG",func():enter_manual(),Color("#44484a"),42)
  key(r,"LAST RESULT",func():show_review(),Color("#44484a"),42)
  r=row(v)
- key(r,"NEW PLATE",func():select_workpiece(false),Color("#44484a"),34)
+ key(r,"NEW WORKPIECE",func():select_workpiece(false),Color("#44484a"),34)
  key(r,"NEW ROTATING PIPE",func():open_pipe_setup(),Color("#44484a"),34)
  workpiece_label=txt(v,"304L stainless  /  Plate  /  .035 in filler",15)
  txt(v,"Program setup, live control and review use the same physical simulation.",14,Color("#a5b6c6"))
@@ -304,13 +306,16 @@ func open_pipe_setup():
   var r=row(v);txt(r,"Outside diameter (in)");pipe_diameter=number(r,.86,2.13,.01,2.0)
   r=row(v);txt(r,"Wall thickness (in)");pipe_wall=number(r,.04,.25,.005,.125)
   r=row(v);txt(r,"Pipe length (in)");pipe_length=number(r,1.4,6.0,.1,4.0)
+  r=row(v);txt(r,"Bevel per side (deg)");pipe_bevel=number(r,0.0,55.0,.5,37.5)
+  r=row(v);txt(r,"Root land (in)");pipe_land=number(r,.01,.125,.005,.030)
+  txt(v,"Closed root / 0.000 in gap",12)
   pipe_dialog.confirmed.connect(func():select_workpiece(true))
- pipe_dialog.popup_centered(Vector2i(420,220))
+ pipe_dialog.popup_centered(Vector2i(480,320))
 
 func select_workpiece(enabled:bool):
  if emergency or lab.solver.heat_on:return
  if test_mode:lab.solver.configure_pipe(enabled)
- else:lab.configure_workpiece(enabled,pipe_diameter.value if enabled else 2.0,pipe_wall.value if enabled else .125,pipe_length.value if enabled else 4.0)
+ else:lab.configure_workpiece(enabled,pipe_diameter.value if enabled else 2.0,pipe_wall.value if enabled else .125,pipe_length.value if enabled else 4.0,pipe_bevel.value if enabled else 37.5,pipe_land.value if enabled else .030)
  halt();apply_program();lab.paused=true;lab.accum=0.0;lab.state_dirty=true;stage="READY"
  workpiece_label.text=("304L pipe / %.3f in OD / %.3f in wall"%[2.0*lab.solver.pipe_radius()/25.4,lab.solver.pipe_wall_mm/25.4]) if enabled else "304L stainless / Plate / .035 in filler"
  event_log("New workpiece / prior passes cleared")
@@ -484,7 +489,7 @@ func build_live():
  txt(left,"SEQUENCE / STATUS",11,Color("#c8cbca"))
  live_status=txt(left,"READY",13);live_status.autowrap_mode=TextServer.AUTOWRAP_WORD_SMART
  key(left,"RETURN TRAVEL",func():return_start(),Color("#44484a"),24)
- key(left,"NEW PLATE",func():request_new_plate(),Color("#44484a"),24)
+ key(left,"NEW WORKPIECE",func():request_new_plate(),Color("#44484a"),24)
  var pendant=stack(region(live,.82,.195,.18,.70))
  txt(pendant,"POSITION CONTROL",12,Color("#c8cbca"))
  var sticks=row(pendant)
@@ -802,7 +807,7 @@ func tick(dt:float):
  if meter_clock<.15:return
  var meter_dt=meter_clock
  meter_clock=0.0
- machine_state.text=stage+"  |  P"+str(s.pass_count)+"  |  "+active_program+("  |  FILLER EMPTY" if stock_alarm else "")
+ machine_state.text=stage+"  |  P"+str(s.pass_count)+"  |  "+("Pipe 1G" if s.pipe_mode() else active_program)+("  |  FILLER EMPTY" if stock_alarm else "")
  meters["current"].text="%.0f"%(s.actual_current() if s.heat_on else 0.0)
  meters["voltage"].text="%.1f"%(s.voltage if s.heat_on else 0.0)
  meters["travel"].text="%.1f"%(s.speed_ipm() if s.heat_on and not s.travel_hold and s.pass_time()>s.preheat_seconds else 0.0)
