@@ -299,7 +299,8 @@ func open_pipe_setup():
   pipe_dialog=ConfirmationDialog.new();add_child(pipe_dialog)
   pipe_dialog.title="Rotating pipe / 1G"
   pipe_dialog.dialog_text="New workpiece clears previous deposits."
-  var v=stack(pipe_dialog)
+  var v=VBoxContainer.new();pipe_dialog.add_child(v)
+  v.add_theme_constant_override("separation",8)
   var r=row(v);txt(r,"Outside diameter (in)");pipe_diameter=number(r,.86,2.13,.01,2.0)
   r=row(v);txt(r,"Wall thickness (in)");pipe_wall=number(r,.04,.25,.005,.125)
   r=row(v);txt(r,"Pipe length (in)");pipe_length=number(r,1.4,6.0,.1,4.0)
