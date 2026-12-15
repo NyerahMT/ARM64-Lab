@@ -62,7 +62,7 @@ static func uniform(rd:RenderingDevice,binding:int,buffer:RID)->RDUniform:
  u.binding=binding;u.add_id(buffer)
  return u
 static func run_grid(rd:RenderingDevice,shader:RID,pipeline:RID,n:int,phase_mode:bool=false,steps:int=STEPS)->Dictionary:
- var seed:PackedFloat32Array=Phase.seed(n) if phase_mode else initial(n)
+ var seed:PackedFloat32Array=Phase.phase_fixture_initial(n) if phase_mode else initial(n)
  var data:PackedByteArray=seed.to_byte_array()
  var a:RID=rd.storage_buffer_create(data.size(),data)
  var b:RID=rd.storage_buffer_create(data.size(),data)

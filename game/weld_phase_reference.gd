@@ -13,7 +13,7 @@ static func theta(h:float)->float:
  return h-1.0
 static func liquid_fraction(h:float)->float:
  return clampf(h-1.0,0.0,1.0)
-static func seed(n:int)->PackedFloat32Array:
+static func phase_fixture_initial(n:int)->PackedFloat32Array:
  var a=PackedFloat32Array();a.resize(n*n*n);a.fill(0.0)
  var c:int=n>>1
  a[c+n*(c+n*c)]=12.0
@@ -40,7 +40,7 @@ static func cpu_step(a:PackedFloat32Array,n:int)->PackedFloat32Array:
  for i in range(a.size()):b[i]=a[i]+d[i]
  return b
 static func cpu_run(n:int,steps:int)->PackedFloat32Array:
- var a:PackedFloat32Array=seed(n)
+ var a:PackedFloat32Array=phase_fixture_initial(n)
  for k in range(steps):a=cpu_step(a,n)
  return a
 static func max_difference(a:PackedFloat32Array,b:PackedFloat32Array)->float:
