@@ -113,13 +113,14 @@ var orbit_yaw:float=0.0
 var orbit_pitch:float=0.0
 var camera_zoom:float=1.0
 var camera_pan=Vector3.ZERO
+const THERMAL_RADIANCE_GAIN:float=4.5
 var baseline_exposure:float=.70
 var state_dirty:bool=true
 func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
  if smoke:
-  if solver.validate() and validate_plate_lod() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
+  if solver.validate() and validate_plate_lod() and validate_thermal_radiance() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
   else:push_error("WELD LAB FAIL numerical regression");get_tree().quit(1)
   return
  lighting();architecture();light_lab();build_bench();build_plate();build_torch()
@@ -204,7 +205,23 @@ func add_weld_asset(slug:String,p:Vector3,height:float,angle:float):
  print("WELD MODEL PASS ",slug," ",bounds.size*factor)
 # Precompute the same nine-sample Planck/CIE integration once. A single
 # linear texture lookup replaces nine exponentials per rendered fragment.
+func validate_thermal_radiance()->bool:
+ var im=make_thermal_image()
+ var prev:float=0.0
+ for k in range(256):
+  var red:float=im.get_pixel(k,0).r
+  if not is_finite(red) or red<prev-.0001:return false
+  prev=red
+ var at_liquidus:Color=im.get_pixel(roundi((1723.0-293.0)/2500.0*255.0),0)
+ var at_hot:Color=im.get_pixel(roundi((2300.0-293.0)/2500.0*255.0),0)
+ if at_liquidus.r*THERMAL_RADIANCE_GAIN<.08 or at_hot.r*THERMAL_RADIANCE_GAIN<2.0:return false
+ if at_hot.r<=at_hot.g or at_hot.g<=at_hot.b or im.get_pixel(0,0).r>.00001:return false
+ print("WELD RADIANCE PASS monotonic spectral lookup, dark ambient and visible hot metal; liquidus red=",at_liquidus.r*THERMAL_RADIANCE_GAIN," hot red=",at_hot.r*THERMAL_RADIANCE_GAIN)
+ return true
+
 func make_thermal_lut()->ImageTexture:
+ return ImageTexture.create_from_image(make_thermal_image())
+func make_thermal_image()->Image:
  var wavelengths=[400.0,440.0,480.0,520.0,560.0,600.0,640.0,680.0,720.0]
  var cie=[Vector3(.01431,.000396,.06785),Vector3(.34828,.023,1.74706),Vector3(.09564,.13902,.81295),Vector3(.06327,.710,.07825),Vector3(.5945,.995,.0039),Vector3(1.0622,.631,.0008),Vector3(.4479,.175,.00002),Vector3(.04677,.017,0),Vector3(.002899,.001047,0)]
  var im=Image.create_empty(256,1,false,Image.FORMAT_RGBAF)
@@ -220,7 +237,7 @@ func make_thermal_lut()->ImageTexture:
   var rgb=Vector3(3.2406*xyz.x-1.5372*xyz.y-.4986*xyz.z,-.9689*xyz.x+1.8758*xyz.y+.0415*xyz.z,.0557*xyz.x-.2040*xyz.y+1.0570*xyz.z)
   im.set_pixel(i,0,Color(maxf(rgb.x,0.0),maxf(rgb.y,0.0),maxf(rgb.z,0.0),1.0))
  im.convert(Image.FORMAT_RGBAH)
- return ImageTexture.create_from_image(im)
+ return im
 func build_plate():
  var steel=paint(Color("#666c70"),.38,.72)
  var width=.3048;var depth=.2032;var thickness=.0254
@@ -254,6 +271,7 @@ func build_plate():
  var thermal_texture=make_thermal_lut()
  rod_lut=thermal_texture.get_image()
  surface_mat.set_shader_parameter("thermal_lut",thermal_texture)
+ surface_mat.set_shader_parameter("thermal_radiance_gain",THERMAL_RADIANCE_GAIN)
  surface_mat.set_shader_parameter("fine_grid_size",Vector2(Solver.Fine.NX,Solver.Fine.NZ))
  for item in ["color","roughness","normal"]:
   var tex_=load("res://assets/generated/weld/steel_"+item+".jpg") as Texture2D
@@ -602,7 +620,7 @@ func update_visuals(upload:bool=true):
  if rod_lut!=null:
   var bin=clampi(roundi((solver.rod_temperature-293.0)/2500.0*255.0),0,255)
   rod_hot_material.emission=rod_lut.get_pixel(bin,0)
-  rod_hot_material.emission_energy_multiplier=.30
+  rod_hot_material.emission_energy_multiplier=THERMAL_RADIANCE_GAIN
  rod_ball.visible=solver.rod_attached>.00001
  if rod_ball.visible:
   var r:float=solver.rod_radius_mm(solver.rod_attached)*.001
@@ -627,9 +645,17 @@ func update_visuals(upload:bool=true):
  arc.visible=solver.heat_on and tip.y-foot.y>.0003
  arc_light.visible=arc.visible
  arc_shell.position=(foot+tip)*.5
- arc_shell.scale=Vector3(.0048,gap,.0048)
+ # Physical display extent follows current and the measured gap.
+ # Nominal radiance/width relationship, not a resolved plasma simulation.
+ var arc_intensity:float=clampf(solver.current/160.0,.25,1.65)
+ var arc_width:float=clampf(.0072*sqrt(arc_intensity)+.25*(gap-.004),.0045,.010)
+ arc_shell.scale=Vector3(arc_width,gap,arc_width)
+ arc_light.position=(foot+tip)*.5
+ arc_light.light_energy=.018*arc_intensity
  plasma_mat.set_shader_parameter("phase_time",solver.elapsed)
- plasma_mat.set_shader_parameter("strength",1.65)
+ plasma_mat.set_shader_parameter("strength",3.6*arc_intensity)
+ plasma_mat.set_shader_parameter("core_width",clampf(.95+.15*(arc_intensity-1.0),.85,1.10))
+ surface_mat.set_shader_parameter("arc_radiance",arc_intensity)
  surface_mat.set_shader_parameter("wire_a",torch.to_global(wire_tip))
  surface_mat.set_shader_parameter("wire_b",torch.to_global(raised_base))
  surface_mat.set_shader_parameter("wire_radius_m",solver.wire_diameter*.0005)

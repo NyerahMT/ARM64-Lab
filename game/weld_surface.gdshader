@@ -10,6 +10,8 @@ uniform vec2 grid_size = vec2(201.0,35.0);
 uniform vec2 physical_size = vec2(0.17,0.0289);
 uniform bool thermal_view=false;
 uniform bool eco_mode=false;
+uniform float thermal_radiance_gain=4.5;
+uniform float arc_radiance=1.0;
 varying vec3 eco_shape;
 uniform sampler2D steel_color : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D steel_roughness : filter_linear_mipmap, repeat_enable;
@@ -172,7 +174,13 @@ void fragment(){
  vec4 state=state_read(clamp(field_uv,vec2(0.0),vec2(1.0)));
  // Avoid additional reads on the untouched plate. The branch is below
  // any visible oxidation threshold, so it cannot create a color seam.
- if(thermal_view || state.a>.015){state=smooth_state(field_uv);}
+ if(thermal_view || state.a>.015){
+  vec4 filtered=smooth_state(field_uv);
+  // Thermal emission is strongly nonlinear in temperature. Do not
+  // erase the hot center by averaging temperature across cold cells.
+  filtered.g=mix(state.g,filtered.g,.30);
+  state=filtered;
+ }
  float t=state.g*2500.0+293.0;
  float peak=state.a*2500.0+293.0;
  float liquid=state.b;
@@ -186,25 +194,27 @@ void fragment(){
  float melted=smoothstep(1450.0,1760.0,peak);
  float bead=max(smoothstep(.008,.08,abs(h)),melted*.30);
  float melt=smoothstep(.07,.86,liquid);
- float tint=smoothstep(530.0,1150.0,peak)*(1.0-melted)*(1.0-melt);
- // Use mipmapped physical surface texture, not subpixel sine patterns.
+ // Peak-temperature proxy for oxide hue, not a calibrated oxide film.
+ // Limit heavy tint to the HAZ; a shielded bead keeps its metallic finish.
+ float tint=smoothstep(510.0,700.0,peak)*(1.0-smoothstep(1170.0,1600.0,peak))*(1.0-melt);
  vec2 material_uv=plate_pos/.13;
  vec3 source=texture(steel_color,material_uv).rgb;
- vec3 steel=mix(vec3(.25,.27,.29),source,.68);
- vec3 straw=vec3(.38,.26,.105);
- vec3 violet=vec3(.19,.12,.24);
- vec3 blue=vec3(.11,.18,.29);
- vec3 oxide=mix(mix(straw,violet,smoothstep(650.0,835.0,peak)),blue,smoothstep(850.0,1080.0,peak));
- // Nominal dark neutral stainless conductor; surface finish is not measured.
- vec3 frozen=vec3(.29,.30,.31);
- // Nominal neutral conductor reflectance, pending measured n,k of liquid 304L.
- vec3 wet=vec3(.40,.41,.42);
- ALBEDO=mix(mix(steel,oxide,tint*.20),frozen,bead);
+ vec3 steel=mix(vec3(.23,.24,.25),source,.46);
+ vec3 straw=vec3(.36,.24,.095);
+ vec3 violet=vec3(.19,.105,.21);
+ vec3 blue=vec3(.075,.13,.23);
+ vec3 oxide=mix(mix(straw,violet,smoothstep(650.0,800.0,peak)),blue,smoothstep(810.0,1020.0,peak));
+ // Darker, nearly neutral stainless conductor with subtle warm response.
+ // These are finish approximations, not measured optical n,k.
+ vec3 frozen=vec3(.205,.216,.221);
+ vec3 wet=vec3(.28,.29,.30);
+ vec3 base=mix(steel,oxide,tint*.50);
+ ALBEDO=mix(base,frozen,bead);
  ALBEDO=mix(ALBEDO,wet,melt);
- METALLIC=mix(.95,1.0,melt);
- // A single clean weld finish. No per-cell cooling-rate roughness patches.
- float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.34,.68),.39,bead);
- ROUGHNESS=mix(solid_rough,.16,melt);
+ METALLIC=mix(.92,1.0,melt);
+ // Preserve computed relief and ripples; no grain or artificial bead pattern.
+ float solid_rough=mix(clamp(texture(steel_roughness,material_uv).r,.42,.72),.47,bead);
+ ROUGHNESS=mix(solid_rough,.12,melt);
  SPECULAR=.5;
  // Analytic height-field normals are continuous across mesh triangles
  // and stitched LOD boundaries. Plate texture stays off the deposited metal.
@@ -214,15 +224,24 @@ void fragment(){
  if(!thermal_view){
   vec3 world_normal=normalize(vec3(-reconstructed.y,1.0,-reconstructed.z));
   NORMAL=normalize((VIEW_MATRIX*vec4(world_normal,0.0)).xyz);
-  NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.15*(1.0-melt)*(1.0-bead));
+  NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.085*(1.0-melt)*(1.0-bead));
   if(peak>800.0 || abs(h)>.001){
    AO=contact_occlusion(field_uv,reconstructed);
-   AO_LIGHT_AFFECT=.45;
+   AO_LIGHT_AFFECT=.60;
   }
  }
- // Restrained thermal radiance; no opaque brown/orange liquid paint.
- // Grey-body approximation: emissivity and scene exposure are not yet calibrated.
- EMISSION=texture(thermal_lut,vec2((clamp(state.g,0.0,1.0)*255.0+.5)/256.0,.5)).rgb*.30*.32;
+ // Planck/CIE spectral shape, with a single scene radiance scale.
+ // 4.5 = nominal emissivity .30 * exposure calibration 15.
+ // This is a visual exposure choice; no temperature or liquid state is changed.
+ EMISSION=texture(thermal_lut,vec2((clamp(state.g,0.0,1.0)*255.0+.5)/256.0,.5)).rgb*thermal_radiance_gain;
+ if(arc_active && !thermal_view){
+  vec3 world=(INV_VIEW_MATRIX*vec4(VERTEX,1.0)).xyz;
+  vec3 mid_arc=mix(arc_a,arc_b,.45);
+  float r2=dot(world-mid_arc,world-mid_arc);
+  // Low-cost localized reflected arc fill; falls off outside the pool.
+  float irradiance=arc_radiance*.0000018/max(r2,.0000018);
+  EMISSION+=ALBEDO*vec3(.56,.70,1.0)*irradiance*.30;
+ }
  if(melt>.01 && !thermal_view){
   vec3 o=(INV_VIEW_MATRIX*vec4(VERTEX,1.0)).xyz;
   vec3 ray=normalize((INV_VIEW_MATRIX*vec4(reflect(-normalize(VIEW),normalize(NORMAL)),0.0)).xyz);
@@ -234,7 +253,7 @@ void fragment(){
   float fresnel=.56+.44*pow(1.0-clamp(dot(normalize(NORMAL),normalize(VIEW)),0.0,1.0),5.0);
   float occlusion=max(w,e);
   ALBEDO*=1.0-.24*occlusion*melt*fresnel;
-  EMISSION+=vec3(.65,.78,1.0)*a*melt*fresnel*.18*(1.0-occlusion*.7);
+  EMISSION+=vec3(.65,.78,1.0)*a*melt*fresnel*.95*arc_radiance*(1.0-occlusion*.7);
  }
  if(thermal_view){
   ALBEDO=mix(vec3(.015,.04,.13),mix(vec3(.98,.16,.02),vec3(1.0,1.0,.65),smoothstep(1450.0,2100.0,t)),smoothstep(293.0,1500.0,t));
