@@ -630,6 +630,7 @@ func run_volume_lab():
  key(header_row,"PAUSE / PLAY",func():demo.toggle_pause())
  key(header_row,"DETAIL",func():demo.toggle_detail())
  key(header_row,"ROTATE",func():demo.rotate_view())
+ key(header_row,"ROUND TRIP",func():demo.round_trip_test())
  key(header_row,"BACK",func():
   overlay.queue_free()
   endurance_running=false

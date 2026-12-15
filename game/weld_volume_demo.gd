@@ -166,6 +166,9 @@ static func validate_cpu()->bool:
  if not is_finite(s.x) or absf(s.x-mass)/mass>1e-6 or s.y<0.0 or s.z>1.000001:return false
  var after:Vector2=shape_stats(a)
  if after.x>=original.x or after.x<0.0 or after.y<0.0:return false
+ var seed_field:PackedFloat32Array=initial_shape(n)
+ var return_error:float=max_error(a,seed_field)
+ if not is_finite(return_error) or return_error<.01:return false
  print("VOLUME LAB CPU PASS conservative bounded curved volume transport; shape diagnostics agree")
  return true
 func fail_lab(reason:String):
@@ -276,6 +279,29 @@ func toggle_detail():
 func rotate_view():
  if not active_gpu:return
  view_index=(view_index+1)%4
+ render_volume();queue_redraw()
+func round_trip_test():
+ if not active_gpu:return
+ reset_volume()
+ if not active_gpu:return
+ paused_demo=true
+ var original:PackedFloat32Array=initial_shape(N)
+ var start:int=Time.get_ticks_usec()
+ advance_volume(60)
+ reversed=true
+ advance_volume(60)
+ reversed=false
+ step_count=120
+ measure_volume()
+ if not active_gpu:return
+ var a:PackedFloat32Array=rd.buffer_get_data(buffers[parity]).to_float32_array()
+ var l1:float=0.0
+ for i in range(a.size()):l1+=absf(a[i]-original[i])
+ var error:float=l1/maxf(initial_volume,1.0)
+ var maximum:float=max_error(a,original)
+ var duration:float=float(Time.get_ticks_usec()-start)/1000.0
+ message="ROUND TRIP | shape L1 %.4f | max %.4f | %.2f ms"%[error,maximum,duration]
+ print("VOLUME ROUND TRIP ",message," scalar volume err=",volume_error)
  render_volume();queue_redraw()
 func reverse_motion():
  if not active_gpu:return

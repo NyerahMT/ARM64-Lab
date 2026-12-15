@@ -1,0 +1,5 @@
+# Reversible graphics transport diagnostic
+
+The existing prescribed dimensionless periodic shear is applied for 60 steps, then reversed for 60. The reference is the original sampled scalar field, since the continuous prescribed displacement cancels. The test intentionally exposes diffusion in the current donor-cell method; it does not certify a general interface solver or physical fluid model.
+
+Independent JavaScript float32 CPU reproduction (32 cubed) measured relative scalar volume error 3.011e-10, normalized L1 shape error 0.440337, maximum cell-fraction error 0.561596, and final concentration ratio 0.651261. Device verification pending. The diagnostic pauses and renders the final shape; RESET returns to the starting state. CPU preflight now also checks that the coarse round-trip fixture actually exhibits nonzero shape error. No change to production welding, transport scheme, material settings, or physical modeling.
