@@ -46,6 +46,8 @@ var touch_cooldown:float=0.0
 var touches:int=0
 var last_touch:Vector2i=Vector2i(-1,-1)
 var marker_time:float=0.0
+var compact_preview:bool=false
+var preview_draw_clock:float=0.0
 var draw_indices=PackedInt32Array()
 var draw_points=PackedVector2Array()
 var draw_colors=PackedColorArray()
@@ -275,13 +277,20 @@ func _process(dt:float):
  cost_mean=ms if cost_mean==0.0 else lerpf(cost_mean,ms,.12)
  steps_taken+=count
  measure_field()
- queue_redraw()
+ # Only the inset drawing is throttled; the wave update clock is unchanged.
+ preview_draw_clock+=dt
+ if not compact_preview or preview_draw_clock>=1.0/30.0:
+  preview_draw_clock=0.0;queue_redraw()
 func projected(x:int,y:int,s:float)->Vector2:
  var h:float=field[at_xy(x,y)]
  return Vector2(size.x*.5+(x-y)*s,size.y*.45+(x+y-(N-1))*s*.38-h*s*4.5)
 func _draw():
  var font:Font=ThemeDB.fallback_font
- draw_string(font,Vector2(10,18),message,HORIZONTAL_ALIGNMENT_LEFT,-1,15,Color("#e1e8ea"))
+ if compact_preview:
+  var status:String="GPU graphics PASS | steps %d"%steps_taken if ready_gpu else message
+  draw_string(font,Vector2(4,12),status,HORIZONTAL_ALIGNMENT_LEFT,size.x-8,11,Color("#e1e8ea"))
+ else:
+  draw_string(font,Vector2(10,18),message,HORIZONTAL_ALIGNMENT_LEFT,-1,15,Color("#e1e8ea"))
  if not ready_gpu or field.size()!=2*N*N:return
  var s:float=minf(size.x/(2.0*N+4.0),size.y/(N*.9+12.0))
  var started:int=Time.get_ticks_usec()
@@ -312,8 +321,13 @@ func _draw():
   draw_arc(point,maxf(5.0,s*1.5),0.0,TAU,32,Color(0.8,0.95,1.0,marker_time*4.0),1.5,true)
  var fps:float=1.0/maxf(frame_mean,.001)
  var info:String="GPU %.2f ms | draw prep %.2f ms | display %.1f FPS | cap %d"%[cost_mean,draw_mean,fps,Engine.max_fps]
- draw_string(font,Vector2(10,size.y-22),info,HORIZONTAL_ALIGNMENT_LEFT,-1,15,Color("#e1e8ea"))
- draw_string(font,Vector2(10,size.y-4),"Tap or drag | interactive graphics wave preview | mode error %.8f"%startup_error,HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#a7b6be"))
+ if compact_preview:
+  draw_string(font,Vector2(4,size.y-26),"%.1f FPS | cap %d | touches %d"%[fps,Engine.max_fps,touches],HORIZONTAL_ALIGNMENT_LEFT,size.x-8,11,Color("#e1e8ea"))
+  draw_string(font,Vector2(4,size.y-14),"Compute %.2f | draw %.2f ms"%[cost_mean,draw_mean],HORIZONTAL_ALIGNMENT_LEFT,size.x-8,11,Color("#e1e8ea"))
+  draw_string(font,Vector2(4,size.y-2),"Independent graphics preview",HORIZONTAL_ALIGNMENT_LEFT,size.x-8,10,Color("#a7b6be"))
+ else:
+  draw_string(font,Vector2(10,size.y-22),info,HORIZONTAL_ALIGNMENT_LEFT,-1,15,Color("#e1e8ea"))
+  draw_string(font,Vector2(10,size.y-4),"Tap or drag | interactive graphics wave preview | mode error %.8f"%startup_error,HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#a7b6be"))
 func _exit_tree():
  if rd==null:return
  for rid in sets:
