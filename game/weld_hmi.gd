@@ -596,6 +596,7 @@ func build_review():
  key(advanced,"MULTIGRID",func():run_multigrid_check(),Color("#44484a"),36)
  key(advanced,"SURFACE TEST",func():run_surface_check(),Color("#44484a"),36)
  key(advanced,"RIPPLE DEMO",func():run_ripple_demo(),Color("#44484a"),36)
+ key(h,"VOLUME LAB",func():run_volume_lab())
  key(v,"INSPECT PLATE",func():show_page("LIVE"),Color("#44484a"),44)
  key(v,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),44)
  key(v,"NEXT PASS",func():arm_program(),Color("#44484a"),44)
@@ -613,6 +614,25 @@ func run_cubic_check():
  var result:String=preload("res://weld_flow3d_check.gd").run(true)
  review_text.text=result if not result.is_empty() else "CUBIC FAIL: diagnostic returned no report; inspect engine log"
  event_log(review_text.text.get_slice("\n",0))
+func run_volume_lab():
+ if test_mode or lab.solver.heat_on or endurance_running:return
+ endurance_running=true
+ lab.paused=true
+ review.hide()
+ var overlay:Control=page()
+ background(overlay)
+ var demo=preload("res://weld_volume_demo.gd").new()
+ overlay.add_child(demo)
+ demo.anchor_left=.035;demo.anchor_top=.13;demo.anchor_right=.965;demo.anchor_bottom=.96
+ var header_row=header(overlay,"GPU VOLUME LAB")
+ key(header_row,"RESET",func():demo.reset_volume())
+ key(header_row,"REVERSE",func():demo.reverse_motion())
+ key(header_row,"PAUSE / PLAY",func():demo.toggle_pause())
+ key(header_row,"BACK",func():
+  overlay.queue_free()
+  endurance_running=false
+  review.show()
+ )
 func run_ripple_demo():
  if test_mode or lab.solver.heat_on or endurance_running:return
  endurance_running=true
