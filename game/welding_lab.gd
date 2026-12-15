@@ -50,6 +50,9 @@ var foot_current:float=0.0
 var height_uploaded:int=-1
 var plate_body:Node3D
 var pipe_root:Node3D
+var fixture_lift:float=0.0
+var travel_fixture:Array[Node3D]=[]
+func work_origin()->Vector3:return ORIGIN+Vector3.UP*fixture_lift
 var pipe_previous:float=0.0
 var pipe_current:float=0.0
 var plate_tiles:Array[MeshInstance3D]=[]
@@ -124,7 +127,7 @@ func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
  if smoke:
-  if solver.validate() and solver.validate_pipe() and validate_plate_lod() and validate_thermal_radiance() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
+  if solver.validate() and solver.validate_pipe() and validate_pipe_mesh() and validate_plate_lod() and validate_thermal_radiance() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
   else:push_error("WELD LAB FAIL numerical regression");get_tree().quit(1)
   return
  lighting();architecture();light_lab();build_bench();build_plate();build_torch()
@@ -187,12 +190,12 @@ func build_bench():
  add_weld_asset("steel-stock-rack",Vector3(.05,0,-2.89),1.90,0)
  add_weld_asset("auto-darkening-welding-helmet",Vector3(-.62,.96,-1.68),.30,20)
  # Machined guideway and rail, joined to the moving carriage.
- box_part("Travel beam",ORIGIN+Vector3(0,.17,-.24),Vector3(.65,.055,.06),frame)
+ travel_fixture.append(box_part("Travel beam",ORIGIN+Vector3(0,.17,-.24),Vector3(.65,.055,.06),frame))
  for y in [.153,.187]:
-  box_part("Precision guide rail",ORIGIN+Vector3(0,y,-.202),Vector3(.62,.010,.016),steel)
+  travel_fixture.append(box_part("Precision guide rail",ORIGIN+Vector3(0,y,-.202),Vector3(.62,.010,.016),steel))
  for x in [-.29,-.145,0.0,.145,.29]:
-  box_part("Rail fastener pad",ORIGIN+Vector3(x,.187,-.194),Vector3(.012,.012,.004),frame)
- for x in [-.31,.31]:box_part("Rail support",ORIGIN+Vector3(x,.071,-.24),Vector3(.05,.19,.05),frame)
+  travel_fixture.append(box_part("Rail fastener pad",ORIGIN+Vector3(x,.187,-.194),Vector3(.012,.012,.004),frame))
+ for x in [-.31,.31]:travel_fixture.append(box_part("Rail support",ORIGIN+Vector3(x,.071,-.24),Vector3(.05,.19,.05),frame))
 func add_weld_asset(slug:String,p:Vector3,height:float,angle:float):
  var resource="res://assets/generated/weld/"+slug+".glb"
  if not ResourceLoader.exists(resource):error_count+=1;push_error("WELD LAB FAIL missing "+slug);return
@@ -285,20 +288,26 @@ func build_plate():
  print("WELD OPTICAL SURFACE stitched LOD; normal .10625 mm, macro .053125 mm, physical ",Solver.Fine.DX," mm")
 # Cylindrical outer wall uses the same displacement/thermal textures.
 # Its axial ends and bore are actual hollow geometry, not a solid cylinder.
-func configure_workpiece(enabled:bool,diameter:float,wall:float,length:float):
- solver.configure_pipe(enabled,diameter,wall,length)
+func configure_workpiece(enabled:bool,diameter:float,wall:float,length:float,bevel:float=37.5,land:float=.030):
+ solver.configure_pipe(enabled,diameter,wall,length,bevel,land)
  if not is_instance_valid(surface_mat):return
  if is_instance_valid(pipe_root):pipe_root.queue_free();pipe_root=null
  plate_body.visible=not enabled
  for tile in plate_tiles:tile.visible=not enabled
  surface_mat.set_shader_parameter("pipe_mode",enabled)
+ var next_lift:float=maxf(0.0,2.0*solver.pipe_radius()*.001+.012-(PLATE_Y-.960)) if enabled else 0.0
+ for part in travel_fixture:part.position.y+=next_lift-fixture_lift
+ fixture_lift=next_lift
+ if is_instance_valid(inspection_light):
+  inspection_light.position=work_origin()+Vector3(-.09,.075,.16)
+  inspection_light.look_at(work_origin(),Vector3.UP)
  if enabled:
-  pipe_root=Node3D.new();add_child(pipe_root);pipe_root.position=ORIGIN
+  pipe_root=Node3D.new();add_child(pipe_root);pipe_root.position=work_origin()
   var r:float=solver.pipe_radius()*.001
   var half:float=solver.pipe_length_mm*.0005
   var inner:float=r-solver.pipe_wall_mm*.001
-  var zs=plate_z_samples(half*2.0,2)
-  var mesh=plate_tile_mesh(solver.circumference()*.001,solver.pipe_cells*4,zs)
+  var zs=pipe_z_samples(half,solver.surface.groove_depth*solver.surface.groove_tan*.001)
+  var mesh=plate_tile_mesh(solver.circumference()*.001,solver.pipe_cells*2,zs)
   # Convert centered parametric x into arc distance before shader bending.
   var arrays=mesh.surface_get_arrays(0)
   var vs:PackedVector3Array=arrays[Mesh.ARRAY_VERTEX]
@@ -310,13 +319,45 @@ func configure_workpiece(enabled:bool,diameter:float,wall:float,length:float):
   var bore=MeshInstance3D.new()
   bore.mesh=turned_mesh([Vector2(r,-half),Vector2(inner,-half),Vector2(inner,half),Vector2(r,half)],128)
   bore.rotation.x=PI*.5;bore.position.y=-r
-  bore.material_override=paint(Color("#666c70"),.45,.9);pipe_root.add_child(bore)
+  var bore_material=paint(Color("#666c70"),.45,.9)
+  bore_material.cull_mode=BaseMaterial3D.CULL_DISABLED
+  bore.material_override=bore_material;pipe_root.add_child(bore)
+  # V-positioner rollers under both ends.
+  for side in [-1.0,1.0]:
+   var support_z:float=side*half*.72
+   for x in [-r*.65,r*.65]:
+    var roller=cylinder(pipe_root,Vector3(x,-r-r*.76-.006,support_z),.008,.008,.016,paint(Color("#41494e"),.43,.85))
+    roller.rotation.x=PI*.5
+   var support=MeshInstance3D.new();var support_mesh=BoxMesh.new();support_mesh.size=Vector3(r*2.3,.012,.026);support.mesh=support_mesh
+   pipe_root.add_child(support);support.position=Vector3(0,.966-work_origin().y,support_z);support.material_override=paint(Color("#384141"),.65,.35)
   surface_mat.set_shader_parameter("pipe_radius",r)
   surface_mat.set_shader_parameter("pipe_cells",float(solver.pipe_cells))
+  surface_mat.set_shader_parameter("groove_depth_mm",solver.surface.groove_depth)
+  surface_mat.set_shader_parameter("groove_tan",solver.surface.groove_tan)
+  print("WELD PIPE MESH vertices=",vs.size()," bottom clearance mm=",(work_origin().y-2.0*r-.960)*1000.0)
   surface_mat.set_shader_parameter("pipe_travel",0.0)
  snapshot_time=-1.0;state_dirty=true;reset_camera()
  print("WELD WORKPIECE ", "ROTATING PIPE" if enabled else "PLATE")
 
+func pipe_z_samples(half:float,shoulder:float)->PackedFloat32Array:
+ var values:Array[float]=[-half,half,0.0]
+ for k in range(-34,35):
+  if abs(k)<=18 or k%2==0:values.append(float(k)*.000425)
+ if shoulder>.00001 and shoulder<half:values.append(-shoulder);values.append(shoulder)
+ values.sort()
+ var zs=PackedFloat32Array()
+ for z in values:
+  if zs.is_empty() or absf(z-zs[-1])>.000001:zs.append(z)
+ return zs
+func validate_pipe_mesh()->bool:
+ var zs=pipe_z_samples(.05,.002)
+ if zs[0]>-.04999 or zs[-1]<.04999 or zs.size()>72:return false
+ var m=plate_tile_mesh(.16,376,zs)
+ var a=m.surface_get_arrays(0)
+ var v:PackedVector3Array=a[Mesh.ARRAY_VERTEX]
+ if v.size()>28000:return false
+ print("WELD PIPE MESH PASS bounded vertex budget and exact bevel shoulder samples; vertices=",v.size())
+ return true
 func plate_z_samples(depth:float,refine:int)->PackedFloat32Array:
  var zs=PackedFloat32Array()
  zs.append(-depth*.5)
@@ -632,7 +673,7 @@ func update_visuals(upload:bool=true):
    height_uploaded=solver.surface.height_revision
   pose_previous=pose_current;wire_previous=wire_current;nozzle_previous=nozzle_current;foot_previous=foot_current
   pipe_previous=pipe_current;pipe_current=solver.torch_x*.001
-  pose_current=ORIGIN+Vector3(0.0 if solver.pipe_mode() else (solver.torch_x-Solver.LENGTH*.5)*.001,solver.avc_offset*.001,solver.torch_z*.001)
+  pose_current=work_origin()+Vector3(0.0 if solver.pipe_mode() else (solver.torch_x-Solver.LENGTH*.5)*.001,solver.avc_offset*.001,solver.torch_z*.001)
   var contact:Vector2=solver.wire_tip_mm()
   wire_current=Vector3(contact.x*.001,contact.y*.001,0)
   nozzle_current=Vector3(solver.rod_x*.001,solver.rod_height*.001,0)
@@ -671,7 +712,7 @@ func update_visuals(upload:bool=true):
  fall_ball.visible=solver.rod_falling>.00001
  if fall_ball.visible:
   fall_ball.scale=Vector3.ONE*solver.rod_radius_mm(solver.rod_falling)*.001
-  fall_ball.position=ORIGIN+Vector3(solver.periodic_delta(solver.rod_drop_position.x-solver.torch_x)*.001 if solver.pipe_mode() else (solver.rod_drop_position.x-Solver.LENGTH*.5)*.001,solver.rod_drop_position.y*.001,solver.rod_drop_position.z*.001)
+  fall_ball.position=work_origin()+Vector3(solver.periodic_delta(solver.rod_drop_position.x-solver.torch_x)*.001 if solver.pipe_mode() else (solver.rod_drop_position.x-Solver.LENGTH*.5)*.001,solver.rod_drop_position.y*.001,solver.rod_drop_position.z*.001)
  while spatter_nodes.size()>solver.rod_drops.size():
   var old:MeshInstance3D=spatter_nodes.pop_back();old.queue_free()
  while spatter_nodes.size()<solver.rod_drops.size():
@@ -723,7 +764,7 @@ func update_camera(p:Vector3):
  var target:Vector3
  var offset:Vector3
  if overview:
-  target=ORIGIN+Vector3(0,.035,0);offset=Vector3(.65,.515,.95)
+  target=work_origin()+Vector3(0,.035,0);offset=Vector3(.65,.515,.95)
  elif overhead:
   target=p+Vector3(-.013,0,0);offset=Vector3(0,.11,.001)
  else:
@@ -743,7 +784,7 @@ func rotate_camera(delta:Vector2):
 func zoom_camera(ratio:float):
  if ratio>0.0:camera_zoom=clampf(camera_zoom/ratio,.30,3.0)
 func pan_camera(delta:Vector2):
- var scale=(camera.position-(ORIGIN+Vector3(0.0 if solver.pipe_mode() else (solver.torch_x-Solver.LENGTH*.5)*.001,0,0))).length()*.0012
+ var scale=(camera.position-(work_origin()+Vector3(0.0 if solver.pipe_mode() else (solver.torch_x-Solver.LENGTH*.5)*.001,0,0))).length()*.0012
  if overview:scale=.0012*camera_zoom
  var right:Vector3=camera.global_basis.x
  var forward:Vector3=-camera.global_basis.z;forward.y=0
@@ -912,7 +953,7 @@ func _process(dt:float):
    measured_balance=absf(solver.volume()-solver.deposited)
    last_balance_revision=solver.surface.height_revision
  upload_time+=dt;snapshot_clock+=dt
- var interval:float=1.0/20.0 if eco_mode else OPTICAL_INTERVAL
+ var interval:float=1.0/15.0 if eco_mode and solver.pipe_mode() else (1.0/20.0 if eco_mode else OPTICAL_INTERVAL)
  var upload:bool=upload_time>=interval or (paused and state_dirty)
  if upload:upload_time=fmod(upload_time,interval)
  update_visuals(upload)
