@@ -25,10 +25,10 @@ void main() {
 """
 static func initial(n:int)->PackedFloat32Array:
  var u=PackedFloat32Array();u.resize(n*n*n);u.fill(0.0)
- var c:int=n/2
+ var c:int=n >> 1
  u[c+n*(c+n*c)]=1.0
  return u
-static func reference(n:int,steps:int)->PackedFloat32Array:
+static func cpu_reference(n:int,steps:int)->PackedFloat32Array:
  var u:PackedFloat32Array=initial(n)
  var v=PackedFloat32Array();v.resize(u.size())
  for k in range(steps):
@@ -48,7 +48,7 @@ static func summarize(field:PackedFloat32Array)->Vector3:
   total+=v;low=minf(low,v);high=maxf(high,v)
  return Vector3(total,low,high)
 static func validate_cpu()->bool:
- var a:PackedFloat32Array=reference(8,4)
+ var a:PackedFloat32Array=cpu_reference(8,4)
  var stats:Vector3=summarize(a)
  if absf(stats.x-1.0)>1e-6 or stats.y<0.0 or stats.z>=1.0:return false
  print("GPU PROBE CPU PASS conservative dimensionless reference")
@@ -94,7 +94,7 @@ static func run_grid(rd:RenderingDevice,shader:RID,pipeline:RID,n:int)->Dictiona
  var stats:Vector3=summarize(output)
  var err:float=0.0
  if n==16:
-  var expected:PackedFloat32Array=reference(n,STEPS)
+  var expected:PackedFloat32Array=cpu_reference(n,STEPS)
   for i in range(output.size()):err=maxf(err,absf(expected[i]-output[i]))
  var ok:bool=is_finite(stats.x) and absf(stats.x-1.0)<.0001 and stats.y>=-1e-7 and stats.z<1.0 and err<.00001
  var result:String="%d³ / %d steps: %.2f ms, mass error %.8f, CPU error %.8f"%[n,STEPS,elapsed,absf(stats.x-1.0),err] if n==16 else "%d³ / %d steps: %.2f ms, mass error %.8f"%[n,STEPS,elapsed,absf(stats.x-1.0)]
