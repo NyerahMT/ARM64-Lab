@@ -73,6 +73,9 @@ var substrate_guard:bool=true # virtual geometry closure; legacy comparator can 
 # Filler as equivalent radial volume per nominal cell area (mm).
 # Mixed-column tracer, not a metallurgical composition model.
 var filler_q:PackedFloat64Array
+var record_heat_flow:bool=false
+var mix_x:PackedFloat32Array
+var mix_z:PackedFloat32Array
 var episode_parent:PackedFloat32Array
 var gamma_slope:float=DGAMMA_DT
 var arc_peak_pa:float=0.0
@@ -111,6 +114,8 @@ func reset():
   var data=PackedFloat32Array()
   data.resize(N);data.fill(-DEPTH if key=="solid_floor" else 0.0);set(key,data)
  filler_q.resize(N);filler_q.fill(0.0)
+ mix_x.resize(CX*CZ);mix_x.fill(0.0)
+ mix_z.resize(CX*CZ);mix_z.fill(0.0)
  episode_parent.resize(N);episode_parent.fill(0.0)
  groove_rows.resize(NZ);groove_rows.fill(0.0)
  gravity_cos.resize(NX);gravity_cos.fill(1.0)
@@ -137,6 +142,7 @@ func coarse_sample(data:PackedFloat32Array,x:int,z:int)->float:
  return lerpf(a,b,v-iz)
 func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float,wire_radius:float=.4445,torch_z:float=0.0,rod_force_n:float=0.0,source_z:float=INF):
  last_retained=0.0;last_rejected=feed_volume
+ if record_heat_flow:mix_x.fill(0.0);mix_z.fill(0.0)
  pipe_center_mm=torch_x
  var active=Rect2i()
  if bounds.has_area():
@@ -432,6 +438,12 @@ func move_edge(i:int,j:int,old_rate:float,dt:float)->float:
   else:height[i]=hi-delta;height[j]=hj+delta
   var residual=pressure(i)-pressure(j)+shear+memory-(resistance+inertia)*delta
   if absf(residual)<=absf(rhs)+.001:
+   if record_heat_flow and period_x>0:
+    var ix:int=floori(float(i%NX)/REFINE);var iz:int=floori(float(floori(float(i)/NX))/REFINE)
+    var jx:int=floori(float(j%NX)/REFINE);var jz:int=floori(float(floori(float(j)/NX))/REFINE)
+    var coarse:int=iz*CX+ix
+    if ix!=jx:mix_x[coarse]+=absf(delta)*AREA
+    elif iz!=jz:mix_z[coarse]+=absf(delta)*AREA
    if groove_enabled():
     # Move the tracer with the accepted conservative face transfer.
     if delta>0.0 and donor_i>1e-10:

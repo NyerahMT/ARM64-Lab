@@ -9,6 +9,7 @@ uniform sampler2D thermal_lut : filter_linear, repeat_disable;
 uniform vec2 grid_size = vec2(201.0,35.0);
 uniform vec2 physical_size = vec2(0.17,0.0289);
 uniform bool thermal_view=false;
+uniform bool phase_view=false;
 uniform bool eco_mode=false;
 uniform bool pipe_mode=false;
 uniform float pipe_radius=.0254;
@@ -295,6 +296,9 @@ void fragment(){
  }
  if(thermal_view){
   ALBEDO=mix(vec3(.015,.04,.13),mix(vec3(.98,.16,.02),vec3(1.0,1.0,.65),smoothstep(1450.0,2100.0,t)),smoothstep(293.0,1500.0,t));
+  if(phase_view){
+   ALBEDO=mix(vec3(.10,.17,.24),mix(vec3(.85,.40,.08),vec3(.95,.96,.84),smoothstep(.5,1.0,liquid)),smoothstep(.01,.5,liquid));
+  }
   EMISSION=ALBEDO*.65;METALLIC=0.0;ROUGHNESS=.85;
  }
 }

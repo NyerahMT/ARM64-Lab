@@ -2,6 +2,7 @@ extends RefCounted
 # Reduced-order bead-on-plate model. All solver lengths in mm, time s,
 # enthalpy J/mm^2, temperature K. Effective heated layer, not penetration CFD.
 const Fine=preload("res://weld_free_surface.gd")
+const Heat=preload("res://weld_heat_game.gd")
 const WIRE_DIAMETER_MM:float=.035*25.4
 const WIRE_ENTRY_MM:float=1.4
 const WIRE_GUIDE_Y_MM:float=10.0
@@ -48,6 +49,10 @@ const START:float=9.0
 const END:float=161.4
 const PREHEAT:float=1.3
 var enthalpy:PackedFloat32Array
+var backing_heat:PackedFloat32Array
+var backing_scale:PackedFloat32Array
+var heat_lost:float=0.0
+var backing_exchange:float=0.0
 var temp:PackedFloat32Array
 var liquid:PackedFloat32Array
 var peak:PackedFloat32Array
@@ -211,7 +216,8 @@ var rod_arc_power:float=0.0
 var rod_drop_count:int=0
 var efficiency:float=.68
 # Experimental virtual source metric; independent of the stock guard.
-var surface_distance_heating:bool=true
+var surface_distance_heating:bool=false
+var coupled_thermal:bool=true # new game path; plate and legacy fixtures unchanged
 # Ebrahimi et al. IJHMT 164 (2021) 120535, eq. 27; SI to mm.
 # Pipe-only migration until the plate comparator is calibrated.
 static func research_heat_sigma_mm(amps:float,gap_mm:float)->float:
@@ -259,6 +265,13 @@ func _init():
  reset()
 func reset():
  surface.reset();freeze_revision+=1
+ backing_heat.resize(N);backing_heat.fill(0.0)
+ backing_scale.resize(NZ);backing_scale.fill(1.0)
+ for z in range(NZ):
+  var zz:float=(float(z)-float(NZ-1)*.5)*DX
+  # Backing reservoir is a coarse thermal-memory proxy, not depth CFD.
+  if pipe_mode():backing_scale[z]=clampf((pipe_wall_mm+surface.groove_at(zz))/2.2,.45,2.5)
+ heat_lost=0.0;backing_exchange=0.0
  pipe_hot.resize(NX);pipe_hot.fill(0);pipe_active_columns=0
  render_pixels.resize(N*4);render_pixels.fill(0.0);render_dirty=Rect2i(0,0,NX,NZ)
  for a in ["enthalpy","temp","liquid","peak","freeze_rate","freeze_time"]:
@@ -632,6 +645,8 @@ func advance():
  else:
   for x in range(lo,hi+1):columns.append(x);left_columns.append(x-1);right_columns.append(x+1)
  var a=DIFF*CAP/(DX*DX)
+ var coupled:bool=pipe_mode() and coupled_thermal
+ surface.record_heat_flow=coupled
  var total_power=arc_power(DT)*effective_arc_efficiency() if heat_on else 0.0
  rod_arc_power=clampf(rod_arc_heating(),0.0,total_power)
  var power=total_power-rod_arc_power
@@ -649,14 +664,17 @@ func advance():
   var sum_x:float=0.0
   var sum_z:float=0.0
   var cross=PackedFloat64Array()
-  if pipe_mode() and surface_distance_heating:cross=thermal_cross_distances()
+  if pipe_mode() and (surface_distance_heating or coupled_thermal):cross=thermal_cross_distances()
   for x in range(xs,xe+1):
    var px=periodic_delta(float(x)*DX-torch_x)
    if absf(px)>radius:continue
    gx[x]=exp(-px*px/(2.0*sigma*sigma));sum_x+=gx[x]
   for z in range(1,NZ-1):
    var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
-   if not cross.is_empty():pz=cross[z]
+   if not cross.is_empty():
+    # The pure geodesic experiment over-concentrated the virtual source.
+    # Keep it as a comparator; the coupled path uses a bounded blend.
+    pz=lerpf(pz,cross[z],.35) if coupled_thermal else cross[z]
    if absf(pz)>radius:continue
    gz[z]=exp(-pz*pz/(2.0*sigma*sigma));sum_z+=gz[z]
   norm=sum_x*sum_z
@@ -670,9 +688,25 @@ func advance():
    var x=columns[c]
    var i=row+x
    var t=temp[i]
-   var lap=temp[row+left_columns[c]]+temp[row+right_columns[c]]+temp[i-NX]+temp[i+NX]-4.0*t
-   var input=row_power*gx[x]
-   enthalpy[i]=maxf(0.0,enthalpy[i]+DT*(a*lap+input-LOSS*CAP*(t-AMBIENT)))
+   var il:int=row+left_columns[c];var ir:int=row+right_columns[c]
+   var lap:float=temp[il]+temp[ir]+temp[i-NX]+temp[i+NX]-4.0*t
+   var input:float=row_power*gx[x]
+   if coupled:
+    # Each shared face uses the same coefficient from either endpoint.
+    # Fine-grid flow is last-step volume activity, not resolved advection.
+    var v:float=DX*DX*2.2
+    lap=(temp[il]-t)*Heat.edge_factor(t,temp[il],surface.mix_x[il],v)+(temp[ir]-t)*Heat.edge_factor(t,temp[ir],surface.mix_x[i],v)+(temp[i-NX]-t)*Heat.edge_factor(t,temp[i-NX],surface.mix_z[i-NX],v)+(temp[i+NX]-t)*Heat.edge_factor(t,temp[i+NX],surface.mix_z[i],v)
+    var scale:float=backing_scale[z]
+    var back_t:float=kelvin(backing_heat[i]/scale)
+    var e:float=maxf(0.0,enthalpy[i]+DT*(a*lap+input))
+    var q:float=Heat.exchange(e,backing_heat[i],t,back_t,CAP,scale,DT)
+    e-=q;backing_heat[i]+=q;backing_exchange+=q*DX*DX
+    var loss:float=minf(e,DT*Heat.cooling_rate(t,AMBIENT,CAP,LOSS))
+    var back_loss:float=minf(backing_heat[i],DT*CAP*scale*.08*maxf(0.0,back_t-AMBIENT))
+    backing_heat[i]-=back_loss;enthalpy[i]=e-loss
+    heat_lost+=(loss+back_loss)*DX*DX
+   else:
+    enthalpy[i]=maxf(0.0,enthalpy[i]+DT*(a*lap+input-LOSS*CAP*(t-AMBIENT)))
  render_dirty=render_dirty.merge(Rect2i(lo,1,hi-lo+1,NZ-2)) if render_dirty.has_area() else Rect2i(lo,1,hi-lo+1,NZ-2)
  max_temp=AMBIENT;pool_cells=0
  var min_z=NZ
@@ -684,7 +718,7 @@ func advance():
    var old_t=temp[i]
    var old_phase=liquid[i]
    var t=kelvin(enthalpy[i]);temp[i]=t;peak[i]=maxf(peak[i],t)
-   if pipe_mode() and t>AMBIENT+.1:pipe_hot[x]=1
+   if pipe_mode() and (t>AMBIENT+.1 or (coupled and backing_heat[i]>.0001)):pipe_hot[x]=1
    liquid[i]=phase(enthalpy[i])
    if old_phase>=Fine.LIQ and liquid[i]<Fine.LIQ:
     freeze_rate[i]=maxf(0.0,(old_t-t)/DT)
@@ -974,12 +1008,13 @@ func validate_stock_120()->bool:
  # Offsets and short section length are fixture choices, not user data.
  for wall in [.125,.250]:
   # Compare legacy, stock-only, and stock plus new virtual heat metric.
-  for variant in [0,1,2]:
+  for variant in [0,1,2,3]:
    var guarded:bool=variant>0
    var g=get_script().new()
    g.configure_pipe(true,2.0,wall,4.0,37.5,.030)
    g.surface.substrate_guard=guarded
    g.surface_distance_heating=variant==2
+   g.coupled_thermal=variant==3
    g.current=120.0;g.voltage_setpoint=12.0;g.set_speed_ipm(7.1);g.wire_feed=23.6*25.4/60.0
    g.preheat_seconds=1.3
    for offset in [0.0,-1.35,1.35]:
@@ -998,11 +1033,31 @@ func validate_stock_120()->bool:
     var section:Vector4=g.surface.section_metrics(24.0)
     var capture:float=(g.deposited-before)/maxf(.00001,g.wire_commanded-feed)
     var error:float=absf(g.surface.filler_volume()-g.deposited)
-    print("WELD STOCK120 PROFILE wall=",wall," guard=",int(guarded)," thermal=",int(g.surface_distance_heating)," offset=",offset," capture=",capture," erosion=",section.w," tracer_error=",error," section=",section," samples mm=",g.surface.section_profile(24.0))
+    print("WELD STOCK120 PROFILE wall=",wall," variant=",variant," guard=",int(guarded)," thermal=",int(g.surface_distance_heating)," coupled=",int(g.coupled_thermal)," offset=",offset," capture=",capture," erosion=",section.w," tracer_error=",error," section=",section," samples mm=",g.surface.section_profile(24.0))
     if g.torch_x<29.99 or not is_finite(section.x) or absf(g.volume()-g.deposited)>.05 or error>.0001:return false
  print("WELD STOCK120 PASS both wall fixtures and conservative filler inventory; shape comparison report-only")
+ return validate_current_sweep()
+func validate_current_sweep()->bool:
+ # Short synthetic game sweep with identical geometry and program defaults.
+ # Report observed trends, do not imply qualified physical settings.
+ for amps in [60.0,90.0,120.0,150.0,180.0]:
+  var g=get_script().new()
+  g.configure_pipe(true,2.0,.250,4.0,37.5,.030)
+  g.current=amps;g.voltage_setpoint=12.0;g.set_speed_ipm(7.1);g.wire_feed=23.6*25.4/60.0
+  g.position_pass(18.0,0.0)
+  if not g.begin_pass(8.0):return false
+  var hot:float=293.0;var width:float=0.0;var steps:int=0
+  while g.heat_on and steps<500:
+   g.advance();steps+=1;hot=maxf(hot,g.max_temp);width=maxf(width,g.pool_width)
+  for k in range(90):g.advance()
+  var metric:Vector4=g.surface.section_metrics(22.0)
+  var capture:float=g.deposited/maxf(.00001,g.wire_commanded)
+  print("WELD CURRENT SWEEP amps=",amps," peak K=",hot," pool mm=",width," capture=",capture," erosion=",metric.w," cooling J=",g.heat_lost," backing J=",g.backing_exchange)
+  if not is_finite(hot) or not is_finite(metric.x) or absf(g.volume()-g.deposited)>.05 or absf(g.surface.filler_volume()-g.deposited)>.0001:return false
+ print("WELD CURRENT SWEEP PASS numerical integrity only")
  return true
 func validate()->bool:
+ if not Heat.validate():return false
  var t=get_script().new()
  # A narrow contact with a small central energy reserve must not go
  # below solidus just because neighboring cells have more stored heat.

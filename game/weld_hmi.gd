@@ -784,9 +784,14 @@ func cycle_view():
  lab.reset_camera()
 func toggle_quality():
  if not test_mode:lab.set_eco(not lab.eco_mode)
+var thermal_mode:int=0
 func toggle_thermal():
- lab.thermal=not lab.thermal
- if lab.surface_mat!=null:lab.surface_mat.set_shader_parameter("thermal_view",lab.thermal)
+ thermal_mode=(thermal_mode+1)%3
+ lab.thermal=thermal_mode!=0
+ if lab.surface_mat!=null:
+  lab.surface_mat.set_shader_parameter("thermal_view",lab.thermal)
+  lab.surface_mat.set_shader_parameter("phase_view",thermal_mode==2)
+ event_log(["Optical view","Temperature view","Material phase view"][thermal_mode])
 
 func show_review():
  if lab.solver.heat_on:event_log("STOP weld before review");return
