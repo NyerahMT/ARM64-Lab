@@ -33,6 +33,9 @@ uniform vec3 arc_b;
 uniform bool wire_visible=true;
 uniform float wire_radius_m=.0004445;
 uniform bool arc_active=true;
+// Optional game-only optical detail. Does not modify the mesh or state fields.
+uniform bool live_surface_fx=false;
+uniform sampler2D live_wave_texture : filter_linear, repeat_enable;
 varying vec2 field_uv;
 varying vec2 plate_pos;
 varying float surface_y;
@@ -264,6 +267,13 @@ void fragment(){
   if(pipe_mode){vec2 r=normalize(pipe_radial);world_normal=normalize(vec3(r.x-reconstructed.y*r.y,r.y+reconstructed.y*r.x,-reconstructed.z));}
   NORMAL=normalize((VIEW_MATRIX*vec4(world_normal,0.0)).xyz);
   NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.085*(1.0-melt)*(1.0-bead));
+  if(live_surface_fx && arc_active && melt>.01){
+   // Dimensionless animated normal detail, masked to the rendered pool.
+   vec2 wave_uv=field_uv*vec2(7.0,2.0);
+   float dx=texture(live_wave_texture,wave_uv+vec2(1.0/32.0,0.0)).r-texture(live_wave_texture,wave_uv-vec2(1.0/32.0,0.0)).r;
+   float dy=texture(live_wave_texture,wave_uv+vec2(0.0,1.0/32.0)).r-texture(live_wave_texture,wave_uv-vec2(0.0,1.0/32.0)).r;
+   NORMAL=normalize(NORMAL-(tangent*dx+bitangent*dy)*(.40*melt));
+  }
   if(!pipe_mode && (peak>800.0 || abs(h)>.001)){
    AO=contact_occlusion(field_uv,reconstructed);
    AO_LIGHT_AFFECT=.60;
