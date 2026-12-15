@@ -2,25 +2,28 @@ extends RefCounted
 # Independent GPU capability probe; dimensionless diffusion, NOT a weld solver.
 # Original implementation of the standard explicit 7-point diffusion stencil.
 # No third-party source imported. No native CPU JIT.
+const Phase=preload("res://weld_phase_reference.gd")
 const STEPS:int=16
 const ALPHA:float=.125
 const SOURCE:String="""#version 450
 layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
 layout(set=0,binding=0,std430) readonly buffer InField { float u[]; };
 layout(set=0,binding=1,std430) writeonly buffer OutField { float v[]; };
-layout(push_constant,std430) uniform Params { uint n; uint pad0; uint pad1; uint pad2; } p;
+layout(push_constant,std430) uniform Params { uint n; uint phase_mode; uint pad1; uint pad2; } p;
 uint at(uvec3 a) { return a.x+p.n*(a.y+p.n*a.z); }
+// Dimensionless isothermal enthalpy closure, no material calibration.
+float theta(float h) { return p.phase_mode==0u?h:(h<1.0?h:(h<=2.0?1.0:h-1.0)); }
 void main() {
  uvec3 a=gl_GlobalInvocationID.xyz;
  if(any(greaterThanEqual(a,uvec3(p.n)))) return;
- uint i=at(a); float t=u[i]; uint last=p.n-1u;
- float lap=u[at(uvec3(a.x>0u?a.x-1u:0u,a.y,a.z))]
- +u[at(uvec3(min(a.x+1u,last),a.y,a.z))]
- +u[at(uvec3(a.x,a.y>0u?a.y-1u:0u,a.z))]
- +u[at(uvec3(a.x,min(a.y+1u,last),a.z))]
- +u[at(uvec3(a.x,a.y,a.z>0u?a.z-1u:0u))]
- +u[at(uvec3(a.x,a.y,min(a.z+1u,last)))]-6.0*t;
- v[i]=t+0.125*lap;
+ uint i=at(a); float t=theta(u[i]); uint last=p.n-1u;
+ float lap=theta(u[at(uvec3(a.x>0u?a.x-1u:0u,a.y,a.z))])
+ +theta(u[at(uvec3(min(a.x+1u,last),a.y,a.z))])
+ +theta(u[at(uvec3(a.x,a.y>0u?a.y-1u:0u,a.z))])
+ +theta(u[at(uvec3(a.x,min(a.y+1u,last),a.z))])
+ +theta(u[at(uvec3(a.x,a.y,a.z>0u?a.z-1u:0u))])
+ +theta(u[at(uvec3(a.x,a.y,min(a.z+1u,last)))])-6.0*t;
+ v[i]=u[i]+0.125*lap;
 }
 """
 static func initial(n:int)->PackedFloat32Array:
@@ -58,8 +61,8 @@ static func uniform(rd:RenderingDevice,binding:int,buffer:RID)->RDUniform:
  u.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
  u.binding=binding;u.add_id(buffer)
  return u
-static func run_grid(rd:RenderingDevice,shader:RID,pipeline:RID,n:int)->Dictionary:
- var seed:PackedFloat32Array=initial(n)
+static func run_grid(rd:RenderingDevice,shader:RID,pipeline:RID,n:int,phase_mode:bool=false,steps:int=STEPS)->Dictionary:
+ var seed:PackedFloat32Array=Phase.seed(n) if phase_mode else initial(n)
  var data:PackedByteArray=seed.to_byte_array()
  var a:RID=rd.storage_buffer_create(data.size(),data)
  var b:RID=rd.storage_buffer_create(data.size(),data)
@@ -76,22 +79,23 @@ static func run_grid(rd:RenderingDevice,shader:RID,pipeline:RID,n:int)->Dictiona
   if sb.is_valid():rd.free_rid(sb)
   rd.free_rid(a);rd.free_rid(b)
   return {"ok":false,"text":"uniform set failed"}
- var constants:PackedByteArray=PackedInt32Array([n,0,0,0]).to_byte_array()
+ var constants:PackedByteArray=PackedInt32Array([n,int(phase_mode),0,0]).to_byte_array()
  var groups:int=ceili(float(n)/4.0)
  var begin:int=Time.get_ticks_usec()
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipeline)
  rd.compute_list_set_push_constant(list,constants,constants.size())
- for k in range(STEPS):
+ for k in range(steps):
   rd.compute_list_bind_uniform_set(list,sa if k%2==0 else sb,0)
   rd.compute_list_dispatch(list,groups,groups,groups)
-  if k+1<STEPS:rd.compute_list_add_barrier(list)
+  if k+1<steps:rd.compute_list_add_barrier(list)
  rd.compute_list_end();rd.submit();rd.sync()
  var elapsed:float=float(Time.get_ticks_usec()-begin)/1000.0
- var output:PackedFloat32Array=rd.buffer_get_data(a if STEPS%2==0 else b).to_float32_array()
+ var output:PackedFloat32Array=rd.buffer_get_data(a if steps%2==0 else b).to_float32_array()
  rd.free_rid(sa);rd.free_rid(sb);rd.free_rid(a);rd.free_rid(b)
  if output.size()!=seed.size():return {"ok":false,"text":"readback size mismatch"}
  var stats:Vector3=summarize(output)
+ if phase_mode:return Phase.assess(n,steps,output,elapsed)
  var err:float=0.0
  if n==16:
   var expected:PackedFloat32Array=cpu_reference(n,STEPS)
@@ -100,7 +104,7 @@ static func run_grid(rd:RenderingDevice,shader:RID,pipeline:RID,n:int)->Dictiona
  var result:String="%d³ / %d steps: %.2f ms, mass error %.8f, CPU error %.8f"%[n,STEPS,elapsed,absf(stats.x-1.0),err] if n==16 else "%d³ / %d steps: %.2f ms, mass error %.8f"%[n,STEPS,elapsed,absf(stats.x-1.0)]
  print("GPU PROBE ", "PASS " if ok else "FAIL ",result)
  return {"ok":ok,"text":result}
-static func run()->String:
+static func run(phase_mode:bool=false)->String:
  if RenderingServer.get_rendering_device()==null:return "GPU PROBE UNAVAILABLE: renderer has no RenderingDevice"
  var rd:RenderingDevice=RenderingServer.create_local_rendering_device()
  if rd==null:return "GPU PROBE UNAVAILABLE: local compute device unsupported"
@@ -119,11 +123,16 @@ static func run()->String:
   rd.free_rid(shader);rd.free();return "GPU PROBE FAIL: pipeline creation"
  var lines=PackedStringArray()
  var ok:bool=true
- for n in [16,32,64]:
-  var result:Dictionary=run_grid(rd,shader,pipeline,n)
-  lines.append(str(result["text"]))
-  if not bool(result["ok"]):ok=false;break
+ if phase_mode:
+  var first:Dictionary=run_grid(rd,shader,pipeline,16,true,1)
+  lines.append(str(first["text"]));ok=bool(first["ok"])
+ if ok:
+  for n in [16,32,64]:
+   var result:Dictionary=run_grid(rd,shader,pipeline,n,phase_mode)
+   lines.append(str(result["text"]))
+   if not bool(result["ok"]):ok=false;break
  rd.free_rid(pipeline);rd.free_rid(shader);rd.free()
- var summary:String=("GPU PROBE COMPLETE" if ok else "GPU PROBE FAIL")+"\n"+"\n".join(lines)
+ var prefix:String="GPU PHASE" if phase_mode else "GPU PROBE"
+ var summary:String=prefix+(" COMPLETE" if ok else " FAIL")+"\n"+"\n".join(lines)
  print(summary)
  return summary

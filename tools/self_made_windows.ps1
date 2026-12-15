@@ -84,7 +84,7 @@ if (Test-Path (Join-Path $AssetCache 'complete.flag')) {
 }
 Invoke-Logged $Godot @('--headless','--path',$Game,'--editor','--import','--quit') 'import.log'
 # Check individual scripts even when editor import reports only a downstream preload error.
-foreach ($script in @('weld_free_surface.gd','weld_solver.gd','weld_gpu_probe.gd','weld_hmi.gd','welding_lab.gd')) {
+foreach ($script in @('weld_free_surface.gd','weld_solver.gd','weld_gpu_probe.gd','weld_phase_reference.gd','weld_hmi.gd','welding_lab.gd')) {
     Invoke-Logged $Godot @('--headless','--path',$Game,'--check-only','--script',"res://$script") "parse-$script.log"
     Require-Log "parse-$script.log" @()
 }
@@ -95,7 +95,7 @@ Require-Log 'reference.log' @('WELD REFERENCE PASS')
 Require-Log 'reconstruction.log' @('WELD RECONSTRUCTION PASS')
 Invoke-Logged $Godot @('--headless','--path',$Game,'--quit-after','300','--','--smoke') 'smoke.log'
 Invoke-Logged $Python @('-u',(Join-Path $PSScriptRoot 'weld_profile_audit.py'),(Join-Path $EvidenceDir 'smoke.log')) 'quality-audit.log'
-Require-Log 'smoke.log' @('WELD LAB SMOKE PASS','WELD MASS PASS','WELD SOLIDIFICATION PASS','WELD THERMAL PASS','WELD TRAVEL PASS','WELD INERTIA PASS','WELD FINE SURFACE PASS','WELD HMI PASS','WELD LONG FEED PASS','WELD STOCK PASS','WELD FREEZE HISTORY PASS','WELD LOD PASS','WELD OPTICAL PASS','WELD MULTIPASS PASS','WELD OPERATOR AXES PASS','WELD KNOBS PASS','WELD BUTTER PASS','WELD CONTROLLER PASS','WELD SUBSTRATE PASS','WELD MOMENTUM PASS','WELD RADIANCE PASS','WELD PULSE PASS','WELD IMPERIAL PASS','WELD ARC MODEL PASS','WELD PIPE PASS','WELD BEVEL PASS','WELD PIPE ACTIVE PASS','WELD PIPE MESH PASS','WELD GROOVE CONTACT PASS','WELD RADIAL VOLUME PASS','WELD DEEP APPROACH PASS','WELD DEEP MULTIPASS PASS','WELD WET FACE PASS','WELD CONTACT ENERGY PASS','WELD FILLED OPTICS PASS','WELD OVERLAP BOUNDARY PASS','WELD SIDE FIXTURE PASS','WELD RESEARCH HEAT PASS','WELD SEEDED LAYER PASS','WELD GEOMETRY ALLOCATOR PASS','WELD GEOMETRY COMPARATOR PASS','WELD PARENT STOCK PASS','WELD STOCK120 PASS','WELD SURFACE HEAT PASS','WELD COUPLED HEAT PASS','WELD CURRENT SWEEP PASS','GPU PROBE CPU PASS')
+Require-Log 'smoke.log' @('WELD LAB SMOKE PASS','WELD MASS PASS','WELD SOLIDIFICATION PASS','WELD THERMAL PASS','WELD TRAVEL PASS','WELD INERTIA PASS','WELD FINE SURFACE PASS','WELD HMI PASS','WELD LONG FEED PASS','WELD STOCK PASS','WELD FREEZE HISTORY PASS','WELD LOD PASS','WELD OPTICAL PASS','WELD MULTIPASS PASS','WELD OPERATOR AXES PASS','WELD KNOBS PASS','WELD BUTTER PASS','WELD CONTROLLER PASS','WELD SUBSTRATE PASS','WELD MOMENTUM PASS','WELD RADIANCE PASS','WELD PULSE PASS','WELD IMPERIAL PASS','WELD ARC MODEL PASS','WELD PIPE PASS','WELD BEVEL PASS','WELD PIPE ACTIVE PASS','WELD PIPE MESH PASS','WELD GROOVE CONTACT PASS','WELD RADIAL VOLUME PASS','WELD DEEP APPROACH PASS','WELD DEEP MULTIPASS PASS','WELD WET FACE PASS','WELD CONTACT ENERGY PASS','WELD FILLED OPTICS PASS','WELD OVERLAP BOUNDARY PASS','WELD SIDE FIXTURE PASS','WELD RESEARCH HEAT PASS','WELD SEEDED LAYER PASS','WELD GEOMETRY ALLOCATOR PASS','WELD GEOMETRY COMPARATOR PASS','WELD PARENT STOCK PASS','WELD STOCK120 PASS','WELD SURFACE HEAT PASS','WELD COUPLED HEAT PASS','WELD CURRENT SWEEP PASS','GPU PROBE CPU PASS','GPU PHASE CPU PASS')
 if ($HeadlessOnly) {
     Write-Host 'WINDOWS HEADLESS VALIDATION PASS'
     return
@@ -108,6 +108,8 @@ if ($Play) {
 Invoke-Logged $Godot @('--path',$Game,'--rendering-method','mobile','--resolution','640x295','--audio-driver','Dummy','--','--gpu-probe') 'gpu-probe.log'
 # Informational: desktop GPU support is not an iOS release gate.
 if (Select-String -Path (Join-Path $EvidenceDir 'gpu-probe.log') -SimpleMatch 'GPU PROBE COMPLETE' -Quiet) { Write-Host 'GPU COMPUTE PROBE PASS' } else { Write-Warning 'GPU compute probe did not pass; inspect gpu-probe.log' }
+Invoke-Logged $Godot @('--path',$Game,'--rendering-method','mobile','--resolution','640x295','--audio-driver','Dummy','--','--gpu-phase') 'gpu-phase.log'
+if (Select-String -Path (Join-Path $EvidenceDir 'gpu-phase.log') -SimpleMatch 'GPU PHASE COMPLETE' -Quiet) { Write-Host 'GPU PHASE DEVICE PASS' } else { Write-Warning 'GPU phase diagnostic did not pass; inspect gpu-phase.log' }
 Invoke-Logged $Godot @('--path',$Game,'--rendering-method','mobile','--resolution','640x295','--audio-driver','Dummy','--','--visual','--shader-check') 'shader-check.log'
 Require-Log 'shader-check.log' @('WELD SHADER PREFLIGHT FRAME','WELD CAMERA PASS','WELD TORCH PASS')
 Get-ChildItem $EvidenceDir -Filter 'weld-*.png' | Remove-Item -Force

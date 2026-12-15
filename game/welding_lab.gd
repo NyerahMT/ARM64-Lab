@@ -126,11 +126,12 @@ var state_dirty:bool=true
 func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
- if "--gpu-probe" in args:
-  var result:String=preload("res://weld_gpu_probe.gd").run()
+ if "--gpu-probe" in args or "--gpu-phase" in args:
+  var result:String=preload("res://weld_gpu_probe.gd").run("--gpu-phase" in args)
   print(result);get_tree().quit();return
  if smoke:
   if not preload("res://weld_gpu_probe.gd").validate_cpu():push_error("WELD LAB FAIL GPU reference");get_tree().quit(1);return
+  if not preload("res://weld_phase_reference.gd").validate_cpu():push_error("WELD LAB FAIL phase reference");get_tree().quit(1);return
   if solver.validate() and solver.validate_pipe() and validate_pipe_mesh() and validate_plate_lod() and validate_thermal_radiance() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
   else:push_error("WELD LAB FAIL numerical regression");get_tree().quit(1)
   return
