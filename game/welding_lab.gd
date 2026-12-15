@@ -236,6 +236,27 @@ func check_game_fluid():
   push_error("GAME FLUID DEVICE FAIL: reset");get_tree().quit(1);return
  print("GAME FLUID RESET PASS")
  fixture.free()
+ var backend=preload("res://weld_game_backend.gd").new()
+ add_child(backend)
+ backend.set_process(false)
+ if not backend.fluid.ready_gpu:
+  push_error("GAME FLUID DEVICE FAIL: game backend initialization");get_tree().quit(1);return
+ backend.game.running=true
+ for i in range(12):backend.fluid.advance(true)
+ backend.game.advance(100.0,backend.graphics_pattern())
+ backend.refresh()
+ await get_tree().process_frame
+ await RenderingServer.frame_post_draw
+ var before:int=backend.game.surface.coverage()
+ backend.game.next_pass();backend.game.lane=1;backend.game.running=true
+ backend.game.advance(100.0,backend.graphics_pattern())
+ backend.refresh()
+ await get_tree().process_frame
+ await RenderingServer.frame_post_draw
+ if backend.game.completed!=2 or backend.game.surface.coverage()<=before or backend.relief_texture.get_image().get_data()!=backend.game.surface.relief:
+  push_error("GAME FLUID DEVICE FAIL: shared relief runtime");get_tree().quit(1);return
+ print("GAME RELIEF RUNTIME PASS | two passes | covered samples ",before," -> ",backend.game.surface.coverage())
+ backend.free()
  get_tree().quit()
 func pose_door(amount:float):
  door_track.pose(amount)
