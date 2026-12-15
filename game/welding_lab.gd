@@ -145,7 +145,7 @@ func _ready():
   else:push_error("WELD LAB FAIL numerical regression");get_tree().quit(1)
   return
  lighting();architecture();light_lab();build_bench();build_plate();build_torch()
- set_eco(OS.has_feature("mobile") and not visual)
+ set_eco(false) # Default to full quality and 60 FPS on every platform.
  if error_count!=0 or imported!=3:push_error("WELD LAB FAIL garage assets");get_tree().quit(1);return
  camera=Camera3D.new();add_child(camera);camera.fov=36;camera.near=.002;camera.far=35;camera.make_current()
  make_reflection();make_audio();make_hud();update_visuals()
