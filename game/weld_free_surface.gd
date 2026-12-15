@@ -16,7 +16,10 @@ const DEPTH:float=1.0
 # SI material parameters; height is stored in mm only at the grid interface.
 # Nominal low-sulfur 304L case, NOT a measured heat chemistry.
 const RHO:float=7000.0
-const MU:float=.007
+const MU:float=.0067 # AISI 304, Ebrahimi et al. IJHMT 2021, Table 1.
+# Enthalpy-porosity Darcy resistance (kg/m^3/s). Nominal, uncalibrated.
+const MUSHY_A:float=1.0e4
+const MUSHY_EPS:float=.001
 const GAMMA_L:float=1.5
 const DGAMMA_DT:float=-.00049
 const G:float=9.80665
@@ -37,6 +40,9 @@ var phase:PackedFloat32Array
 var solid_floor:PackedFloat32Array
 var thermal:PackedFloat32Array
 var potential:PackedFloat32Array
+var drag_mushy:PackedFloat32Array
+var viscosity:PackedFloat32Array
+# Signed face flux history: equivalent height-transfer rate, mm/s.
 var flux_x:PackedFloat32Array
 var flux_z:PackedFloat32Array
 var weights:PackedFloat32Array
@@ -52,7 +58,7 @@ var optical_raw:PackedFloat32Array
 func _init():
  reset()
 func reset():
- for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension","solid_floor"]:
+ for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension","solid_floor","drag_mushy","viscosity"]:
   var data=PackedFloat32Array()
   data.resize(N);data.fill(-DEPTH if key=="solid_floor" else 0.0);set(key,data)
  previous=Rect2i();last_retained=0.0;last_rejected=0.0;height_revision+=1
@@ -109,6 +115,8 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
    var i=idx(x,z)
    update_melt_phase(i,coarse_sample(coarse_phase,x,z))
    thermal[i]=coarse_sample(coarse_temp,x,z)
+   if phase[i]>=LIQ:
+    drag_mushy[i]=mushy_resistance(phase[i]);viscosity[i]=liquid_viscosity(thermal[i])
    weights[i]=0.0
    if phase[i]<LIQ:
     flux_x[i]=0.0;flux_z[i]=0.0
@@ -162,17 +170,20 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
   if x<active.end.x-1 and phase[i+1]>=LIQ:flags|=1
   if z<active.end.y-1 and phase[i+NX]>=LIQ:flags|=2
   edge_flags[k]=flags
+  # Clear face history even if only the receiving cell froze.
+  if (flags&1)==0:flux_x[i]=0.0
+  if (flags&2)==0:flux_z[i]=0.0
  for sub in range(SUBSTEPS):
   for n in range(count):
    var k=n if sub%2==0 else count-1-n
    var i=wet_nodes[k]
    var flags=edge_flags[k]
    if sub%2==0:
-    if (flags&1)!=0:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
-    if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
+    if (flags&1)!=0:flux_x[i]=move_edge(i,i+1,flux_x[i],sub_dt)
+    if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,flux_z[i],sub_dt)
    else:
-    if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,0.0,sub_dt)
-    if (flags&1)!=0:flux_x[i]=move_edge(i,i+1,0.0,sub_dt)
+    if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,flux_z[i],sub_dt)
+    if (flags&1)!=0:flux_x[i]=move_edge(i,i+1,flux_x[i],sub_dt)
  if count>0 or last_retained>0.0:
   height_revision+=1
   mark_optical_dirty(active)
@@ -196,33 +207,48 @@ func pressure(i:int)->float:
  var h=height[i]
  var cap=(slope_term(h-height[i-1])+slope_term(h-height[i+1])+slope_term(h-height[i-NX])+slope_term(h-height[i+NX]))*gamma_at(i)/DX_M
  return RHO*G*h*.001+cap+arc_pressure[i]
-func move_edge(i:int,j:int,_old:float,dt:float)->float:
+# Temperature dependence is a provisional Arrhenius-like rational
+# approximation, anchored to published 304 nominal viscosity at liquidus.
+# Its slope is NOT a measured 304L/308L material curve.
+func liquid_viscosity(t:float)->float:
+ return MU/clampf(1.0+.00125*(maxf(1723.0,t)-1723.0),1.0,2.8)
+func mushy_resistance(f:float)->float:
+ var l=clampf(f,0.0,1.0)
+ return MUSHY_A*(1.0-l)*(1.0-l)/(l*l*l+MUSHY_EPS)
+# Integrate a depth-averaged face momentum balance:
+# rho du/dt = dp/dx + Marangoni - (3 mu/d^2 + A_mush) u.
+# q = d*u; height-transfer rate = 1000*q/DX_M.
+# Backward Euler couples the new pressure to the conservative transfer.
+# No claim of resolved vertical velocity or convective acceleration.
+func move_edge(i:int,j:int,old_rate:float,dt:float)->float:
  var melt=minf(phase[i],phase[j])
- if melt<LIQ:return 0.0
- var mobility=smoothstep(LIQ,1.0,melt)
- # Hydraulic depth is measured above the solid substrate, not the plate.
- var depth=maxf(.03,(mobile_depth(i)+mobile_depth(j))*.5)*.001
- # Lubrication closure: pressure-driven mobility D^3/(3mu);
- # Marangoni surface shear D^2/(2mu) grad(gamma).
- var conductance=dt*depth*depth*depth*1000.0*mobility/(3.0*MU*DX_M*DX_M)
- if conductance<.000000001:return 0.0
+ if melt<LIQ or dt<=0.0:return 0.0
+ var di=mobile_depth(i);var dj=mobile_depth(j)
+ var depth=maxf(.03,(di+dj)*.5)*.001
+ var mu_i=viscosity[i] if viscosity[i]>0.0 else liquid_viscosity(thermal[i])
+ var mu_j=viscosity[j] if viscosity[j]>0.0 else liquid_viscosity(thermal[j])
+ var mu=(mu_i+mu_j)*.5
+ # The cached term is populated by advance; standalone tests can set
+ # phase directly and evaluate the same constitutive function.
+ var mush=maxf(drag_mushy[i],drag_mushy[j])
+ if mush==0.0 and melt<1.0:mush=mushy_resistance(melt)
+ var geometric=DX_M*DX_M/(depth*1000.0)
+ var inertia=RHO*geometric/(dt*dt)
+ var resistance=(3.0*mu/(depth*depth)+mush)*geometric/dt
  var shear=1.5*(gamma_at(j)-gamma_at(i))/depth
  var drive=pressure(i)-pressure(j)+shear
- # Pairwise backward-Euler residual. At large slopes the nonlinear
- # curvature derivative is much smaller than its flat-surface bound.
- # Use a safeguarded Newton step instead of the overly stiff fixed bound.
+ var memory=inertia*old_rate*dt
+ var rhs=drive+memory
  var hi=height[i];var hj=height[j]
  var gi=gamma_at(i);var gj=gamma_at(j)
  var si=local_stiffness(i);var sj=local_stiffness(j)
  var shared=slope_derivative(hi-hj)
  var stiffness=(gi*(si+shared)+gj*(sj+shared))/(DX_M*DX)+2.0*RHO*G*.001
- var delta=clampf(drive/(maxf(stiffness,1.0)+1.0/conductance),-mobile_depth(j),mobile_depth(i))
- # Accept only a transfer that reduces the implicit residual; backtrack
- # without discarding mass or capping the receiving surface height.
+ var delta=clampf(rhs/(maxf(stiffness,1.0)+resistance+inertia),-dj,di)
  for attempt in range(6):
   height[i]=hi-delta;height[j]=hj+delta
-  var residual=pressure(i)-pressure(j)+shear-delta/conductance
-  if absf(residual)<=absf(drive)+.001:return delta
+  var residual=pressure(i)-pressure(j)+shear+memory-(resistance+inertia)*delta
+  if absf(residual)<=absf(rhs)+.001:return delta/dt
   delta*=.5
  height[i]=hi;height[j]=hj
  return 0.0
@@ -389,7 +415,26 @@ func validate()->bool:
  stacked.update_melt_phase(b,1.0)
  if absf(stacked.solid_floor[b]-maxf(-DEPTH,solid-DEPTH))>.00001:return false
  print("WELD SUBSTRATE PASS local mobile depth, height-translation invariance, solid donor limit and remelt mass conservation")
+ # At equal height and temperature, pressure and shear cancel. Any
+ # transfer is therefore due to retained momentum, not a pressure bias.
+ var hot=get_script().new()
+ var mushy=get_script().new()
+ var cold=get_script().new()
+ for model in [hot,mushy,cold]:
+  model.thermal[a]=1723.0;model.thermal[b]=1723.0
+  model.phase[a]=1.0;model.phase[b]=1.0
+ mushy.phase[a]=.25;mushy.phase[b]=.25
+ cold.phase[b]=0.0
+ var hot_rate:float=hot.move_edge(a,b,10.0,.0005)
+ var mush_rate:float=mushy.move_edge(a,b,10.0,.0005)
+ if hot_rate<=0.0 or hot_rate>=10.0 or mush_rate<=0.0 or mush_rate>=hot_rate:return false
+ if cold.move_edge(a,b,10.0,.0005)!=0.0 or cold.height[a]!=0.0 or cold.height[b]!=0.0:return false
+ if absf(hot.volume())>.000001 or absf(mushy.volume())>.000001:return false
+ if hot.liquid_viscosity(2500.0)>=hot.liquid_viscosity(1723.0):return false
+ var next_rate:float=hot.move_edge(a,b,hot_rate,.0005)
+ if not is_finite(next_rate):return false
+ print("WELD MOMENTUM PASS zero-pressure inertial transfer, progressive Darcy damping, hot viscosity, frozen face and mass; liquid rate=",hot_rate," mush rate=",mush_rate)
  if not validate_optical():return false
- print("WELD INERTIA PASS legacy gate: implicit capillary pressure relaxation, phase gate, mass and signed surface")
+ print("WELD INERTIA PASS implicit capillary momentum, phase gate, mass and signed surface")
  print("WELD CAPILLARY PASS pressure drop ",p0," -> ",p1," Pa; rho=",RHO," mu=",MU," gamma=",GAMMA_L)
  return true
