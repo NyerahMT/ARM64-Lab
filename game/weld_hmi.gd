@@ -531,7 +531,7 @@ func build_live():
  key(r,"SOUND",func():lab.audio_muted=not lab.audio_muted,Color("#44484a"),26)
  key(r,"GPU PREVIEW",func():toggle_live_gpu_preview(),Color("#44484a"),26)
  key(r,"PERF",func():toggle_perf(),Color("#44484a"),26)
- key(r,"3D SURFACE",func():open_surface_play(),Color("#44484a"),26)
+ key(r,"SURFACE FX",func():toggle_surface_fx(),Color("#44484a"),26)
  key(r,"REVIEW",func():show_review(),Color("#44484a"),26)
  log_view=txt(bottom,"",11,Color("#b9c9d7"))
  performance_label=txt(bottom,"",11,Color("#b9c9d7"))
@@ -701,29 +701,12 @@ func run_endurance_check():
  review_text.text=result
  endurance_running=false
  event_log(result.get_slice("\n",0))
-func open_surface_play():
+func toggle_surface_fx():
  if test_mode or mode!="LIVE":return
- if lab.solver.heat_on or not lab.paused:
-  event_log("Finish or stop legacy run before opening independent surface play");return
- release_knobs()
- show_page("SURFACE_PLAY")
- var overlay:Control=page()
- var h:HBoxContainer=header(overlay,"3D SURFACE PLAY / LEGACY SIMULATION PAUSED")
- var panel:VBoxContainer=stack(region(overlay,.12,.13,.76,.83))
- var demo=preload("res://weld_ripple_demo.gd").new()
- demo.spatial_preview=true
- demo.size_flags_vertical=Control.SIZE_EXPAND_FILL
- panel.add_child(demo)
- key(h,"RIPPLE",func():demo.new_ripple())
- key(h,"CLEAR",func():demo.clear_surface())
- key(h,"BACK",func():
-  overlay.hide()
-  overlay.process_mode=Node.PROCESS_MODE_DISABLED
-  overlay.queue_free()
-  show_page("LIVE")
-  event_log("Independent 3D surface closed; original workpiece preserved")
- )
- txt(panel,"Click or drag the surface. Independent graphics field; original gameplay state preserved.",12)
+ var enable:bool=not is_instance_valid(lab.live_surface_feed)
+ if lab.set_live_surface_fx(enable):
+  event_log("Live surface FX "+("ON" if enable else "OFF")+" / optical detail only")
+ else:event_log("Surface FX unavailable; original optical view retained")
 
 func toggle_perf():
  if test_mode:return
@@ -760,6 +743,7 @@ func toggle_live_gpu_preview():
 func show_page(next:String):
  if next!="LIVE":
   close_live_gpu_preview()
+  if not test_mode and is_instance_valid(lab.live_surface_feed):lab.set_live_surface_fx(false)
   if not test_mode and lab.perf_enabled:toggle_perf()
  mode=next
  home.visible=next=="HOME";setup.visible=next=="SETUP";live.visible=next=="LIVE";review.visible=next=="REVIEW"
