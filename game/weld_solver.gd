@@ -57,6 +57,31 @@ var freeze_revision:int=0
 var render_pixels:PackedFloat32Array
 var render_dirty:Rect2i=Rect2i()
 var surface=Fine.new()
+# Periodic ring of unique cells; duplicate endpoint is render-only.
+var pipe_cells:int=0
+var pipe_wall_mm:float=3.175
+var pipe_length_mm:float=101.6
+func pipe_mode()->bool:return pipe_cells>0
+func circumference()->float:return float(pipe_cells)*DX
+func pipe_radius()->float:return circumference()/TAU
+func pipe_rpm()->float:return travel*60.0/maxf(circumference(),.001)
+func start_coordinate()->float:return 0.0 if pipe_mode() else START
+func configure_pipe(enabled:bool,diameter_in:float=2.0,wall_in:float=.125,length_in:float=4.0):
+ pipe_cells=clampi(roundi(diameter_in*25.4*PI/DX),80,NX-1) if enabled else 0
+ pipe_wall_mm=clampf(wall_in*25.4,1.0,maxf(1.0,pipe_radius()*.45)) if enabled else 3.175
+ pipe_length_mm=clampf(length_in*25.4,WIDTH+4.0,152.4)
+ surface.period_x=pipe_cells*Fine.REFINE
+ reset();heat_on=false;stopped=true
+func periodic_delta(x:float)->float:
+ return fposmod(x+circumference()*.5,circumference())-circumference()*.5 if pipe_mode() else x
+func work_height(x:float,z:float)->float:
+ if not pipe_mode():return surface.sample(x,z)
+ var dx=periodic_delta(x-torch_x)
+ var r=pipe_radius()
+ if absf(dx)>=r:return -r
+ var s= torch_x+r*asin(clampf(dx/r,-1.0,1.0))
+ var outer=r+surface.sample(s,z)
+ return sqrt(maxf(0.0,outer*outer-dx*dx))-r
 var elapsed:float=0
 var pass_started:float=0.0
 var pass_origin:float=START
@@ -171,7 +196,7 @@ func set_speed_ipm(value:float):
 func jog(direction:int):
  travel_hold=true
  if not jog_pending:jog_target=torch_x
- jog_target=clampf(jog_target+float(direction)*JOG_MM,START,END)
+ jog_target=jog_target+float(direction)*JOG_MM if pipe_mode() else clampf(jog_target+float(direction)*JOG_MM,START,END)
  jog_pending=absf(jog_target-torch_x)>.00001
 func resume_travel():
  jog_pending=false;jog_target=torch_x;travel_hold=false
@@ -194,8 +219,8 @@ func reset():
  rod_heat=0.0;rod_temperature=AMBIENT;rod_force=0.0;rod_deflection=Vector2.ZERO;rod_tip_cached=rod_free_tip();rod_state="FREE"
  rod_attached=0.0;rod_falling=0.0;rod_spilled=0.0;rod_drops.clear();rod_drop_count=0;rod_arc_power=0.0
  rod_drop_position=Vector3.ZERO;rod_drop_velocity=Vector3.ZERO
- pass_started=0.0;pass_origin=START;pass_count=0;cross_center=0.0;pass_deposit_start=0.0
- elapsed=0;torch_x=START;heat_on=true;stopped=false;deposited=0;energy_in=0;wire_energy=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;active_lo=NX;active_hi=0;travel_hold=false;jog_target=START;jog_pending=false
+ pass_started=0.0;pass_origin=start_coordinate();pass_count=0;cross_center=0.0;pass_deposit_start=0.0
+ elapsed=0;torch_x=start_coordinate();heat_on=true;stopped=false;deposited=0;energy_in=0;wire_energy=0;rejected=0;max_temp=AMBIENT;pool_cells=0;pool_width=0;active_lo=NX;active_hi=0;travel_hold=false;jog_target=start_coordinate();jog_pending=false
 # Operator X is transverse/cross-slide (world Z); Y is vertical.
 # The independent wire stick moves the nozzle relative to the torch.
 # Stick magnitude is a rate command in mm/s, not a new absolute target.
@@ -218,21 +243,21 @@ func apply_operator_axes(dt:float)->bool:
 func pass_time()->float:return elapsed-pass_started
 func position_pass(x:float,z:float)->bool:
  if heat_on:return false
- torch_x=clampf(x,START,END);cross_center=clampf(z,-8.0,8.0);torch_z=cross_center
+ torch_x=x if pipe_mode() else clampf(x,START,END);cross_center=clampf(z,-8.0,8.0);torch_z=cross_center
  jog_target=torch_x;jog_pending=false;travel_hold=true
  advance_wire(0.0);update_avc(0.0)
  return true
 func begin_pass(length_mm:float)->bool:
- if heat_on or torch_x>=END-.5:return false
+ if heat_on or (not pipe_mode() and torch_x>=END-.5):return false
  pass_origin=torch_x;pass_started=elapsed;pass_deposit_start=deposited
- program_end=minf(END,torch_x+maxf(.5,length_mm))
+ program_end=torch_x+maxf(.5,length_mm) if pipe_mode() else minf(END,torch_x+maxf(.5,length_mm))
  cross_center=clampf(cross_center,-8.0,8.0);torch_z=cross_center;weave_phase=0.0
  pass_count+=1;stopped=false;heat_on=true
  arc_gap=ARC_NOMINAL_GAP+avc_offset-surface.sample(torch_x,torch_z)
  voltage=arc_voltage_at(actual_current(),arc_gap);avc_feedback=arc_voltage_at(current,arc_gap)
  resume_travel()
  return true
-func index(x:int,z:int)->int:return z*NX+x
+func index(x:int,z:int)->int:return z*NX+(posmod(x,pipe_cells) if pipe_mode() else x)
 func kelvin(e:float)->float:
  if e<=HS:return AMBIENT+e/CAP
  if e<HL:return TS+(TL-TS)*(e-HS)/(HL-HS)
@@ -278,7 +303,7 @@ func rod_contact_x()->float:
 func rod_axis_clearance(length_mm:float)->float:
  var tip=rod_tip_at(length_mm)
  var rim_x=tip.x+wire_diameter*.5*Fine.WIRE_SIN
- return tip.y+avc_offset-rod_rim_height()-surface.sample(torch_x+rim_x,torch_z)
+ return tip.y+avc_offset-rod_rim_height()-work_height(torch_x+rim_x,torch_z)
 func rod_remaining_mm()->float:
  return maxf(0.0,filler_supply_mm-(deposited+rod_attached+rod_falling+rod_spilled)/wire_area())
 func rod_supply_available()->float:
@@ -286,12 +311,12 @@ func rod_supply_available()->float:
 func rod_radius_mm(volume_mm3:float)->float:
  return pow(maxf(0.0,volume_mm3)*3.0/(4.0*PI),1.0/3.0)
 func rod_clearance()->float:
- return rod_tip_cached.y+avc_offset-rod_rim_height()-surface.sample(torch_x+rod_contact_x(),torch_z)
+ return rod_tip_cached.y+avc_offset-rod_rim_height()-work_height(torch_x+rod_contact_x(),torch_z)
 func rod_phase_at(x_mm:float,z_mm:float)->float:
- var u=clampf(x_mm/DX,0.0,float(NX-1))
+ var u=fposmod(x_mm/DX,float(pipe_cells)) if pipe_mode() else clampf(x_mm/DX,0.0,float(NX-1))
  var v=clampf(z_mm/DX+float(NZ-1)*.5,0.0,float(NZ-1))
  var x=floori(u);var z=floori(v)
- var x1=mini(x+1,NX-1);var z1=mini(z+1,NZ-1)
+ var x1=x+1 if pipe_mode() else mini(x+1,NX-1);var z1=mini(z+1,NZ-1)
  return lerpf(lerpf(liquid[index(x,z)],liquid[index(x1,z)],u-x),lerpf(liquid[index(x,z1)],liquid[index(x1,z1)],u-x),v-z)
 func rod_wet_fraction()->float:
  # Sample finite projected end face, not a single thermal cell.
@@ -342,7 +367,8 @@ func advance_rod_drop()->Vector4:
  var r=rod_radius_mm(rod_falling)
  rod_drop_velocity.y-=Fine.G*1000.0*DT
  rod_drop_position+=rod_drop_velocity*DT
- var work=surface.sample(rod_drop_position.x,rod_drop_position.z)
+ if pipe_mode() and heat_on and not travel_hold and pass_time()>preheat_seconds:rod_drop_position.x+=travel*DT
+ var work=work_height(rod_drop_position.x,rod_drop_position.z)
  if rod_drop_position.y-r>work:return Vector4.ZERO
  var hit=Vector4(rod_drop_position.x,work,rod_drop_position.z,rod_falling)
  rod_falling=0.0
@@ -449,7 +475,7 @@ func advance():
  elif not weave_enabled:
   torch_z=move_toward(torch_z,cross_center,DT*3.0)
  update_avc(DT)
- var cx=int(torch_x/DX)
+ var cx=int(fposmod(torch_x,circumference())/DX) if pipe_mode() else int(torch_x/DX)
  var target_lo=maxi(1,cx-13)
  var target_hi=mini(NX-2,cx+13)
  # Expand around either direction of travel, retain the entire warm wake.
@@ -457,8 +483,8 @@ func advance():
  active_lo=mini(active_lo,target_lo);active_hi=maxi(active_hi,target_hi)
  while active_lo<target_lo and column_cold(active_lo):active_lo+=1
  while active_hi>target_hi and column_cold(active_hi):active_hi-=1
- var lo=active_lo
- var hi=active_hi
+ var lo=0 if pipe_mode() else active_lo
+ var hi=pipe_cells-1 if pipe_mode() else active_hi
  var a=DIFF*CAP/(DX*DX)
  var total_power=arc_power(DT)*efficiency if heat_on else 0.0
  rod_arc_power=clampf(rod_arc_heating(),0.0,total_power)
@@ -466,8 +492,8 @@ func advance():
  # Integrate the Gaussian over the finite grid to conserve input energy.
  var sigma=2.25
  var radius=8.0
- var xs=maxi(lo,int(floor((torch_x-radius)/DX)))
- var xe=mini(hi,int(ceil((torch_x+radius)/DX)))
+ var xs=lo if pipe_mode() else maxi(lo,int(floor((torch_x-radius)/DX)))
+ var xe=hi if pipe_mode() else mini(hi,int(ceil((torch_x+radius)/DX)))
  # Separable Gaussian: exactly the same normalized heat source, but
  # exponentials scale with row+column count instead of their product.
  var gx=PackedFloat64Array();gx.resize(NX)
@@ -477,7 +503,8 @@ func advance():
   var sum_x:float=0.0
   var sum_z:float=0.0
   for x in range(xs,xe+1):
-   var px=float(x)*DX-torch_x
+   var px=periodic_delta(float(x)*DX-torch_x)
+   if absf(px)>radius:continue
    gx[x]=exp(-px*px/(2.0*sigma*sigma));sum_x+=gx[x]
   for z in range(1,NZ-1):
    var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
@@ -492,7 +519,7 @@ func advance():
   for x in range(lo,hi+1):
    var i=z*NX+x
    var t=temp[i]
-   var lap=temp[i-1]+temp[i+1]+temp[i-NX]+temp[i+NX]-4.0*t
+   var lap=temp[index(x-1,z)]+temp[index(x+1,z)]+temp[i-NX]+temp[i+NX]-4.0*t
    var input=row_power*gx[x]
    enthalpy[i]=maxf(0.0,enthalpy[i]+DT*(a*lap+input-LOSS*CAP*(t-AMBIENT)))
  render_dirty=render_dirty.merge(Rect2i(lo,1,hi-lo+1,NZ-2)) if render_dirty.has_area() else Rect2i(lo,1,hi-lo+1,NZ-2)
@@ -557,12 +584,12 @@ func advance():
  var total:float=0.0
  var available:float=0.0
  if offered>0.0 or (wire_in_contact and rod_attached>0.0):
-  var wx=clampi(roundi((torch_x+transfer_x)/DX),1,NX-2)
+  var wx=posmod(roundi((torch_x+transfer_x)/DX),pipe_cells) if pipe_mode() else clampi(roundi((torch_x+transfer_x)/DX),1,NX-2)
   var wz=clampi(roundi(float(NZ-1)*.5+torch_z/DX),1,NZ-2)
   for z in range(maxi(1,wz-2),mini(NZ-2,wz+2)+1):
-   for x in range(maxi(1,wx-3),mini(NX-2,wx+3)+1):
+   for x in range(wx-3 if pipe_mode() else maxi(1,wx-3),wx+4 if pipe_mode() else mini(NX-2,wx+3)+1):
     var wi=index(x,z)
-    var px=(float(x)*DX-torch_x-transfer_x)*Fine.WIRE_SIN
+    var px=periodic_delta(float(x)*DX-torch_x-transfer_x)*Fine.WIRE_SIN
     var pz=(float(z)-float(NZ-1)*.5)*DX-torch_z
     var r2=px*px+pz*pz
     if r2>=2.25 or liquid[wi]<Fine.LIQ:continue
@@ -639,10 +666,31 @@ func image()->Image:
    render_pixels[i*4+1]=clampf((temp[i]-AMBIENT)/2500.0,0.0,1.0)
    render_pixels[i*4+2]=liquid[i]
    render_pixels[i*4+3]=clampf((peak[i]-AMBIENT)/2500.0,0.0,1.0)
+ if pipe_mode():
+  for z in range(NZ):
+   for k in range(4):render_pixels[(z*NX+pipe_cells)*4+k]=render_pixels[z*NX*4+k]
  render_dirty=Rect2i()
  var result=Image.create_from_data(NX,NZ,false,Image.FORMAT_RGBAF,render_pixels.to_byte_array())
  result.convert(Image.FORMAT_RGBAH)
  return result
+func validate_pipe()->bool:
+ var p=get_script().new()
+ p.configure_pipe(true,2.0,.125,4.0)
+ if absf(p.circumference()-PI*50.8)>DX*.51 or p.index(-1,17)!=p.index(p.pipe_cells-1,17):return false
+ p.heat_on=true;p.stopped=false;p.travel_hold=true;p.avc_enabled=false
+ p.current=160.0;p.voltage_setpoint=arc_voltage_at(160.0,2.0)
+ for k in range(100):p.advance()
+ if p.temp[p.index(1,17)]<1000.0 or absf(p.temp[p.index(1,17)]-p.temp[p.index(-1,17)])>1.0:return false
+ if absf(p.surface.sample(-.2,0)-p.surface.sample(p.circumference()-.2,0))>.00001:return false
+ p.heat_on=false;p.stopped=true
+ p.position_pass(p.circumference()-.5,0.0)
+ p.preheat_seconds=0.0;p.set_speed_ipm(20.0)
+ if not p.begin_pass(p.circumference()):return false
+ if absf(p.program_end-p.pass_origin-p.circumference())>.0001:return false
+ for k in range(10):p.advance()
+ if p.torch_x<=p.circumference():return false
+ print("WELD PIPE PASS periodic conduction, wrapped contact sampling, unbounded travel and full revolution command; OD in=",2.0*p.pipe_radius()/25.4)
+ return true
 func validate()->bool:
  var t=get_script().new()
  # Check enthalpy landmarks and stable explicit conduction coefficient.
@@ -792,8 +840,8 @@ func validate()->bool:
   joules+=tracked.arc_power(DT)*DT
   v_lo=minf(v_lo,tracked.voltage);v_hi=maxf(v_hi,tracked.voltage)
  if absf(tracked.avc_offset)>.00001 or absf(v_hi-v_lo-1.56)>.0001:return false
- var expected=.4*200.0*arc_voltage_at(200.0,2.0)+.6*80.0*arc_voltage_at(80.0,2.0)
- if absf(joules-expected)>.001:return false
+ var pulse_expected:float=.4*200.0*arc_voltage_at(200.0,2.0)+.6*80.0*arc_voltage_at(80.0,2.0)
+ if absf(joules-pulse_expected)>.001:return false
  print("WELD ARC MODEL PASS published voltage-gap correlation, pulse compensated AVC, correlated I*V energy; gap=",tracked.arc_gap," voltage swing=",v_hi-v_lo," joules=",joules)
  var oscillation=get_script().new()
  oscillation.weave_enabled=true

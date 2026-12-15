@@ -50,6 +50,11 @@ var mode:String="HOME"
 var stage:String="READY"
 var live:Control
 var home:Control
+var workpiece_label:Label
+var pipe_dialog:ConfirmationDialog
+var pipe_diameter:SpinBox
+var pipe_wall:SpinBox
+var pipe_length:SpinBox
 var setup:Control
 var review:Control
 var editor:Dictionary={}
@@ -282,8 +287,33 @@ func build_home():
  r=row(v)
  key(r,"SETUP / JOG",func():enter_manual(),Color("#44484a"),42)
  key(r,"LAST RESULT",func():show_review(),Color("#44484a"),42)
- txt(v,"304L stainless  •  Bead on plate  •  0.035 in filler",17)
+ r=row(v)
+ key(r,"NEW PLATE",func():select_workpiece(false),Color("#44484a"),34)
+ key(r,"NEW ROTATING PIPE",func():open_pipe_setup(),Color("#44484a"),34)
+ workpiece_label=txt(v,"304L stainless  /  Plate  /  .035 in filler",15)
  txt(v,"Program setup, live control and review use the same physical simulation.",14,Color("#a5b6c6"))
+
+func open_pipe_setup():
+ if emergency or lab.solver.heat_on:return
+ if not is_instance_valid(pipe_dialog):
+  pipe_dialog=ConfirmationDialog.new();add_child(pipe_dialog)
+  pipe_dialog.title="Rotating pipe / 1G"
+  pipe_dialog.dialog_text="New workpiece clears previous deposits."
+  var v=stack(pipe_dialog)
+  var r=row(v);txt(r,"Outside diameter (in)");pipe_diameter=number(r,.86,2.13,.01,2.0)
+  r=row(v);txt(r,"Wall thickness (in)");pipe_wall=number(r,.04,.25,.005,.125)
+  r=row(v);txt(r,"Pipe length (in)");pipe_length=number(r,1.4,6.0,.1,4.0)
+  pipe_dialog.confirmed.connect(func():select_workpiece(true))
+ pipe_dialog.popup_centered(Vector2i(420,220))
+
+func select_workpiece(enabled:bool):
+ if emergency or lab.solver.heat_on:return
+ if test_mode:lab.solver.configure_pipe(enabled)
+ else:lab.configure_workpiece(enabled,pipe_diameter.value if enabled else 2.0,pipe_wall.value if enabled else .125,pipe_length.value if enabled else 4.0)
+ halt();apply_program();lab.paused=true;lab.accum=0.0;lab.state_dirty=true;stage="READY"
+ workpiece_label.text=("304L pipe / %.3f in OD / %.3f in wall"%[2.0*lab.solver.pipe_radius()/25.4,lab.solver.pipe_wall_mm/25.4]) if enabled else "304L stainless / Plate / .035 in filler"
+ event_log("New workpiece / prior passes cleared")
+ show_page("HOME")
 
 func number(parent:Control,minimum:float,maximum:float,step:float,value:float)->SpinBox:
  var s=SpinBox.new();parent.add_child(s);s.min_value=minimum;s.max_value=maximum;s.step=step;s.value=value
@@ -644,7 +674,8 @@ func enter_manual():
 func start_run():
  if emergency or stage=="WELD" or stage=="PREHEAT" or stage=="HOLD" or stage=="COOLING" or stage=="MANUAL":return
  if live_values.is_empty():apply_program()
- if not lab.solver.begin_pass(float(settings["length"])*25.4):
+ var run_length:float=lab.solver.circumference() if lab.solver.pipe_mode() else float(settings["length"])*25.4
+ if not lab.solver.begin_pass(run_length):
   event_log("Reposition travel before START");return
  lab.paused=false;lab.accum=0.0;lab.state_dirty=true
  stock_alarm=false;feed_stall_time=0.0;feed_stall_logged=false
@@ -652,7 +683,7 @@ func start_run():
 
 func return_start():
  if emergency or lab.solver.heat_on or stage=="COOLING":return
- lab.solver.position_pass(Solver.START,lab.solver.cross_center)
+ lab.solver.position_pass(lab.solver.start_coordinate(),lab.solver.cross_center)
  lab.state_dirty=true;lab.paused=true;stage="READY"
  event_log("Return X / plate preserved")
 
@@ -661,7 +692,7 @@ func request_new_plate():
  if test_mode:return
  if not is_instance_valid(new_plate_dialog):
   new_plate_dialog=ConfirmationDialog.new();add_child(new_plate_dialog)
-  new_plate_dialog.dialog_text="Discard all passes and replace the plate?"
+  new_plate_dialog.dialog_text="Discard all passes and replace this workpiece?"
   new_plate_dialog.confirmed.connect(new_plate)
  new_plate_dialog.popup_centered()
 
@@ -670,7 +701,7 @@ func new_plate():
  halt();lab.solver.reset();apply_program();halt()
  lab.paused=true;lab.accum=0.0;lab.state_dirty=true
  stage="READY";graph.samples.clear();graph.queue_redraw()
- event_log("New plate / previous passes cleared")
+ event_log("New workpiece / previous passes cleared")
 
 func stop_run():
  halt();lab.paused=false;stage="COOLING";event_log("STOP / arc and travel off")
@@ -755,7 +786,7 @@ func show_review():
  if lab.solver.heat_on:event_log("STOP weld before review");return
  halt();lab.paused=true
  var s=lab.solver
- review_text.text="Program: %s\nTravel: %.2f in   |   Filler deposited: %.4f in³\nPeak currently: %.0f °F   |   Spilled filler: %.4f in³\nVolume balance: %.6f in³\nResult is simulated, not a weld qualification."%[active_program,(s.torch_x-Solver.START)/25.4,s.deposited/16387.064,s.max_temp*1.8-459.67,s.rod_spilled/16387.064,absf(s.volume()-s.deposited)/16387.064]
+ review_text.text="Program: %s\nTravel: %.2f in   |   Filler deposited: %.4f in³\nPeak currently: %.0f °F   |   Spilled filler: %.4f in³\nVolume balance: %.6f in³\nResult is simulated, not a weld qualification."%[active_program,(s.torch_x-s.pass_origin)/25.4,s.deposited/16387.064,s.max_temp*1.8-459.67,s.rod_spilled/16387.064,absf(s.volume()-s.deposited)/16387.064]
  show_page("REVIEW")
 
 func tick(dt:float):
@@ -792,6 +823,7 @@ func tick(dt:float):
  live_status.text=stage+"\n"+("ARC ON" if s.heat_on else "ARC OFF")+"  /  "+("AVC OVERRIDE" if s.avc_manual_override else ("AVC AUTO" if s.avc_enabled else "AVC OFF"))
  live_status.text+="\nGAP %.3f in"%(s.arc_gap/25.4)
  if s.pulse_enabled and s.heat_on:live_status.text+="\nAVC REF %.1f V"%s.avc_feedback
+ if s.pipe_mode():live_status.text+="\nPIPE %.2f RPM / %.0f°"%[s.pipe_rpm() if s.heat_on and not s.travel_hold else 0.0,fposmod(s.torch_x/s.circumference()*360.0,360.0)]
  live_status.add_theme_color_override("font_color",Color("#ef9a94") if emergency else (Color("#a5d7b1") if s.heat_on else Color("#d2d6d3")))
  home_button.disabled=s.heat_on;edit_button.disabled=s.heat_on;setup_button.disabled=s.heat_on;weld_button.disabled=s.heat_on
  avc_button.text="AVC: MANUAL Y" if s.avc_manual_override else ("AVC: "+("ON" if s.avc_enabled else "OFF"))
@@ -804,7 +836,7 @@ func tick(dt:float):
  estop_button.text="RESET E-STOP" if emergency else "E-STOP"
  start_button.disabled=emergency or stage in ["PREHEAT","WELD","HOLD","COOLING","MANUAL"]
  stop_button.disabled=emergency or stage not in ["PREHEAT","WELD","HOLD"]
- readout.text="Gap %.3f in  |  Y %+.3f in\nTravel %.2f in  |  %.0f steps/s\nPool %.3f in  |  %.0f °F\nFiller .035 in  |  %s\nNozzle X %+.3f  Y %+.3f in\nDeposit %.4f in³\nStock %.1f in\nFed %.2f in / %.5f in³/s\nCross %+.3f in"%[s.arc_gap/25.4,s.avc_offset/25.4,(s.torch_x-Solver.START)/25.4,lab.sim_rate,s.pool_width/25.4,s.max_temp*1.8-459.67,s.rod_state,s.rod_x/25.4,s.rod_height/25.4,s.deposited/16387.064,s.rod_supply_available()/25.4,s.wire_motor_mm/25.4,s.wire_transfer_rate/16387.064,s.cross_center/25.4]
+ readout.text="Gap %.3f in  |  Y %+.3f in\nTravel %.2f in  |  %.0f steps/s\nPool %.3f in  |  %.0f °F\nFiller .035 in  |  %s\nNozzle X %+.3f  Y %+.3f in\nDeposit %.4f in³\nStock %.1f in\nFed %.2f in / %.5f in³/s\nCross %+.3f in"%[s.arc_gap/25.4,s.avc_offset/25.4,(s.torch_x-s.pass_origin)/25.4,lab.sim_rate,s.pool_width/25.4,s.max_temp*1.8-459.67,s.rod_state,s.rod_x/25.4,s.rod_height/25.4,s.deposited/16387.064,s.rod_supply_available()/25.4,s.wire_motor_mm/25.4,s.wire_transfer_rate/16387.064,s.cross_center/25.4]
  trace_clock+=meter_dt
  if trace_clock>=.20:
   trace_clock=0.0

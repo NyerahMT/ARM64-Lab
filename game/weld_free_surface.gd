@@ -29,6 +29,13 @@ const MU0:float=1.25663706212e-6
 const SUBSTEPS:int=4
 const WIRE_SIN:float=10.0/sqrt(13.6*13.6+10.0*10.0)
 # Effective shallow molten depth, not a penetration prediction.
+var period_x:int=0
+var pipe_center_mm:float=0.0
+func wrap_delta(x:float)->float:
+ var c=float(period_x)*DX
+ return fposmod(x+c*.5,c)-c*.5 if period_x>0 else x
+func x_left(i:int)->int:return i+period_x-1 if period_x>0 and i%NX==0 else i-1
+func x_right(i:int)->int:return i-period_x+1 if period_x>0 and i%NX==period_x-1 else i+1
 var gamma_slope:float=DGAMMA_DT
 var arc_peak_pa:float=0.0
 var arc_center_mm:float=0.0
@@ -66,21 +73,23 @@ func reset():
  optical_pair.resize(N*2);optical_pair.fill(0.0)
  optical_dirty=Rect2i(0,0,NX,NZ);optical_last=Rect2i()
  optical_raw.resize(N);optical_raw.fill(0.0)
-func idx(x:int,z:int)->int:return z*NX+x
+func idx(x:int,z:int)->int:return z*NX+(posmod(x,period_x) if period_x>0 else x)
 func coarse_sample(data:PackedFloat32Array,x:int,z:int)->float:
  var u=float(x)/REFINE;var v=float(z)/REFINE
  var ix=floori(u);var iz=floori(v)
- var jx=mini(ix+1,CX-1);var jz=mini(iz+1,CZ-1)
+ var jx=posmod(ix+1,period_x/REFINE) if period_x>0 else mini(ix+1,CX-1);var jz=mini(iz+1,CZ-1)
  var a=lerpf(data[iz*CX+ix],data[iz*CX+jx],u-ix)
  var b=lerpf(data[jz*CX+ix],data[jz*CX+jx],u-ix)
  return lerpf(a,b,v-iz)
 func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,bounds:Rect2i,torch_x:float,wire_x:float,feed_volume:float,heat_on:bool,current:float,dt:float,wire_radius:float=.4445,torch_z:float=0.0,rod_force_n:float=0.0,source_z:float=INF):
  last_retained=0.0;last_rejected=feed_volume
+ pipe_center_mm=torch_x
  var active=Rect2i()
  if bounds.has_area():
-  var x0=maxi(1,(bounds.position.x-1)*REFINE)
+  var x0=0 if period_x>0 and bounds.position.x==0 else maxi(1,(bounds.position.x-1)*REFINE)
   var z0=maxi(1,(bounds.position.y-1)*REFINE)
-  var x1=mini(NX-1,(bounds.end.x+1)*REFINE)
+  var x1=mini(period_x if period_x>0 else NX-1,(bounds.end.x+1)*REFINE)
+  if period_x>0 and (x0<=REFINE or x1>=period_x-REFINE):x0=0;x1=period_x
   var z1=mini(NZ-1,(bounds.end.y+1)*REFINE)
   active=Rect2i(x0,z0,x1-x0,z1-z0)
  # Clear momentum outside the live footprint, including a pool that just froze.
@@ -106,7 +115,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  var deposit_nodes=PackedInt32Array()
  var arc_x=PackedFloat64Array();arc_x.resize(active.size.x)
  for x in range(active.position.x,active.end.x):
-  var ax=(float(x)*DX-torch_x)*.001
+  var ax=wrap_delta(float(x)*DX-torch_x)*.001
   arc_x[x-active.position.x]=exp(-ax*ax/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
  for z in range(active.position.y,active.end.y):
   var pz=(float(z)-(NZ-1)*.5)*DX-torch_z
@@ -126,11 +135,11 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
    # Finite contact load displaces liquid through the same conservative
    # pressure solver. Solid cells stay immobile; no fictitious gouging.
    if rod_force_n>0.0 and phase[i]>LIQ:
-    var rx=(float(x)*DX-wire_x)*.001
+    var rx=wrap_delta(float(x)*DX-wire_x)*.001
     var radius_m=maxf(wire_radius*.001,.0002)
     arc_pressure[i]+=rod_force_n/(TAU*radius_m*radius_m)*exp(-(rx*rx+pz*pz*.000001)/(2.0*radius_m*radius_m))
    if feed_volume>0.0:
-    var px=float(x)*DX-wire_x
+    var px=wrap_delta(float(x)*DX-wire_x)
     # The projected wire and its short melt meniscus have finite area.
     # A partially frozen contact cannot concentrate the entire feed volume
     # into a single liquid cell: integrate actual liquid overlap.
@@ -167,7 +176,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
   var x=i%NX
   var z:int=floori(float(i)/NX)
   var flags:int=0
-  if x<active.end.x-1 and phase[i+1]>=LIQ:flags|=1
+  if (x<active.end.x-1 or (period_x>0 and x==period_x-1 and active.position.x==0)) and phase[x_right(i)]>=LIQ:flags|=1
   if z<active.end.y-1 and phase[i+NX]>=LIQ:flags|=2
   edge_flags[k]=flags
   # Clear face history even if only the receiving cell froze.
@@ -179,11 +188,11 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
    var i=wet_nodes[k]
    var flags=edge_flags[k]
    if sub%2==0:
-    if (flags&1)!=0:flux_x[i]=move_edge(i,i+1,flux_x[i],sub_dt)
+    if (flags&1)!=0:flux_x[i]=move_edge(i,x_right(i),flux_x[i],sub_dt)
     if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,flux_z[i],sub_dt)
    else:
     if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,flux_z[i],sub_dt)
-    if (flags&1)!=0:flux_x[i]=move_edge(i,i+1,flux_x[i],sub_dt)
+    if (flags&1)!=0:flux_x[i]=move_edge(i,x_right(i),flux_x[i],sub_dt)
  if count>0 or last_retained>0.0:
   height_revision+=1
   mark_optical_dirty(active)
@@ -205,8 +214,15 @@ func pressure(i:int)->float:
  # d(surface area)/d(volume) plus hydrostatic and arc pressure, in Pa.
  # The discrete nonlinear area gradient remains bounded at steep slopes.
  var h=height[i]
- var cap=(slope_term(h-height[i-1])+slope_term(h-height[i+1])+slope_term(h-height[i-NX])+slope_term(h-height[i+NX]))*gamma_at(i)/DX_M
- return RHO*G*h*.001+cap+arc_pressure[i]
+ var cap=(slope_term(h-height[x_left(i)])+slope_term(h-height[x_right(i)])+slope_term(h-height[i-NX])+slope_term(h-height[i+NX]))*gamma_at(i)/DX_M
+  # Gravity potential follows the rotating ring; cylindrical curvature
+ # adds a first-order radial curvature correction (thin-layer model).
+ var y_mm=h
+ if period_x>0:
+  var r=float(period_x)*DX/TAU
+  y_mm=(r+h)*cos(wrap_delta(float(i%NX)*DX-pipe_center_mm)/r)-r
+  cap+=gamma_at(i)*1000.0/maxf(r+h,.1)
+ return RHO*G*y_mm*.001+cap+arc_pressure[i]
 # Temperature dependence is a provisional Arrhenius-like rational
 # approximation, anchored to published 304 nominal viscosity at liquidus.
 # Its slope is NOT a measured 304L/308L material curve.
@@ -258,12 +274,12 @@ func slope_derivative(dh:float)->float:
  return 1.0/(d*sqrt(d))
 func local_stiffness(i:int)->float:
  var h=height[i]
- return slope_derivative(h-height[i-1])+slope_derivative(h-height[i+1])+slope_derivative(h-height[i-NX])+slope_derivative(h-height[i+NX])
+ return slope_derivative(h-height[x_left(i)])+slope_derivative(h-height[x_right(i)])+slope_derivative(h-height[i-NX])+slope_derivative(h-height[i+NX])
 func sample(x_mm:float,z_mm:float)->float:
- var u=clampf(x_mm/DX,0.0,float(NX-1))
+ var u=fposmod(x_mm/DX,float(period_x)) if period_x>0 else clampf(x_mm/DX,0.0,float(NX-1))
  var v=clampf(z_mm/DX+float(NZ-1)*.5,0.0,float(NZ-1))
  var ix=floori(u);var iz=floori(v)
- var jx=mini(ix+1,NX-1);var jz=mini(iz+1,NZ-1)
+ var jx=ix+1 if period_x>0 else mini(ix+1,NX-1);var jz=mini(iz+1,NZ-1)
  var a=lerpf(height[idx(ix,iz)],height[idx(jx,iz)],u-ix)
  var b=lerpf(height[idx(ix,jz)],height[idx(jx,jz)],u-ix)
  return lerpf(a,b,v-iz)
@@ -282,16 +298,19 @@ func surface_range()->Vector2:
 func mark_optical_dirty(changed:Rect2i):
  if not changed.has_area():return
  var padded=Rect2i(changed.position-Vector2i(2,1),changed.size+Vector2i(4,2)).intersection(Rect2i(0,0,NX,NZ))
+ if period_x>0:padded=Rect2i(0,padded.position.y,period_x+1,padded.size.y)
  optical_dirty=optical_dirty.merge(padded) if optical_dirty.has_area() else padded
 func optical_pending()->bool:
  return optical_dirty.has_area() or optical_last.has_area()
 func optical_prefilter(x:int,z:int)->float:
  var a=z*NX
+ if period_x>0:
+  return (height[idx(x-2,z)]+4.0*height[idx(x-1,z)]+6.0*height[idx(x,z)]+4.0*height[idx(x+1,z)]+height[idx(x+2,z)])/16.0
  var x0=maxi(0,x-2);var x1=maxi(0,x-1);var x3=mini(NX-1,x+1);var x4=mini(NX-1,x+2)
  return (height[a+x0]+4.0*height[a+x1]+6.0*height[a+x]+4.0*height[a+x3]+height[a+x4])/16.0
 func optical_image(snap:bool=false)->Image:
  var changed=optical_dirty
- if snap:changed=Rect2i(0,0,NX,NZ)
+ if snap:changed=Rect2i(0,0,period_x+1 if period_x>0 else NX,NZ)
  var work=changed
  if optical_last.has_area():work=work.merge(optical_last) if work.has_area() else optical_last
  # Copy preceding values before rebuilding any column, including the
@@ -370,7 +389,7 @@ func max_slope()->float:
  for z in range(1,NZ-1):
   for x in range(1,NX-1):
    var i=idx(x,z)
-   result=maxf(result,maxf(absf(height[i]-height[i+1]),absf(height[i]-height[i+NX]))/DX)
+   result=maxf(result,maxf(absf(height[i]-height[x_right(i)]),absf(height[i]-height[i+NX]))/DX)
  return result
 func validate()->bool:
  var m=idx(20,20);var n=m+1

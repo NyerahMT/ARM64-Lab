@@ -10,6 +10,11 @@ uniform vec2 grid_size = vec2(201.0,35.0);
 uniform vec2 physical_size = vec2(0.17,0.0289);
 uniform bool thermal_view=false;
 uniform bool eco_mode=false;
+uniform bool pipe_mode=false;
+uniform float pipe_radius=.0254;
+uniform float pipe_travel=0.0;
+uniform float pipe_cells=200.0;
+varying vec2 pipe_radial;
 uniform float thermal_radiance_gain=4.5;
 uniform float arc_radiance=1.0;
 varying vec3 eco_shape;
@@ -56,6 +61,7 @@ float height_read(vec2 uv){
  return mix(pair.r,pair.g,snapshot_mix);
 }
 float height_fetch(ivec2 uv){
+ if(pipe_mode){int n=int(pipe_cells*2.0);uv.x=((uv.x%n)+n)%n;}
  vec2 pair=texelFetch(surface_height,uv,0).rg;
  return mix(pair.r,pair.g,snapshot_mix);
 }
@@ -96,10 +102,10 @@ vec3 reconstructed_surface(vec2 uv){
  vec3 result=vec3(0.0);
  for(int k=0;k<4;k++){
   vec4 row=vec4(
-   height_fetch(clamp(b+ivec2(-1,k-1),lo,hi)),
-   height_fetch(clamp(b+ivec2(0,k-1),lo,hi)),
-   height_fetch(clamp(b+ivec2(1,k-1),lo,hi)),
-   height_fetch(clamp(b+ivec2(2,k-1),lo,hi)));
+   height_fetch(ivec2(pipe_mode?b.x-1:clamp(b.x-1,lo.x,hi.x),clamp(b.y+k-1,lo.y,hi.y))),
+   height_fetch(ivec2(pipe_mode?b.x:clamp(b.x,lo.x,hi.x),clamp(b.y+k-1,lo.y,hi.y))),
+   height_fetch(ivec2(pipe_mode?b.x+1:clamp(b.x+1,lo.x,hi.x),clamp(b.y+k-1,lo.y,hi.y))),
+   height_fetch(ivec2(pipe_mode?b.x+2:clamp(b.x+2,lo.x,hi.x),clamp(b.y+k-1,lo.y,hi.y))));
   float h=dot(row,wx);
   result+=vec3(h*wz[k],dot(row,dx)*wz[k],h*dz[k]);
  }
@@ -125,15 +131,23 @@ void vertex(){
  plate_pos=VERTEX.xz+vec2(MODEL_MATRIX[3].x,0.0);
  vec2 domain=plate_pos/physical_size+vec2(.5);
  field_uv=(domain*(grid_size-vec2(1.0))+vec2(.5))/grid_size;
- if(eco_mode){
+ if(pipe_mode){
+  field_uv=vec2((VERTEX.x/(6.28318530718*pipe_radius)*pipe_cells+.5)/grid_size.x,(domain.y*(grid_size.y-1.0)+.5)/grid_size.y);
+  eco_shape=reconstructed_surface(field_uv);
+  surface_y=eco_shape.x*.001;
+  float theta=(VERTEX.x-pipe_travel)/pipe_radius;
+  pipe_radial=vec2(sin(theta),cos(theta));
+  VERTEX.x=pipe_radial.x*(pipe_radius+surface_y);
+  VERTEX.y=pipe_radial.y*(pipe_radius+surface_y)-pipe_radius;
+  NORMAL=vec3(pipe_radial,0.0);
+ }else if(eco_mode){
   eco_shape=reconstructed_surface(field_uv);
   surface_y=eco_shape.x*.001;
  }else{
   surface_y=height_m(field_uv);
   eco_shape=vec3(surface_y*1000.0,0.0,0.0);
  }
- VERTEX.y+=surface_y;
- NORMAL=vec3(0.0,1.0,0.0);
+ if(!pipe_mode){VERTEX.y+=surface_y;NORMAL=vec3(0.0,1.0,0.0);pipe_radial=vec2(0.0,1.0);}
 }
 // Closest point between a half-ray and a finite segment. Integrate a
 // continuous angular footprint rather than drawing a binary white silhouette.
@@ -174,7 +188,7 @@ void fragment(){
  vec4 state=state_read(clamp(field_uv,vec2(0.0),vec2(1.0)));
  // Avoid additional reads on the untouched plate. The branch is below
  // any visible oxidation threshold, so it cannot create a color seam.
- if(thermal_view || state.a>.015){
+ if(!pipe_mode && (thermal_view || state.a>.015)){
   vec4 filtered=smooth_state(field_uv);
   // Thermal emission is strongly nonlinear in temperature. Do not
   // erase the hot center by averaging temperature across cold cells.
@@ -188,7 +202,7 @@ void fragment(){
  if(!thermal_view && (peak>800.0 || abs(surface_y)>.000001)){
   // Mobile computes the same continuous slopes per vertex and interpolates
   // them across the dense mesh, avoiding 16 reads for every covered pixel.
-  reconstructed=eco_mode?eco_shape:reconstructed_surface(field_uv);
+  reconstructed=(eco_mode||pipe_mode)?eco_shape:reconstructed_surface(field_uv);
  }
  float h=reconstructed.x;
  float melted=smoothstep(1450.0,1760.0,peak);
@@ -223,9 +237,10 @@ void fragment(){
  vec3 bitangent=normalize((VIEW_MATRIX*vec4(0.0,0.0,1.0,0.0)).xyz);
  if(!thermal_view){
   vec3 world_normal=normalize(vec3(-reconstructed.y,1.0,-reconstructed.z));
+  if(pipe_mode){vec2 r=normalize(pipe_radial);world_normal=normalize(vec3(r.x-reconstructed.y*r.y,r.y+reconstructed.y*r.x,-reconstructed.z));}
   NORMAL=normalize((VIEW_MATRIX*vec4(world_normal,0.0)).xyz);
   NORMAL=normalize(NORMAL+(tangent*detail.x+bitangent*detail.y)*.085*(1.0-melt)*(1.0-bead));
-  if(peak>800.0 || abs(h)>.001){
+  if(!pipe_mode && (peak>800.0 || abs(h)>.001)){
    AO=contact_occlusion(field_uv,reconstructed);
    AO_LIGHT_AFFECT=.60;
   }

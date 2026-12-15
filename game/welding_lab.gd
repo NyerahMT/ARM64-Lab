@@ -48,6 +48,10 @@ var nozzle_current:Vector3=Vector3.ZERO
 var foot_previous:float=0.0
 var foot_current:float=0.0
 var height_uploaded:int=-1
+var plate_body:Node3D
+var pipe_root:Node3D
+var pipe_previous:float=0.0
+var pipe_current:float=0.0
 var plate_tiles:Array[MeshInstance3D]=[]
 var plate_lod:Array[int]=[]
 var plate_mesh_low:ArrayMesh
@@ -120,7 +124,7 @@ func _ready():
  var args=OS.get_cmdline_user_args()
  smoke="--smoke" in args;visual="--visual" in args
  if smoke:
-  if solver.validate() and validate_plate_lod() and validate_thermal_radiance() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
+  if solver.validate() and solver.validate_pipe() and validate_plate_lod() and validate_thermal_radiance() and validate_hmi():print("WELD LAB SMOKE PASS");get_tree().quit()
   else:push_error("WELD LAB FAIL numerical regression");get_tree().quit(1)
   return
  lighting();architecture();light_lab();build_bench();build_plate();build_torch()
@@ -242,7 +246,7 @@ func build_plate():
  var steel=paint(Color("#666c70"),.38,.72)
  var width=.3048;var depth=.2032;var thickness=.0254
  var length=Solver.LENGTH*.001;var strip=Solver.WIDTH*.001
- box_part("304L plate",ORIGIN+Vector3(0,-thickness*.5-.001,0),Vector3(width,thickness-.002,depth),steel)
+ plate_body=box_part("304L plate",ORIGIN+Vector3(0,-thickness*.5-.001,0),Vector3(width,thickness-.002,depth),steel)
  # Shared tiled meshes: fine X/Z sampling around the camera, sparse
  # elsewhere. Identical Z samples at every seam; no cracks or overlays.
  var zs=plate_z_samples(depth,1)
@@ -279,6 +283,40 @@ func build_plate():
   else:surface_mat.set_shader_parameter("steel_"+item,tex_)
  print("WELD PBR PASS color, roughness, normal")
  print("WELD OPTICAL SURFACE stitched LOD; normal .10625 mm, macro .053125 mm, physical ",Solver.Fine.DX," mm")
+# Cylindrical outer wall uses the same displacement/thermal textures.
+# Its axial ends and bore are actual hollow geometry, not a solid cylinder.
+func configure_workpiece(enabled:bool,diameter:float,wall:float,length:float):
+ solver.configure_pipe(enabled,diameter,wall,length)
+ if not is_instance_valid(surface_mat):return
+ if is_instance_valid(pipe_root):pipe_root.queue_free();pipe_root=null
+ plate_body.visible=not enabled
+ for tile in plate_tiles:tile.visible=not enabled
+ surface_mat.set_shader_parameter("pipe_mode",enabled)
+ if enabled:
+  pipe_root=Node3D.new();add_child(pipe_root);pipe_root.position=ORIGIN
+  var r:float=solver.pipe_radius()*.001
+  var half:float=solver.pipe_length_mm*.0005
+  var inner:float=r-solver.pipe_wall_mm*.001
+  var zs=plate_z_samples(half*2.0,2)
+  var mesh=plate_tile_mesh(solver.circumference()*.001,solver.pipe_cells*4,zs)
+  # Convert centered parametric x into arc distance before shader bending.
+  var arrays=mesh.surface_get_arrays(0)
+  var vs:PackedVector3Array=arrays[Mesh.ARRAY_VERTEX]
+  for k in range(vs.size()):vs[k].x+=solver.circumference()*.0005
+  arrays[Mesh.ARRAY_VERTEX]=vs
+  var outer=ArrayMesh.new();outer.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+  outer.custom_aabb=AABB(Vector3(-r-.02,-2.0*r-.02,-half),Vector3(2.0*r+.04,2.0*r+.04,half*2.0))
+  var skin=MeshInstance3D.new();skin.mesh=outer;skin.material_override=surface_mat;pipe_root.add_child(skin)
+  var bore=MeshInstance3D.new()
+  bore.mesh=turned_mesh([Vector2(r,-half),Vector2(inner,-half),Vector2(inner,half),Vector2(r,half)],128)
+  bore.rotation.x=PI*.5;bore.position.y=-r
+  bore.material_override=paint(Color("#666c70"),.45,.9);pipe_root.add_child(bore)
+  surface_mat.set_shader_parameter("pipe_radius",r)
+  surface_mat.set_shader_parameter("pipe_cells",float(solver.pipe_cells))
+  surface_mat.set_shader_parameter("pipe_travel",0.0)
+ snapshot_time=-1.0;state_dirty=true;reset_camera()
+ print("WELD WORKPIECE ", "ROTATING PIPE" if enabled else "PLATE")
+
 func plate_z_samples(depth:float,refine:int)->PackedFloat32Array:
  var zs=PackedFloat32Array()
  zs.append(-depth*.5)
@@ -370,6 +408,7 @@ func set_eco(enabled:bool):
  work_light.shadow_enabled=overview and not enabled
 
 func update_plate_lod():
+ if solver.pipe_mode():return
  # Coarse 0.425 mm outside the inspection region, 0.10625 mm
  # in normal close view, 0.053125 mm only for the magnified pool.
  var center_offset=-.013 if overhead else -.010
@@ -592,7 +631,8 @@ func update_visuals(upload:bool=true):
    height_field.update(solver.surface.optical_image(snap))
    height_uploaded=solver.surface.height_revision
   pose_previous=pose_current;wire_previous=wire_current;nozzle_previous=nozzle_current;foot_previous=foot_current
-  pose_current=ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,solver.avc_offset*.001,solver.torch_z*.001)
+  pipe_previous=pipe_current;pipe_current=solver.torch_x*.001
+  pose_current=ORIGIN+Vector3(0.0 if solver.pipe_mode() else (solver.torch_x-Solver.LENGTH*.5)*.001,solver.avc_offset*.001,solver.torch_z*.001)
   var contact:Vector2=solver.wire_tip_mm()
   wire_current=Vector3(contact.x*.001,contact.y*.001,0)
   nozzle_current=Vector3(solver.rod_x*.001,solver.rod_height*.001,0)
@@ -601,11 +641,13 @@ func update_visuals(upload:bool=true):
   snapshot_clock=0.0;snapshot_time=solver.elapsed
   if snap:
    pose_previous=pose_current;wire_previous=wire_current;nozzle_previous=nozzle_current;foot_previous=foot_current
+   pipe_previous=pipe_current
    snapshot_clock=snapshot_duration
   state_dirty=false
  var blend=clampf(snapshot_clock/snapshot_duration,0.0,1.0)
  surface_mat.set_shader_parameter("snapshot_mix",blend)
  var p=pose_previous.lerp(pose_current,blend)
+ if solver.pipe_mode():surface_mat.set_shader_parameter("pipe_travel",lerpf(pipe_previous,pipe_current,blend))
  torch.position=p
  wire_tip=wire_previous.lerp(wire_current,blend)
  var nozzle_shift=nozzle_previous.lerp(nozzle_current,blend)
@@ -629,7 +671,7 @@ func update_visuals(upload:bool=true):
  fall_ball.visible=solver.rod_falling>.00001
  if fall_ball.visible:
   fall_ball.scale=Vector3.ONE*solver.rod_radius_mm(solver.rod_falling)*.001
-  fall_ball.position=ORIGIN+Vector3((solver.rod_drop_position.x-Solver.LENGTH*.5)*.001,solver.rod_drop_position.y*.001,solver.rod_drop_position.z*.001)
+  fall_ball.position=ORIGIN+Vector3(solver.periodic_delta(solver.rod_drop_position.x-solver.torch_x)*.001 if solver.pipe_mode() else (solver.rod_drop_position.x-Solver.LENGTH*.5)*.001,solver.rod_drop_position.y*.001,solver.rod_drop_position.z*.001)
  while spatter_nodes.size()>solver.rod_drops.size():
   var old:MeshInstance3D=spatter_nodes.pop_back();old.queue_free()
  while spatter_nodes.size()<solver.rod_drops.size():
@@ -701,7 +743,7 @@ func rotate_camera(delta:Vector2):
 func zoom_camera(ratio:float):
  if ratio>0.0:camera_zoom=clampf(camera_zoom/ratio,.30,3.0)
 func pan_camera(delta:Vector2):
- var scale=(camera.position-(ORIGIN+Vector3((solver.torch_x-Solver.LENGTH*.5)*.001,0,0))).length()*.0012
+ var scale=(camera.position-(ORIGIN+Vector3(0.0 if solver.pipe_mode() else (solver.torch_x-Solver.LENGTH*.5)*.001,0,0))).length()*.0012
  if overview:scale=.0012*camera_zoom
  var right:Vector3=camera.global_basis.x
  var forward:Vector3=-camera.global_basis.z;forward.y=0
