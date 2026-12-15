@@ -1,4 +1,5 @@
 extends RefCounted
+const BeadGeometry=preload("res://weld_bead_geometry.gd")
 # Persistent free-surface height and edge flux on a 2x-refined physical grid.
 # Render interpolation is independent of physical discretization.
 # Lengths mm, time s. Effective molten layer, not calibrated 3D CFD.
@@ -67,6 +68,7 @@ func wrap_delta(x:float)->float:
  return fposmod(x+c*.5,c)-c*.5 if period_x>0 else x
 func x_left(i:int)->int:return i+period_x-1 if period_x>0 and i%NX==0 else i-1
 func x_right(i:int)->int:return i-period_x+1 if period_x>0 and i%NX==period_x-1 else i+1
+var geometry_aware_deposition:bool=true # experimental groove-only comparison switch
 var gamma_slope:float=DGAMMA_DT
 var arc_peak_pa:float=0.0
 var arc_center_mm:float=0.0
@@ -207,6 +209,24 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
  var min_support=PI*wire_radius*wire_radius/(3.0*WIRE_SIN*AREA)
  var full_weight=maxf(weight_sum,min_support)
  if weight_sum>0.00001 and full_weight>0.00001:
+  # Compare the new source only on previously built-up groove surfaces.
+  # Virgin preparation and the plate comparator retain the old source.
+  var has_prior_bead:bool=false
+  if geometry_aware_deposition and groove_enabled():
+   for i in deposit_nodes:
+    var row:int=floori(float(i)/NX)
+    if episode_surface[i]>base_at_row(row)+DX*.25:
+     has_prior_bead=true;break
+  if has_prior_bead:
+   var geometry_points=PackedVector3Array()
+   var geometry_weights=PackedFloat64Array()
+   for i in deposit_nodes:
+    var x:float=wrap_delta(float(i%NX)*DX-wire_x)
+    var z:float=(float(floori(float(i)/NX))-(NZ-1)*.5)*DX-feed_z
+    geometry_points.append(Vector3(x,z,height[i]))
+    geometry_weights.append(weights[i])
+   var ranked=BeadGeometry.allocate(geometry_points,geometry_weights,2.0*DX)
+   for k in range(deposit_nodes.size()):weights[deposit_nodes[k]]=ranked[k]
   for i in deposit_nodes:
    var dh=feed_volume*weights[i]/(full_weight*AREA)
    height[i]=radial_height(volume_depth(height[i])+dh) if period_x>0 else height[i]+dh
@@ -611,6 +631,7 @@ func max_slope()->float:
    result=maxf(result,maxf(absf(height[i]-height[x_right(i)]),absf(height[i]-height[i+NX]))/DX)
  return result
 func validate()->bool:
+ if not BeadGeometry.validate():return false
  var m=idx(20,20);var n=m+1
  phase[m]=1.0;phase[n]=1.0;thermal[m]=1723.0;thermal[n]=1723.0
  height[m]=.6
