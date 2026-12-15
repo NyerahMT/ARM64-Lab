@@ -76,6 +76,9 @@ var height:PackedFloat32Array
 var phase:PackedFloat32Array
 # Local impermeable substrate during each melting episode, in mm.
 var solid_floor:PackedFloat32Array
+# Frozen surface at the beginning of a melting episode. This is the
+# actual prior bead/sidewall geometry, not the original machined V.
+var episode_surface:PackedFloat32Array
 var thermal:PackedFloat32Array
 var potential:PackedFloat32Array
 var drag_mushy:PackedFloat32Array
@@ -85,6 +88,7 @@ var flux_x:PackedFloat32Array
 var flux_z:PackedFloat32Array
 var weights:PackedFloat32Array
 var previous:Rect2i=Rect2i()
+var dt_clock:float=0.0
 var last_retained:float=0.0
 var last_rejected:float=0.0
 var height_revision:int=0
@@ -96,7 +100,7 @@ var optical_raw:PackedFloat32Array
 func _init():
  reset()
 func reset():
- for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension","solid_floor","drag_mushy","viscosity"]:
+ for key in ["height","phase","thermal","potential","flux_x","flux_z","weights","arc_pressure","surface_tension","solid_floor","episode_surface","drag_mushy","viscosity"]:
   var data=PackedFloat32Array()
   data.resize(N);data.fill(-DEPTH if key=="solid_floor" else 0.0);set(key,data)
  groove_rows.resize(NZ);groove_rows.fill(0.0)
@@ -107,9 +111,9 @@ func reset():
    groove_rows[z]=groove_at((float(z)-(NZ-1)*.5)*DX)
    for x in range(period_x):
     var i=z*NX+x
-    height[i]=groove_rows[z];solid_floor[i]=groove_rows[z] if groove_enabled() else groove_rows[z]-DEPTH
+    height[i]=groove_rows[z];episode_surface[i]=height[i];solid_floor[i]=groove_rows[z] if groove_enabled() else groove_rows[z]-DEPTH
     baseline_volume+=volume_depth(height[i])*AREA
- previous=Rect2i();last_retained=0.0;last_rejected=0.0;height_revision+=1
+ previous=Rect2i();dt_clock=0.0;last_retained=0.0;last_rejected=0.0;height_revision+=1
  optical_height.resize(N);optical_height.fill(0.0)
  optical_pair.resize(N*2);optical_pair.fill(0.0)
  optical_dirty=Rect2i(0,0,NX,NZ);optical_last=Rect2i()
@@ -139,7 +143,7 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
   for z in range(previous.position.y,previous.end.y):
    for x in range(previous.position.x,previous.end.x):
     if active.has_point(Vector2i(x,z)):continue
-    var i=idx(x,z);phase[i]=0.0;flux_x[i]=0.0;flux_z[i]=0.0
+    var i=idx(x,z);update_melt_phase(i,0.0);flux_x[i]=0.0;flux_z[i]=0.0
  previous=active
  if not active.has_area():return
  # Magnetic pressure scale B^2/(2 mu0), B=mu0 I/(2 pi r).
@@ -227,20 +231,31 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
   # Clear face history even if only the receiving cell froze.
   if (flags&1)==0:flux_x[i]=0.0
   if (flags&2)==0:flux_z[i]=0.0
+ # Red-black face coloring: disjoint edges per directional sweep.
+ # Alternate the order by timestep and substep; unlike a single row-major
+ # walk this does not always feed the +Z side before the -Z side.
+ var parity:int=int(round(dt_clock/dt))&1
  for sub in range(SUBSTEPS):
-  for n in range(count):
-   var k=n if sub%2==0 else count-1-n
-   var i=wet_nodes[k]
-   var flags=edge_flags[k]
-   if sub%2==0:
-    if (flags&1)!=0:flux_x[i]=move_edge(i,x_right(i),flux_x[i],sub_dt)
-    if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,flux_z[i],sub_dt)
-   else:
-    if (flags&2)!=0:flux_z[i]=move_edge(i,i+NX,flux_z[i],sub_dt)
-    if (flags&1)!=0:flux_x[i]=move_edge(i,x_right(i),flux_x[i],sub_dt)
+  if (sub+parity)%2==0:
+   sweep_faces(wet_nodes,edge_flags,1,parity,sub_dt)
+   sweep_faces(wet_nodes,edge_flags,2,1-parity,sub_dt)
+  else:
+   sweep_faces(wet_nodes,edge_flags,2,parity,sub_dt)
+   sweep_faces(wet_nodes,edge_flags,1,1-parity,sub_dt)
+ dt_clock+=dt
  if count>0 or last_retained>0.0:
   height_revision+=1
   mark_optical_dirty(active)
+func sweep_faces(nodes:PackedInt32Array,flags:PackedByteArray,axis:int,first:int,dt:float):
+ for color_index in range(2):
+  var color:int=(color_index+first)&1
+  for k in range(nodes.size()):
+   if (flags[k]&axis)==0:continue
+   var i:int=nodes[k]
+   if axis==1:
+    if ((i%NX)&1)==color:flux_x[i]=move_edge(i,x_right(i),flux_x[i],dt)
+   else:
+    if (floori(float(i)/NX)&1)==color:flux_z[i]=move_edge(i,i+NX,flux_z[i],dt)
 # A newly melted cell receives a finite mobile layer measured from its
 # existing surface. The rest of the prior bead remains solid. This is a
 # reduced-order nominal remelt-depth closure, not a penetration prediction.
@@ -250,18 +265,19 @@ func update_melt_phase(i:int,next:float):
   # machined wall. Limit the mobile layer by liquid fraction and the
   # remaining stock, including the thin root land.
   var base:float=groove_rows[floori(float(i)/NX)]
-  var remelt:float=minf(DEPTH*clampf(next,0.0,1.0),maxf(0.0,pipe_wall_mm+base-.1))
-  var deepest:float=base-remelt
   if next<LIQ:
-   solid_floor[i]=height[i]
-  elif phase[i]<LIQ:
-   solid_floor[i]=maxf(deepest,height[i]-remelt)
-  elif next>phase[i]:
-   solid_floor[i]=minf(solid_floor[i],maxf(deepest,height[i]-remelt))
-  elif next<phase[i]:
-   # Freeze a fraction of the existing mobile material in place.
-   # Do not reshape the frozen bead, or delete its volume.
-   solid_floor[i]=minf(height[i],maxf(solid_floor[i],height[i]-mobile_depth(i)*next/maxf(phase[i],.00001)))
+   solid_floor[i]=height[i];episode_surface[i]=height[i]
+  else:
+   if phase[i]<LIQ:episode_surface[i]=height[i]
+   # Anchor remelting to the pre-existing surface for this episode,
+   # never chase a capillary depression down into the same substrate.
+   # Existing deposited stock participates above the original root.
+   var remelt:float=minf(DEPTH*clampf(next,0.0,1.0),maxf(0.0,pipe_wall_mm+episode_surface[i]-.1))
+   var deepest:float=maxf(-pipe_wall_mm+.1,base-DEPTH)
+   var target:float=maxf(deepest,episode_surface[i]-remelt)
+   if phase[i]<LIQ or next>phase[i]:solid_floor[i]=minf(height[i],target)
+   elif next<phase[i]:
+    solid_floor[i]=minf(height[i],maxf(solid_floor[i],height[i]-mobile_depth(i)*next/maxf(phase[i],.00001)))
  else:
   if phase[i]<LIQ and next>=LIQ:
    solid_floor[i]=maxf(base_at_row(floori(float(i)/NX))-DEPTH,height[i]-DEPTH)
@@ -284,11 +300,11 @@ func wet_neighbor_weight(j:int)->float:
 func capillary_face(i:int,j:int)->float:
  var actual:float=slope_term(height[i]-height[j])
  if not groove_enabled():return actual
- var zi:int=floori(float(i)/NX)
- var zj:int=floori(float(j)/NX)
- var beta:float=atan((groove_rows[zj]-groove_rows[zi])/DX)
- var contact:float=sin(GROOVE_CONTACT_ANGLE-beta)
- return lerpf(contact,actual,wet_neighbor_weight(j))
+ if phase[j]>=LIQ:return actual
+ # The contact line meets the actual frozen prior bead or workpiece.
+ # Original bevel normals are irrelevant once the groove is filled.
+ var beta:float=atan((episode_surface[j]-episode_surface[i])/DX)
+ return sin(GROOVE_CONTACT_ANGLE-beta)
 func capillary_stiffness(i:int,j:int)->float:
  var derivative:float=slope_derivative(height[i]-height[j])
  return derivative*wet_neighbor_weight(j) if groove_enabled() else derivative
@@ -409,7 +425,7 @@ func validate_groove_contact()->bool:
  if g.mobile_depth(side)>.05001 or g.mobile_depth(side)<.04999:return false
  g.update_melt_phase(c,1.0)
  if g.mobile_depth(c)>.66301:return false
- var expected:float=sin(GROOVE_CONTACT_ANGLE-atan((g.groove_rows[36]-g.groove_rows[35])/DX))
+ var expected:float=sin(GROOVE_CONTACT_ANGLE-atan((g.episode_surface[g.idx(100,36)]-g.episode_surface[side])/DX))
  if absf(g.capillary_face(side,g.idx(100,36))-expected)>.00001:return false
  if absf(g.capillary_face(c,side)-g.slope_term(g.height[c]-g.height[side]))>.00001:return false
  if absf(g.capillary_face(c,side)+g.capillary_face(side,c))>.00001:return false
@@ -431,6 +447,17 @@ func validate_groove_contact()->bool:
  var add:float=.125
  g.height[c]=g.radial_height(g.volume_depth(g.height[c])+add/AREA)
  if absf(g.volume()-pre-add)>.0001:return false
+ # A previously deposited flat layer is not a V-shaped solid boundary.
+ var a:int=g.idx(90,34);var b:int=g.idx(90,35)
+ g.height[a]=-1.0;g.height[b]=-1.0
+ g.update_melt_phase(a,0.0);g.update_melt_phase(b,0.0)
+ g.update_melt_phase(a,.5)
+ if absf(g.capillary_face(a,b)-sin(GROOVE_CONTACT_ANGLE))>.00001:return false
+ var anchor:float=g.episode_surface[a]
+ g.height[a]-=.2
+ g.update_melt_phase(a,.8)
+ if absf(g.episode_surface[a]-anchor)>.00001 or g.solid_floor[a]<anchor-.80001:return false
+ print("WELD OVERLAP BOUNDARY PASS actual prior bead contact geometry and fixed remelt anchor")
  print("WELD RADIAL VOLUME PASS annular-sector deposition and conservative transfer")
  print("WELD GROOVE CONTACT PASS phase-limited wall mobility, wetting boundary, root stock, freeze/remelt and conservation")
  return true

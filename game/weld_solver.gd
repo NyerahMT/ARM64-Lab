@@ -348,14 +348,31 @@ func rod_contact_x()->float:
 func rod_axis_clearance(length_mm:float)->float:
  var tip=rod_tip_at(length_mm)
  var rim_x=tip.x+wire_diameter*.5*Fine.WIRE_SIN
- return tip.y+avc_offset-rod_rim_height()-work_height(torch_x+rim_x,torch_z)
+ if not pipe_mode():return tip.y+avc_offset-rod_rim_height()-work_height(torch_x+rim_x,torch_z)
+ return rod_face_contact(tip).x
 func rod_remaining_mm()->float:
  return maxf(0.0,filler_supply_mm-(deposited+rod_attached+rod_falling+rod_spilled)/wire_area())
 func rod_supply_available()->float:
  return maxf(0.0,rod_remaining_mm()-wire_length)
 func rod_radius_mm(volume_mm3:float)->float:
  return pow(maxf(0.0,volume_mm3)*3.0/(4.0*PI),1.0/3.0)
+# Contact samples on the actual oblique circular wire end. In a
+# sidewall pass the uphill transverse rim can touch before the lower
+# centerline rim. Return clearance and contact offsets (x,z) in mm.
+func rod_face_contact(tip:Vector2)->Vector3:
+ var radius:float=wire_diameter*.5
+ var best=Vector3(tip.y+avc_offset-work_height(torch_x+tip.x,torch_z),tip.x,torch_z)
+ for j in range(8):
+  var angle:float=TAU*float(j)/8.0
+  var along:float=radius*cos(angle)
+  var rx:float=tip.x+along*Fine.WIRE_SIN
+  var rz:float=torch_z+radius*sin(angle)
+  var ry:float=tip.y+avc_offset-along*WIRE_COS
+  var gap:float=ry-work_height(torch_x+rx,rz)
+  if gap<best.x:best=Vector3(gap,rx,rz)
+ return best
 func rod_clearance()->float:
+ if pipe_mode():return rod_face_contact(rod_tip_cached).x
  return rod_tip_cached.y+avc_offset-rod_rim_height()-work_height(torch_x+rod_contact_x(),torch_z)
 func rod_phase_at(x_mm:float,z_mm:float)->float:
  var u=fposmod(material_coordinate(x_mm,z_mm)/DX,float(pipe_cells)) if pipe_mode() else clampf(x_mm/DX,0.0,float(NX-1))
@@ -678,7 +695,14 @@ func advance():
  if not wire_in_contact:rod_detach_if_unstable()
  # Use geometric end-face center for the finite transfer footprint.
  # Lower rim is for collision only; neither point follows the pool.
- var transfer_x=material_coordinate(torch_x+rod_tip_cached.x,torch_z)-torch_x if pipe_mode() else rod_tip_cached.x
+ var contact_z:float=torch_z
+ var transfer_x:float=rod_tip_cached.x
+ if pipe_mode():
+  var contact:Vector3=rod_face_contact(rod_tip_cached)
+  # The liquid bridge occupies the wire face, with its center shifted
+  # toward the actual first-contact rim, not an arbitrary target.
+  contact_z=lerpf(torch_z,contact.z,.5)
+  transfer_x=material_coordinate(torch_x+lerpf(rod_tip_cached.x,contact.y,.5),contact_z)-torch_x
  # Estimate the energy available for melting wire from the same footprint
  # used by the thermal sink. A cold contact stalls instead of depositing.
  var nodes:Array[int]=[]
@@ -687,12 +711,12 @@ func advance():
  var available:float=0.0
  if offered>0.0 or (wire_in_contact and rod_attached>0.0):
   var wx=posmod(roundi((torch_x+transfer_x)/DX),pipe_cells) if pipe_mode() else clampi(roundi((torch_x+transfer_x)/DX),1,NX-2)
-  var wz=clampi(roundi(float(NZ-1)*.5+torch_z/DX),1,NZ-2)
+  var wz=clampi(roundi(float(NZ-1)*.5+contact_z/DX),1,NZ-2)
   for z in range(maxi(1,wz-2),mini(NZ-2,wz+2)+1):
    for x in range(wx-3 if pipe_mode() else maxi(1,wx-3),wx+4 if pipe_mode() else mini(NX-2,wx+3)+1):
     var wi=index(x,z)
     var px=periodic_delta(float(x)*DX-torch_x-transfer_x)*Fine.WIRE_SIN
-    var pz=(float(z)-float(NZ-1)*.5)*DX-torch_z
+    var pz=(float(z)-float(NZ-1)*.5)*DX-contact_z
     var r2=px*px+pz*pz
     if r2>=2.25 or liquid[wi]<Fine.LIQ:continue
     var k=1.0-r2/2.25
@@ -712,7 +736,7 @@ func advance():
  var attached_offer=rod_attached if wire_in_contact and total>0.0 else 0.0
  var impact_offer=0.0
  var source_x=torch_x+transfer_x
- var source_z=torch_z
+ var source_z=contact_z
  if impact.w>0.0:
   if rod_phase_at(impact.x,impact.z)>Fine.LIQ:
    impact_offer=impact.w
@@ -845,6 +869,42 @@ func validate_deep_groove()->bool:
   previous_mass=g.deposited;previous_area=metrics.x
  if before.y<=0.0:return false
  print("WELD DEEP MULTIPASS PASS physical two-pass quarter-inch groove, radial volume and measured cross sections")
+ return validate_side_beads()
+func validate_side_beads()->bool:
+ # Same root and two offset passes, reverse the order in an independent
+ # mirror fixture. Sequential L/R are not physically identical because
+ # their thermal and deposited geometry histories differ.
+ var profiles:Array[PackedFloat32Array]=[]
+ var captures:Array[float]=[]
+ for direction in [-1.0,1.0]:
+  var g=get_script().new()
+  g.configure_pipe(true,2.0,.250,4.0,37.5,.030)
+  g.current=120.0;g.voltage_setpoint=11.0;g.set_speed_ipm(7.1)
+  g.wire_feed=12.0*25.4/60.0;g.preheat_seconds=1.3
+  for offset in [0.0,direction*1.35,-direction*1.35]:
+   g.position_pass(18.0,offset)
+   if not g.begin_pass(12.0):return false
+   var mass:float=g.deposited;var feed:float=g.wire_commanded
+   var steps:int=0
+   while g.heat_on and steps<500:
+    g.advance();steps+=1
+   for k in range(90):g.advance()
+   var capture:float=(g.deposited-mass)/maxf(.00001,g.wire_commanded-feed)
+   var section:Vector4=g.surface.section_metrics(24.0)
+   print("WELD SIDE PROFILE order=",direction," offset mm=",offset," capture=",capture," section=",section," samples mm=",g.surface.section_profile(24.0))
+   if g.torch_x<29.99 or not is_finite(section.x) or absf(g.volume()-g.deposited)>.05:return false
+   captures.append(capture)
+  profiles.append(g.surface.section_profile(24.0))
+ var rms:float=0.0;var worst:float=0.0
+ for k in range(profiles[0].size()):
+  var d:float=profiles[0][k]-profiles[1][profiles[1].size()-1-k]
+  rms+=d*d;worst=maxf(worst,absf(d))
+ rms=sqrt(rms/profiles[0].size())
+ print("WELD SIDE AUDIT mirrored RMS mm=",rms," max mm=",worst," captures=",captures)
+ # Report-only shape metrics until the research solver is calibrated.
+ # Require finite profiles and conserved volume; do not claim tie-in.
+ if not is_finite(rms):return false
+ print("WELD SIDE FIXTURE PASS 120 A root plus left/right stringers, mirrored histories")
  return true
 func validate()->bool:
  var t=get_script().new()
