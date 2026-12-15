@@ -77,6 +77,7 @@ func configure_pipe(enabled:bool,diameter_in:float=2.0,wall_in:float=.125,length
  pipe_bevel_deg=clampf(bevel_deg,0.0,55.0)
  pipe_land_mm=clampf(land_in*25.4,.254,pipe_wall_mm)
  surface.period_x=pipe_cells*Fine.REFINE
+ surface.pipe_wall_mm=pipe_wall_mm
  surface.groove_depth=pipe_wall_mm-pipe_land_mm if enabled and pipe_bevel_deg>0.0 else 0.0
  surface.groove_tan=tan(deg_to_rad(maxf(pipe_bevel_deg,1.0)))
  reset();heat_on=false;stopped=true
@@ -744,6 +745,7 @@ func validate_pipe()->bool:
  var optical:Image=ring.optical_image(true)
  if optical.get_pixel(0,34)!=optical.get_pixel(ring.period_x,34):return false
  print("WELD PIPE SEAM PASS mass, momentum and optical endpoint")
+ if not p.surface.validate_groove_contact():return false
  print("WELD PIPE PASS periodic conduction, wrapped contact sampling, unbounded travel and full revolution command; OD in=",2.0*p.pipe_radius()/25.4)
  return true
 func validate()->bool:

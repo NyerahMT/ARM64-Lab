@@ -32,6 +32,10 @@ const WIRE_SIN:float=10.0/sqrt(13.6*13.6+10.0*10.0)
 var period_x:int=0
 # Closed-root machined V preparation, independent of deposited filler.
 var groove_depth:float=0.0
+var pipe_wall_mm:float=3.175
+# Nominal wetting closure, not measured for this heat chemistry.
+const GROOVE_CONTACT_ANGLE:float=PI/4.0
+func groove_enabled()->bool:return period_x>0 and groove_depth>.0001
 var groove_tan:float=.767326988
 var baseline_volume:float=0.0
 var groove_rows:PackedFloat32Array
@@ -86,7 +90,7 @@ func reset():
    groove_rows[z]=groove_at((float(z)-(NZ-1)*.5)*DX)
    for x in range(period_x):
     var i=z*NX+x
-    height[i]=groove_rows[z];solid_floor[i]=groove_rows[z]-DEPTH
+    height[i]=groove_rows[z];solid_floor[i]=groove_rows[z] if groove_enabled() else groove_rows[z]-DEPTH
     baseline_volume+=height[i]*AREA
  previous=Rect2i();last_retained=0.0;last_rejected=0.0;height_revision+=1
  optical_height.resize(N);optical_height.fill(0.0)
@@ -223,8 +227,26 @@ func advance(coarse_phase:PackedFloat32Array,coarse_temp:PackedFloat32Array,boun
 # existing surface. The rest of the prior bead remains solid. This is a
 # reduced-order nominal remelt-depth closure, not a penetration prediction.
 func update_melt_phase(i:int,next:float):
- if phase[i]<LIQ and next>=LIQ:
-  solid_floor[i]=maxf(base_at_row(floori(float(i)/NX))-DEPTH,height[i]-DEPTH)
+ if groove_enabled():
+  # A mushy cell does not instantly liberate a whole millimeter of
+  # machined wall. Limit the mobile layer by liquid fraction and the
+  # remaining stock, including the thin root land.
+  var base:float=groove_rows[floori(float(i)/NX)]
+  var remelt:float=minf(DEPTH*clampf(next,0.0,1.0),maxf(0.0,pipe_wall_mm+base-.1))
+  var deepest:float=base-remelt
+  if next<LIQ:
+   solid_floor[i]=height[i]
+  elif phase[i]<LIQ:
+   solid_floor[i]=maxf(deepest,height[i]-remelt)
+  elif next>phase[i]:
+   solid_floor[i]=minf(solid_floor[i],maxf(deepest,height[i]-remelt))
+  elif next<phase[i]:
+   # Freeze a fraction of the existing mobile material in place.
+   # Do not reshape the frozen bead, or delete its volume.
+   solid_floor[i]=minf(height[i],maxf(solid_floor[i],height[i]-mobile_depth(i)*next/maxf(phase[i],.00001)))
+ else:
+  if phase[i]<LIQ and next>=LIQ:
+   solid_floor[i]=maxf(base_at_row(floori(float(i)/NX))-DEPTH,height[i]-DEPTH)
  phase[i]=next
 func mobile_depth(i:int)->float:
  return maxf(0.0,height[i]-solid_floor[i])
@@ -233,11 +255,30 @@ func gamma_at(i:int)->float:
 func slope_term(dh:float)->float:
  var slope=dh/DX
  return slope/sqrt(1.0+slope*slope)
+# At a liquid/solid interface use a contact-angle boundary condition,
+# not the curvature of an imaginary free surface over the machined wall.
+# For outward wall inclination beta, the equilibrium free-surface
+# inclination is beta - theta. Blend only across the resolved mushy zone.
+func wet_neighbor_weight(j:int)->float:
+ return smoothstep(LIQ,.65,phase[j])
+func capillary_face(i:int,j:int)->float:
+ var actual:float=slope_term(height[i]-height[j])
+ if not groove_enabled():return actual
+ var zi:int=floori(float(i)/NX)
+ var zj:int=floori(float(j)/NX)
+ var beta:float=atan((groove_rows[zj]-groove_rows[zi])/DX)
+ var contact:float=sin(GROOVE_CONTACT_ANGLE-beta)
+ return lerpf(contact,actual,wet_neighbor_weight(j))
+func capillary_stiffness(i:int,j:int)->float:
+ var derivative:float=slope_derivative(height[i]-height[j])
+ return derivative*wet_neighbor_weight(j) if groove_enabled() else derivative
 func pressure(i:int)->float:
  # d(surface area)/d(volume) plus hydrostatic and arc pressure, in Pa.
  # The discrete nonlinear area gradient remains bounded at steep slopes.
  var h=height[i]
- var cap=(slope_term(h-height[x_left(i)])+slope_term(h-height[x_right(i)])+slope_term(h-height[i-NX])+slope_term(h-height[i+NX]))*gamma_at(i)/DX_M
+ var cap:float
+ if groove_enabled():cap=(capillary_face(i,x_left(i))+capillary_face(i,x_right(i))+capillary_face(i,i-NX)+capillary_face(i,i+NX))*gamma_at(i)/DX_M
+ else:cap=(slope_term(h-height[x_left(i)])+slope_term(h-height[x_right(i)])+slope_term(h-height[i-NX])+slope_term(h-height[i+NX]))*gamma_at(i)/DX_M
   # Gravity potential follows the rotating ring; cylindrical curvature
  # adds a first-order radial curvature correction (thin-layer model).
  var y_mm=h
@@ -264,6 +305,10 @@ func move_edge(i:int,j:int,old_rate:float,dt:float)->float:
  if melt<LIQ or dt<=0.0:return 0.0
  var di=mobile_depth(i);var dj=mobile_depth(j)
  var depth=maxf(.03,(di+dj)*.5)*.001
+ if groove_enabled():
+  # Shared liquid thickness is limited by the shallow side of the face.
+  # Harmonic mean avoids treating a nearly solid wall as a deep channel.
+  depth=maxf(.005,2.0*maxf(di,.005)*maxf(dj,.005)/maxf(di+dj,.01))*.001
  var mu_i=viscosity[i] if viscosity[i]>0.0 else liquid_viscosity(thermal[i])
  var mu_j=viscosity[j] if viscosity[j]>0.0 else liquid_viscosity(thermal[j])
  var mu=(mu_i+mu_j)*.5
@@ -282,6 +327,7 @@ func move_edge(i:int,j:int,old_rate:float,dt:float)->float:
  var gi=gamma_at(i);var gj=gamma_at(j)
  var si=local_stiffness(i);var sj=local_stiffness(j)
  var shared=slope_derivative(hi-hj)
+ if groove_enabled():shared*=.5*(wet_neighbor_weight(i)+wet_neighbor_weight(j))
  var stiffness=(gi*(si+shared)+gj*(sj+shared))/(DX_M*DX)+2.0*RHO*G*.001
  var delta=clampf(rhs/(maxf(stiffness,1.0)+resistance+inertia),-dj,di)
  for attempt in range(6):
@@ -297,6 +343,7 @@ func slope_derivative(dh:float)->float:
  return 1.0/(d*sqrt(d))
 func local_stiffness(i:int)->float:
  var h=height[i]
+ if groove_enabled():return capillary_stiffness(i,x_left(i))+capillary_stiffness(i,x_right(i))+capillary_stiffness(i,i-NX)+capillary_stiffness(i,i+NX)
  return slope_derivative(h-height[x_left(i)])+slope_derivative(h-height[x_right(i)])+slope_derivative(h-height[i-NX])+slope_derivative(h-height[i+NX])
 func sample(x_mm:float,z_mm:float)->float:
  var u=fposmod(x_mm/DX,float(period_x)) if period_x>0 else clampf(x_mm/DX,0.0,float(NX-1))
@@ -308,6 +355,28 @@ func sample(x_mm:float,z_mm:float)->float:
  var h=lerpf(a,b,v-iz)
  if period_x>0:h+=groove_at(z_mm)-lerpf(groove_rows[iz],groove_rows[jz],v-iz)
  return h
+func validate_groove_contact()->bool:
+ var g=get_script().new()
+ g.period_x=200;g.groove_depth=2.413;g.groove_tan=tan(deg_to_rad(37.5));g.pipe_wall_mm=3.175;g.reset()
+ var c:int=g.idx(100,34)
+ var side:int=g.idx(100,35)
+ var original:float=g.height[side]
+ g.update_melt_phase(side,.05)
+ if g.mobile_depth(side)>.05001 or g.mobile_depth(side)<.04999:return false
+ g.update_melt_phase(c,1.0)
+ if g.mobile_depth(c)>.66301:return false
+ var expected:float=sin(GROOVE_CONTACT_ANGLE-atan((g.groove_rows[36]-g.groove_rows[35])/DX))
+ if absf(g.capillary_face(side,g.idx(100,36))-expected)>.00001:return false
+ var mass:float=g.volume()
+ for k in range(20):g.move_edge(c,side,0.0,.001)
+ if g.height[side]<original-.05001 or absf(g.volume()-mass)>.0001:return false
+ var frozen:float=g.height[side]
+ g.update_melt_phase(side,0.0)
+ if g.mobile_depth(side)>.00001 or g.move_edge(c,side,0.0,.001)!=0.0 or g.height[side]!=frozen:return false
+ g.update_melt_phase(side,.05)
+ if g.mobile_depth(side)>.05001:return false
+ print("WELD GROOVE CONTACT PASS phase-limited wall mobility, wetting boundary, root stock, freeze/remelt and conservation")
+ return true
 func volume()->float:
  var total:float=0.0
  for q in height:total+=q
