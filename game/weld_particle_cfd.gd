@@ -85,6 +85,7 @@ var bevel_deg:float=30.0
 var plate_bottom:float=2.25
 var plate_top:float=6.75
 var rod_pending:float=0.0
+var uncaptured_volume:float=0.0
 var arc_x:float=4.5
 var arc_z:float=NZ*DX*.5
 var dropped_time:float=0.0
@@ -138,7 +139,7 @@ func in_stock(q:Vector3)->bool:
 func reset(use_groove:bool=true,use_backing:bool=true):
  groove=use_groove;backing_enabled=use_backing
  p.clear();origin.clear();v.clear();vol.clear();h.clear();filler.clear();ever_molten.clear();backing.clear()
- initial_volume=0.0;added_volume=0.0;supplied_j=0.0;lost_j=0.0;rod_pending=0.0
+ initial_volume=0.0;added_volume=0.0;supplied_j=0.0;lost_j=0.0;rod_pending=0.0;uncaptured_volume=0.0
  energy_error=0.0;mass_error=0.0;peak_temp=AMBIENT;liquid_count=0;divergence=0.0
  max_velocity=0.0;ticks=0;healthy=true;arc_x=4.5;cost_ms=0.0;dropped_time=0.0
  # Integrate partial bevel cells by quadrature, never fill the cut with
@@ -308,7 +309,13 @@ func heat_step(dt:float,power:float):
   peak_temp=maxf(peak_temp,t)
 
 func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
- rod_pending+=PI*pow(diameter_mm*.5,2.0)*(rod_ipm*25.4/60.0*dt+(2.0 if pulse else 0.0))
+ # Pending volume represents a fractional material packet, not a
+ # reservoir of rod that can later teleport into the molten pool.
+ var incoming:float=PI*pow(diameter_mm*.5,2.0)*(rod_ipm*25.4/60.0*dt+(2.0 if pulse else 0.0))
+ rod_pending+=incoming
+ if not pulse and rod_pending>CELL_VOL*.5:
+  uncaptured_volume+=rod_pending-CELL_VOL*.5
+  rod_pending=CELL_VOL*.5
  if rod_pending<CELL_VOL*.125:return
  # Contact-limited capture: search actual liquid near the rod tip.
  # Incoming cold metal shares the receiving bin enthalpy; no free heat.
@@ -323,16 +330,22 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
   if phase(h[j])<.15:continue
   var dist:float=Vector3(q.x-arc_x+.9,q.y+DX*.5-target_y,q.z-arc_z).length_squared()
   if dist<distance:distance=dist;best=i
- if best<0:return
+ if best<0:
+  uncaptured_volume+=rod_pending;rod_pending=0.0
+  return
  var amount:float=minf(rod_pending,CELL_VOL*.5)
  var mass:float=density[best]
  var e:float=h[bins[best][0]]
  var mixed:float=e*mass/(mass+amount)
- if mixed<HS:return
+ if mixed<HS:
+  uncaptured_volume+=rod_pending;rod_pending=0.0
+  return
  for j in bins[best]:h[j]=mixed
  var q:Vector3=(Vector3(coord(best))+Vector3(.5,.88,.5))*DX
  append_point(q,amount,mixed,true)
  rod_pending-=amount;added_volume+=amount
+ if pulse and rod_pending>CELL_VOL*.5:
+  uncaptured_volume+=rod_pending-CELL_VOL*.5;rod_pending=CELL_VOL*.5
  relocate(PackedInt32Array([p.size()-1]))
 
 func fraction(i:int)->float:
@@ -524,24 +537,42 @@ func pressure_step(dt:float,amps:float):
      var gamma:float=maxf(.6,GAMMA+DGAMMA_DT*(temperature(h[bins[i][0]])-LIQUIDUS))
      external[key]=gamma*curvature+(arc*maxf(norm.y,0.0) if axis==2 else 0.0)
    face_velocity[key]=speed
- # Jacobi projection on oriented faces: air is a pressure boundary,
- # frozen metal and domain boundaries have zero normal velocity.
+ # Assemble the identical oriented-face Jacobi system once, then
+ # perform all 24 sweeps on packed numeric rows. Air Dirichlet and
+ # solid Neumann boundaries, pressure RHS and drift term are unchanged.
+ var cells:=PackedInt32Array()
+ var row_by_cell:Dictionary={}
+ for i in liquid:
+  row_by_cell[i]=cells.size();cells.append(i)
+ var count_rows:int=cells.size()
+ var links:=PackedInt32Array();links.resize(count_rows*6);links.fill(-1)
+ var rhs:=PackedFloat64Array();rhs.resize(count_rows)
+ var inv_diag:=PackedFloat64Array();inv_diag.resize(count_rows)
+ var p0:=PackedFloat64Array();p0.resize(count_rows)
+ var p1:=PackedFloat64Array();p1.resize(count_rows)
+ for row in range(count_rows):
+  var i:int=cells[row]
+  var div:float=0.0;var count:int=0;var boundary:float=0.0
+  for axis in range(6):
+   var j:int=adjacent(i,axis)
+   if is_wall(j):continue
+   var key:int=face_key(i,axis)
+   div+=float(face_velocity[key]);count+=1
+   if row_by_cell.has(j):links[row*6+axis]=int(row_by_cell[j])
+   else:boundary+=float(external.get(key,0.0))
+  var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/dt*.1
+  rhs[row]=boundary-(div-target)/alpha
+  inv_diag[row]=1.0/float(count) if count>0 else 0.0
  for iteration in range(24):
-  var next:Dictionary={}
-  for i in liquid:
-   var sum:float=0.0;var count:int=0;var div:float=0.0
+  for row in range(count_rows):
+   var sum:float=rhs[row]
+   var base:int=row*6
    for axis in range(6):
-    var j:int=adjacent(i,axis)
-    if is_wall(j):continue
-    var key:int=face_key(i,axis)
-    div+=float(face_velocity[key])
-    sum+=float(pressure[j]) if liquid.has(j) else float(external.get(key,0.0))
-    count+=1
-   # Particle-volume drift correction: excess volume generates outward
-   # flux. This is not extra filler or an arbitrary bead-shape target.
-   var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/dt*.1
-   next[i]=(sum-(div-target)/alpha)/float(count) if count>0 else 0.0
-  pressure=next
+    var j:int=links[base+axis]
+    if j>=0:sum+=p0[j]
+   p1[row]=sum*inv_diag[row]
+  var swap:=p0;p0=p1;p1=swap
+ for row in range(count_rows):pressure[cells[row]]=p0[row]
  divergence=0.0
  for i in liquid:
   var corrected:=Vector3.ZERO
@@ -637,6 +668,7 @@ func presentation():
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
  copy.ticks=ticks;copy.dropped_time=dropped_time
+ copy.initial_volume=initial_volume;copy.added_volume=added_volume;copy.uncaptured_volume=uncaptured_volume
  copy.hot_cells=hot_cells;copy.thermal_cells=thermal_cells;copy.relocated_points=relocated_points
  copy.bins=bins.duplicate(true);copy.surface=surface.duplicate();copy.density=density.duplicate()
  return copy
