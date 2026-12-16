@@ -478,6 +478,31 @@ func check_game_fluid():
   push_error("GAME FLUID DEVICE FAIL: reference reset");get_tree().quit(1);return
  print("STATIONARY GAME PASS | volumetric motion, conservation, persistent mesh and reference mode")
  puddle.free()
+ # Exercise the actual garage torch, plasma mesh, camera and world-space
+ # coupon binding with a lightweight backing fixture; no legacy advance.
+ solver.heat_on=false;paused=true
+ plate_body=MeshInstance3D.new();add_child(plate_body)
+ var backing:=BoxMesh.new();backing.size=Vector3(.3048,.0234,.2032)
+ plate_body.mesh=backing;plate_body.position=ORIGIN+Vector3(0,-.0137,0)
+ var old_tile:=MeshInstance3D.new();add_child(old_tile);plate_tiles.append(old_tile)
+ build_torch()
+ camera=Camera3D.new();add_child(camera);camera.current=true
+ var integrated=preload("res://weld_stationary_game.gd").new()
+ integrated.garage=self;add_child(integrated);integrated.set_process(false);integrated.async_enabled=false
+ var old_time:float=solver.elapsed
+ var old_x:float=torch.position.x
+ if old_tile.visible or not plate_body.visible or not integrated.volume.thermal_mode or not integrated.travel_mode or integrated.garage_scene.get_parent()!=self:
+  push_error("GAME FLUID DEVICE FAIL: garage material binding");get_tree().quit(1);return
+ integrated.arc_on=true
+ for i in range(60):integrated.tick(1.0/60.0)
+ integrated.refresh()
+ if not integrated.volume.healthy or not arc.visible or not wire.visible or absf(torch.position.x-old_x-.003)>.00001 or solver.elapsed!=old_time or absf(arc_shell.scale.y-.002)>.00001 or not check_chunk_mesh(integrated):
+  push_error("GAME FLUID DEVICE FAIL: garage travel, arc or mesh binding");get_tree().quit(1);return
+ integrated.close_garage()
+ if not old_tile.visible or arc.visible or integrated.garage_scene.visible:
+  push_error("GAME FLUID DEVICE FAIL: garage restore");get_tree().quit(1);return
+ integrated.free()
+ print("THERMAL GARAGE PASS | physical torch travel, arc gap, isolated material and restored legacy surface")
  get_tree().quit()
 func pose_door(amount:float):
  door_track.pose(amount)
