@@ -1,4 +1,5 @@
 extends Control
+const MaterialParcels=preload("res://weld_material_parcels.gd")
 # Device checkpoint: stationary volume and height comparison modes.
 # Conservative free-surface game fluid. All quantities are game units.
 # Height is the actual visible surface, not passive dye. This is not a
@@ -151,6 +152,10 @@ class VolumeFluid:
  var surface_gamma:=PackedFloat32Array()
  var arc_pressure:=PackedFloat32Array()
  var thermal_mode:bool=false
+ # Actual transferred material is stored as parcels, including filler
+ # provenance. The current CFD still supplies lateral face fluxes.
+ var material=MaterialParcels.new()
+ var track_parcels:bool=true
  var amps:float=120.0
  var volts:float=10.0
  var rod_ipm:float=30.0
@@ -234,6 +239,7 @@ class VolumeFluid:
   molten_depth.resize(PLANE);molten_depth.fill(0.0)
   fusion_depth.resize(PLANE);fusion_depth.fill(0.0)
   peak_fusion_mm=0.0;max_molten_mm=0.0;thermal_cost_ms=0.0
+  material.reset(TW,TD,DEPTH_LAYERS,MM_PER_CELL,REFINE)
   phase.resize(TW*TD);phase.fill(0.0)
   front_phi.resize(TW*TD);front_phi.fill(-2.0)
   front_next.resize(TW*TD);front_next.fill(-2.0)
@@ -324,8 +330,12 @@ class VolumeFluid:
   var donor_a:float=minf(maxf(0.0,column_height[a]-.05),da/CELL_M)
   var donor_b:float=minf(maxf(0.0,column_height[b]-.05),db/CELL_M)
   q=clampf(q,-minf(donor_b,float(H-2)-column_height[a]),minf(donor_a,float(H-2)-column_height[b]))
+  if track_parcels:
+   q=material.transfer(a,b,q)
+   column_height[a]=material.heights[a];column_height[b]=material.heights[b]
+  else:
+   column_height[a]-=q;column_height[b]+=q
   if absf(q)>1e-8:write_column(a);write_column(b)
-  column_height[a]-=q;column_height[b]+=q
   return q/dt if absf(q)>1e-8 else 0.0
 
  # Bilinear backtrace of the previous implicit field. This predictor
@@ -492,7 +502,11 @@ class VolumeFluid:
       var c:int=x+TW*z
       var add:float=minf(float(H-2)-column_height[c],incoming*heat_weight[c]/feed_sum/AREA_SCALE)
       if add>0.0:write_column(c)
-      column_height[c]+=add;accepted+=add*AREA_SCALE
+      if track_parcels:
+       material.add_filler(c,add)
+       column_height[c]=material.heights[c]
+      else:column_height[c]+=add
+      accepted+=add*AREA_SCALE
    expected+=accepted;feed_rejected+=incoming-accepted
   # Arc stagnation load uses the magnetic pressure scale, not a
   # measured plasma pressure distribution. Pressure and Marangoni
@@ -520,6 +534,8 @@ class VolumeFluid:
     if not is_finite(column_height[c]) or column_height[c]<.04999 or column_height[c]>H-2+.00001:
      healthy=false;return
     total+=column_height[c]*AREA_SCALE
+  if track_parcels and ticks%120==0 and not material.validate():
+   healthy=false;return
   if absf(total-expected)>.01 or absf(thermal_total-(input_j-loss_j))>.1:
    healthy=false;return
   advance_front(active,dt)
@@ -824,7 +840,61 @@ class VolumeFluid:
  func update_chunks(force:bool=false)->Array[int]:
   return apply_batch(build_batch(take_dirty(force)))
 
+# Real simulation cross-section, not a stylized macroetch or a defect
+# classifier. Material packets and the historical fusion envelope are
+# drawn from the selected transverse plane; vertical scale is explicit.
+class SectionView:
+ extends Control
+ var model
+ var section_x:int=1
+ var thermal_view:bool=false
+ func _draw():
+  if model==null:return
+  var left:float=18.0
+  var right:float=size.x-18.0
+  var bottom:float=size.y-24.0
+  var sx:float=(right-left)/float(model.TD-2)
+  var sy:float=(bottom-12.0)/maxf(8.0,model.H*model.MM_PER_CELL)
+  draw_rect(Rect2(Vector2.ZERO,size),Color("#171c22"))
+  var original:float=bottom-3.0*model.MM_PER_CELL*sy
+  for z in range(1,model.TD-1):
+   var c:int=clampi(section_x,1,model.TW-2)+model.TW*z
+   var x:float=left+(z-1)*sx
+   var h:float=model.column_height[c]*model.MM_PER_CELL
+   if thermal_view:
+    for k in range(model.DEPTH_LAYERS):
+     var e:float=model.depth_energy[c+k*model.PLANE]
+     var temp:float=model.temperature(e)
+     var a:float=clampf((temp-20.0)/1430.0,0.0,1.0)
+     var color:Color=Color("#344454").lerp(Color("#e9a34b"),a)
+     if temp>=model.SOLIDUS:color=Color("#ffde9a")
+     var y0:float=original+float(k)*model.LAYER_MM*sy
+     var top:float=maxf(y0,bottom-h*sy)
+     var end:float=minf(y0+model.LAYER_MM*sy,bottom)
+     if end>top:draw_rect(Rect2(x,top,sx+.3,end-top),color)
+    if h>3.0*model.MM_PER_CELL:
+     draw_rect(Rect2(x,bottom-h*sy,sx+.3,original-(bottom-h*sy)),Color("#a2a7b0"))
+   else:
+    var p:PackedFloat64Array=model.material.get_bin(c)
+    var y:float=bottom
+    for j in range(0,p.size(),5):
+     var dy:float=p[j]*model.MM_PER_CELL*sy
+     var f:float=p[j+1]/maxf(p[j],1e-9)
+     draw_rect(Rect2(x,y-dy,sx+.3,dy),Color("#77838e").lerp(Color("#e4c38c"),f))
+     y-=dy
+   if model.fusion_depth[c]>.001:
+    var fy:float=original+model.fusion_depth[c]*sy
+    draw_line(Vector2(x,fy),Vector2(x+sx,fy),Color("#67d3d4"),1.5)
+   draw_line(Vector2(x,bottom-h*sy),Vector2(x+sx,bottom-h*sy),Color("#dce6ef"),1.0)
+  draw_line(Vector2(left,original),Vector2(right,original),Color("#50616e"),1.0)
+  var font:Font=ThemeDB.fallback_font
+  draw_string(font,Vector2(left,size.y-7.0),"Base / filler | cyan: historical fusion" if not thermal_view else "Thermal field | cyan: historical fusion",HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#dce6ef"))
+
 signal exit_requested
+var section_panel:VBoxContainer
+var section_view:SectionView
+var section_slider:HSlider
+var section_label:Label
 var fluid:SurfaceFluid
 var volume:VolumeFluid
 var volume_mode:bool=true
@@ -1052,7 +1122,26 @@ void fragment(){
  if garage!=null:
   mode_button.hide();physics_button.hide()
   gap_button=button(settings,"GAP 2.0 mm",func():garage_gap_mm=1.0 if garage_gap_mm>=3.0 else garage_gap_mm+.5)
+ button(settings,"SECTION",func():toggle_section())
+ section_panel=VBoxContainer.new();layout.add_child(section_panel)
+ var section_controls:=HBoxContainer.new();section_panel.add_child(section_controls)
+ section_label=Label.new();section_controls.add_child(section_label)
+ section_slider=HSlider.new();section_slider.min_value=1;section_slider.max_value=VolumeFluid.TW-2;section_slider.step=1;section_slider.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ section_controls.add_child(section_slider)
+ button(section_controls,"MATERIAL / HEAT",func():section_view.thermal_view=not section_view.thermal_view;section_view.queue_redraw())
+ section_view=SectionView.new();section_view.model=volume;section_view.custom_minimum_size.y=150;section_panel.add_child(section_view)
+ section_slider.value_changed.connect(func(value:float):section_view.section_x=int(value);section_view.queue_redraw())
+ section_panel.hide()
  status=Label.new();layout.add_child(status);refresh()
+
+func toggle_section():
+ if not volume_mode or not volume.thermal_mode:return
+ section_panel.visible=not section_panel.visible
+ if section_panel.visible:
+  section_slider.value=clampf((volume.source_x-.5)*VolumeFluid.REFINE+.5,1.0,VolumeFluid.TW-2)
+  section_view.section_x=int(section_slider.value)
+  section_view.queue_redraw()
+
 func button(parent:Control,label:String,action:Callable)->Button:
  var b=Button.new();b.text=label;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.custom_minimum_size.y=36;parent.add_child(b);b.pressed.connect(action);return b
 func install_chunks(changed:Array[int]):
@@ -1226,6 +1315,11 @@ func publish_front():
 func refresh():
  update_garage_pose()
  publish_front()
+ if is_instance_valid(section_panel) and section_panel.visible:
+  if not volume_mode or not volume.thermal_mode:section_panel.hide()
+  else:
+   section_label.text="SECTION %.1f mm"%(volume.fine_coord(section_view.section_x)*VolumeFluid.MM_PER_CELL)
+   section_view.queue_redraw()
  surface_mat.set_shader_parameter("active",arc_on)
  surface_mat.set_shader_parameter("enabled",fluid.healthy)
  surface_mat.set_shader_parameter("style",style)
