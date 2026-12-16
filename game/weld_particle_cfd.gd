@@ -737,8 +737,38 @@ static func validate_sparse()->bool:
  print("SPARSE ACTIVATION PASS | exact conductive exchange J ",expected," | hysteresis and incremental relocation")
  return true
 
+static func validate_root_run()->bool:
+ var model:=new()
+ model.reset(true,true)
+ var started:int=Time.get_ticks_usec()
+ var original_x:float=model.arc_x
+ var preheat:float=.8
+ var requested:float=0.0
+ var max_liquid:int=0
+ var max_peak:float=AMBIENT
+ # Cold stock, real arc energy, no manufactured molten particles.
+ # Verify preheat does not advance travel and the subsequent heated
+ # travel actually captures filler while conserving the metal and heat.
+ for frame in range(84):
+  model.advance(1.0/60.0,120.0,10.0,30.0,.889,false,7.1*25.4/60.0,preheat)
+  requested+=1.0/60.0
+  max_liquid=maxi(max_liquid,model.liquid_count)
+  max_peak=maxf(max_peak,model.peak_temp)
+  if not model.healthy:break
+  if model.arc_elapsed<preheat and absf(model.arc_x-original_x)>1e-8:return false
+ var fused_backing:int=0
+ for j in range(model.p.size()):
+  if model.backing[j]!=0 and model.ever_molten[j]!=0:fused_backing+=1
+ var simulated:float=requested-model.dropped_time
+ var ms:float=(Time.get_ticks_usec()-started)*.001
+ print("ROOT WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error)
+ if not model.healthy or fused_backing<=0 or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:return false
+ print("ROOT WELD PASS | cold-start preheat, backed fusion, actual travel and deposited filler")
+ return true
+
 static func validate_cpu()->bool:
  if not validate_sparse():return false
+ if not validate_root_run():return false
  var s:=new()
  s.reset(true)
  var n:int=s.p.size()
