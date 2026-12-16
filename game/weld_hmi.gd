@@ -288,6 +288,7 @@ func build_home():
  var r=row(v)
  key(r,"WELD / LEGACY",func():arm_program(),Color("#44484a"),42)
  key(r,"EXPERIMENTAL GAME",func():open_experimental_game(),Color("#31583e"),42)
+ key(r,"PUDDLE LAB",func():open_stationary_game(),Color("#31583e"),42)
  key(r,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),42)
  r=row(v)
  key(r,"SETUP / JOG",func():enter_manual(),Color("#44484a"),42)
@@ -303,6 +304,17 @@ func open_experimental_game():
  halt();lab.paused=true
  show_page("EXPERIMENTAL_GAME")
  var backend=preload("res://weld_game_backend.gd").new()
+ add_child(backend)
+ backend.exit_requested.connect(func():
+  backend.hide();backend.process_mode=Node.PROCESS_MODE_DISABLED;backend.queue_free()
+  show_page("HOME")
+ )
+
+func open_stationary_game():
+ if test_mode or lab.solver.heat_on:return
+ halt();lab.paused=true
+ show_page("EXPERIMENTAL_GAME")
+ var backend=preload("res://weld_stationary_game.gd").new()
  add_child(backend)
  backend.exit_requested.connect(func():
   backend.hide();backend.process_mode=Node.PROCESS_MODE_DISABLED;backend.queue_free()
