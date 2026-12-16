@@ -25,6 +25,9 @@ const DGAMMA_DT:float=-.00049
 const MU:float=.0067
 const G:float=9806.65
 const DT_MAX:float=.002
+# Fixed physical packing relaxation time. The prior 0.1/dt term
+# increased the imposed divergence whenever CFL reduced the timestep.
+const PACKING_RELAX_S:float=.020
 const DIRS:Array[Vector3i]=[Vector3i(1,0,0),Vector3i(-1,0,0),Vector3i(0,1,0),Vector3i(0,-1,0),Vector3i(0,0,1),Vector3i(0,0,-1)]
 var p:=PackedVector3Array()
 var v:=PackedVector3Array()
@@ -323,7 +326,8 @@ func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
  var output:PackedFloat32Array=thermal_gpu.solve(data,weights,NX,NY,NZ,dt,DX,CELL_VOL,effective_power,CAP,HS,HL,K,steps)
  gpu_ms=thermal_gpu.last_ms
  if output.size()!=N*4:
-  gpu_error="GPU thermal readback failed";close_gpu();return false
+  gpu_error=thermal_gpu.error if not thermal_gpu.error.is_empty() else "GPU thermal output size mismatch"
+  close_gpu();return false
  var loss_total:float=0.0
  var input:float=effective_power*dt*steps
  var initial_energy:float=0.0;var final_energy:float=0.0
@@ -665,7 +669,7 @@ func pressure_step(dt:float,amps:float):
    div+=float(face_velocity[key]);count+=1
    if row_by_cell.has(j):links[row*6+axis]=int(row_by_cell[j])
    else:boundary+=float(external.get(key,0.0))
-  var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/dt*.1
+  var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/PACKING_RELAX_S
   rhs[row]=boundary-(div-target)/alpha
   inv_diag[row]=1.0/float(count) if count>0 else 0.0
  for iteration in range(24):
@@ -691,7 +695,7 @@ func pressure_step(dt:float,amps:float):
     speed=float(face_velocity[key])-alpha*(pj-float(pressure[i]))
    div+=speed;corrected+=Vector3(DIRS[axis])*speed*.5
   velocity[i]=corrected
-  var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/dt*.1
+  var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/PACKING_RELAX_S
   divergence=maxf(divergence,absf(div-target)/DX)
 
 func sample(q:Vector3,field:Dictionary,fallback:Vector3)->Vector3:
@@ -723,7 +727,6 @@ func advect(dt:float):
   var speed:Vector3=pic.lerp(flip,.75)
   # CFL bound for the reference; excess velocity is reported by the
   # caller through the adaptive time step, not silently integrated.
-  max_velocity=maxf(max_velocity,speed.length())
   var next:Vector3=p[j]+speed*dt
   for axis in range(3):
    var candidate:Vector3=p[j]
@@ -733,6 +736,8 @@ func advect(dt:float):
     speed[axis]=0.0
    else:p[j]=candidate
   v[j]=speed
+  # CFL is based on accepted particle velocity, not a rejected collision.
+  max_velocity=maxf(max_velocity,speed.length())
   if idx(cell(p[j]))!=here:changed.append(j)
  relocate(changed)
 
@@ -790,6 +795,7 @@ func presentation():
  copy.arc_x=arc_x;copy.arc_z=arc_z;copy.plate_top=plate_top;copy.plate_bottom=plate_bottom
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
+ copy.max_velocity=max_velocity;copy.divergence=divergence
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
  copy.gpu_requested=gpu_requested;copy.gpu_steps=gpu_steps;copy.gpu_ms=gpu_ms;copy.gpu_error=gpu_error
  copy.initial_volume=initial_volume;copy.added_volume=added_volume;copy.uncaptured_volume=uncaptured_volume
