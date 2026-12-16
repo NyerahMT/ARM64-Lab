@@ -126,5 +126,4 @@ func close():
  if shader.is_valid():rd.free_rid(shader)
  sets.clear();buffers.clear();rd.free();rd=null
 
-func _notification(what:int):
- if what==NOTIFICATION_PREDELETE:close()
+# Explicit owner-managed lifetime: close() before releasing the reference.
