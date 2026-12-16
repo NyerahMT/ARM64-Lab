@@ -36,7 +36,7 @@ class VisualSurface:
    # visual shapes, not additive physical material volume.
    var mask:float=smoothstep(1.0,0.0,u)
    var end_fade:float=smoothstep(0.0,3.0,float(column))*smoothstep(0.0,3.0,float(MAP_W-1-column))
-   var decor:float=.92+.07*sin(float(column)*1.7)+.06*clampf(detail,-1.0,1.0)
+   var decor:float=.94+.012*clampf(detail,-1.0,1.0)
    var stamp:int=clampi(roundi(165.0*mask*end_fade*decor),0,255)
    if stamp>int(relief[i]):
     relief[i]=stamp
@@ -123,7 +123,6 @@ var game=GameState.new()
 var root:Node3D
 var camera:Camera3D
 var tool:Node3D
-var effect:MeshInstance3D
 var trail:MeshInstance3D
 var trail_mat:ShaderMaterial
 var trail_texture:ImageTexture
@@ -137,13 +136,12 @@ var edit_button:Button
 var view:SubViewportContainer
 var orbit_yaw:float=0.0
 var orbit_pitch:float=.57
-var orbit_distance:float=4.8
+var orbit_distance:float=2.1
 var view_focus:bool=true
 var follow_x:float=START
 var fluid
 var fluid_clock:float=0.0
 var stir_enabled:bool=true
-var effect_mat:ShaderMaterial
 var status:Label
 var go:Button
 var hold:Button
@@ -155,12 +153,18 @@ render_mode cull_disabled;
 uniform sampler2D coverage : filter_linear, repeat_disable;
 uniform sampler2D finish_map : filter_linear, repeat_disable;
 uniform sampler2D relief_map : filter_linear, repeat_disable;
+uniform sampler2D dye_field : filter_linear, repeat_disable;
+uniform bool animated=false;
+uniform bool active=false;
+uniform vec2 cursor=vec2(0.0);
+varying vec2 surface_pos;
 vec2 texuv(vec2 p){return (p*vec2(96.0,64.0)+vec2(.5))/vec2(97.0,65.0);}
 float height_at(vec2 uv){return textureLod(relief_map,texuv(clamp(uv,vec2(0),vec2(1))),0.0).r*.12;}
 void vertex(){
  float h=height_at(UV);
  float hx=height_at(UV+vec2(1.0/96.0,0.0))-height_at(UV-vec2(1.0/96.0,0.0));
  float hz=height_at(UV+vec2(0.0,1.0/64.0))-height_at(UV-vec2(0.0,1.0/64.0));
+ surface_pos=VERTEX.xz;
  VERTEX.y+=h;
  NORMAL=normalize(vec3(-hx/(6.4/96.0),1.0,-hz/(2.08/64.0)));
 }
@@ -168,9 +172,19 @@ void fragment(){
  vec2 uv=texuv(UV);
  float cover=texture(coverage,uv).r;
  float finish=texture(finish_map,uv).r;
- ALBEDO=mix(vec3(.29,.33,.36),vec3(.43,.46,.49)*mix(.82,1.18,finish),smoothstep(0.0,.5,cover));
- METALLIC=.78;
- ROUGHNESS=mix(.39,mix(.24,.35,finish),cover);
+ vec3 base=vec3(.29,.33,.36);
+ vec3 bead=vec3(.34,.37,.40)*mix(.92,1.08,finish);
+ ALBEDO=mix(base,bead,smoothstep(0.0,.65,cover));
+ METALLIC=.72;
+ ROUGHNESS=mix(.42,.35,cover);
+ if(active){
+  vec2 q=(surface_pos-cursor)/vec2(.16,.115);
+  float edge=1.0-smoothstep(.48,1.0,length(q));
+  float dye=animated?texture(dye_field,clamp(q*.5+.5,vec2(0),vec2(1))).r:0.0;
+  ALBEDO=mix(ALBEDO,vec3(.40,.37,.33),edge*.72);
+  ROUGHNESS=mix(ROUGHNESS,.19,edge);
+  EMISSION=vec3(.32,.11,.025)*edge*(.6+dye*.4);
+ }
 }
 """
 # A shared editable grid, rather than separate overlapping bead objects.
@@ -244,25 +258,9 @@ func orbit_input(event:InputEvent):
   orbit_pitch=clampf(orbit_pitch+event.relative.y*.008,.15,1.42)
  elif event is InputEventMagnifyGesture:
   orbit_distance=clampf(orbit_distance/maxf(event.factor,.01),1.0,7.0)
-const FX_SHADER:String="""shader_type spatial;
-render_mode cull_disabled;
-uniform sampler2D dye_field : filter_linear, repeat_enable;
-uniform bool animated=false;
-void fragment(){
- vec2 uv=UV*2.0;
- float h=0.0;
- if(animated){
-  h=texture(dye_field,uv).r;
-  float x=texture(dye_field,uv+vec2(.03125,0.0)).r-texture(dye_field,uv-vec2(.03125,0.0)).r;
-  float y=texture(dye_field,uv+vec2(0.0,.03125)).r-texture(dye_field,uv-vec2(0.0,.03125)).r;
-  NORMAL=normalize(NORMAL+TANGENT*x*.4+BINORMAL*y*.4);
- }
- ALBEDO=vec3(.6,.44,.24);METALLIC=.45;ROUGHNESS=.24;
- EMISSION=vec3(.8,.23,.045)*(.6+h*.2);
-}
-"""
 func _ready():
  set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+ var backdrop=ColorRect.new();backdrop.color=Color("#20252b");add_child(backdrop);backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);backdrop.mouse_filter=Control.MOUSE_FILTER_IGNORE
  var layout=VBoxContainer.new();add_child(layout);layout.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
  var header=HBoxContainer.new();layout.add_child(header)
  var title=Label.new();title.text="SELF MADE / EXPERIMENTAL GAME BACKEND";title.size_flags_horizontal=Control.SIZE_EXPAND_FILL;header.add_child(title)
@@ -278,7 +276,9 @@ func _ready():
  var light=DirectionalLight3D.new();light.rotation_degrees=Vector3(-50,-30,0);light.light_energy=1.4;root.add_child(light)
  var fill=DirectionalLight3D.new();fill.rotation_degrees=Vector3(-22,130,0);fill.light_energy=.7;root.add_child(fill)
  camera=Camera3D.new();root.add_child(camera);camera.fov=45;camera.current=true;refresh_camera(1.0)
- box(root,Vector3(0,-.12,0),Vector3(4.1,.24,2.2),Color("#626d76"),.72)
+ # Match the base top material to the displaced central patch.
+ var plate=box(root,Vector3(0,-.12,0),Vector3(4.1,.24,2.2),Color(.29,.33,.36),.72)
+ plate.material_override.roughness=.42
  box(root,Vector3(0,-.28,0),Vector3(4.5,.12,2.6),Color("#343a40"),.15)
  var mesh=ArrayMesh.new();mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,trail_arrays())
  trail_mat=ShaderMaterial.new();var trail_shader=Shader.new();trail_shader.code=TRAIL_SHADER;trail_mat.shader=trail_shader
@@ -295,12 +295,10 @@ func _ready():
  part(tool,cup,Vector3(0,.40,0),material(Color("#c1a597"),.1))
  var tip=CylinderMesh.new();tip.top_radius=.026;tip.bottom_radius=.013;tip.height=.20
  part(tool,tip,Vector3(0,.095,0),material(Color("#929aa1"),.8))
- var pool=SphereMesh.new();pool.radius=.5;pool.height=1.0;pool.radial_segments=24;pool.rings=12
- effect_mat=ShaderMaterial.new();var shader=Shader.new();shader.code=FX_SHADER;effect_mat.shader=shader
- effect=part(tool,pool,Vector3(0,.04,0),effect_mat);effect.scale=Vector3(.24,.065,.23)
+ # Active game highlight is rendered on the shared workpiece, not a sphere.
  fluid=Fluid.new();add_child(fluid)
  if fluid.ready_gpu and fluid.texture!=null:
-  effect_mat.set_shader_parameter("dye_field",fluid.texture);effect_mat.set_shader_parameter("animated",true)
+  trail_mat.set_shader_parameter("dye_field",fluid.texture);trail_mat.set_shader_parameter("animated",true)
  var controls=HBoxContainer.new();layout.add_child(controls)
  go=button(controls,"START / RESUME",func():
   if game.position<END:game.running=true;game.held=false;edit_mode=false)
@@ -320,8 +318,8 @@ func material(color:Color,metal:float)->StandardMaterial3D:
  var m=StandardMaterial3D.new();m.albedo_color=color;m.metallic=metal;m.roughness=.32;return m
 func part(parent:Node3D,mesh:Mesh,pos:Vector3,mat:Material)->MeshInstance3D:
  var node=MeshInstance3D.new();node.mesh=mesh;node.position=pos;node.material_override=mat;parent.add_child(node);return node
-func box(parent:Node3D,pos:Vector3,sz:Vector3,color:Color,metal:float):
- var mesh=BoxMesh.new();mesh.size=sz;part(parent,mesh,pos,material(color,metal))
+func box(parent:Node3D,pos:Vector3,sz:Vector3,color:Color,metal:float)->MeshInstance3D:
+ var mesh=BoxMesh.new();mesh.size=sz;return part(parent,mesh,pos,material(color,metal))
 func button(parent:Control,label:String,action:Callable)->Button:
  var b=Button.new();b.text=label;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.custom_minimum_size.y=36;parent.add_child(b);b.pressed.connect(action);return b
 func refresh():
@@ -336,10 +334,11 @@ func refresh():
  next_button.disabled=game.running or game.placed==0
  lane_button.disabled=game.running or game.placed!=0
  lane_button.text="LANE: "+("CENTER" if game.lane==0 else ("RIGHT" if game.lane==1 else "LEFT"))
- effect.visible=game.running
+ trail_mat.set_shader_parameter("active",game.running)
+ trail_mat.set_shader_parameter("cursor",Vector2(game.position,float(game.lane)*LANE_SPACING))
  go.disabled=game.position>=END or (game.running and not game.held)
  hold.disabled=not game.running;hold.text="RESUME" if game.held else "HOLD"
- if is_instance_valid(fluid) and not fluid.ready_gpu:effect_mat.set_shader_parameter("animated",false)
+ if is_instance_valid(fluid) and not fluid.ready_gpu:trail_mat.set_shader_parameter("animated",false)
  var state:String="COMPLETE" if game.position>=END else ("HOLD" if game.held else ("RUNNING" if game.running else "READY / STOPPED"))
  var fluid_info:String="game fluid %d steps / %.2f ms / div %.5f | stir %s"%[fluid.ticks,fluid.cost_ms,fluid.divergence,"ON" if stir_enabled else "OFF"] if fluid.ready_gpu else fluid.message
  status.text="%s | passes %d | %.0f%% | %.1f FPS | legacy steps 0 | %s"%[state,game.completed,100.0*game.placed/SEGMENTS,fps,fluid_info]
