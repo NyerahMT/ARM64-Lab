@@ -128,7 +128,25 @@ class VolumeFluid:
  const DX_M:float=CELL_M/REFINE
  const ARC_SIGMA_M:float=.0014
  const MUSHY_A:float=1.0e4
- const EFFECTIVE_DEPTH_M:float=.001
+ # Six finite volumes resolve the existing 4.5 mm plate thickness.
+ # Enthalpy units remain J per equivalent coarse cell; each layer
+ # represents half of that volume. No empirical penetration curve.
+ const DEPTH_LAYERS:int=6
+ const LAYER_MM:float=3.0*MM_PER_CELL/DEPTH_LAYERS
+ const LAYER_SCALE:float=LAYER_MM/MM_PER_CELL
+ const PLANE:int=TW*TD
+ const THERMAL_DIFF_MM2_S:float=3.6
+ const BACKING_H:float=6300.0
+ const EMISSIVITY:float=.35
+ const STEFAN_BOLTZMANN:float=5.670374419e-8
+ var depth_energy:=PackedFloat32Array()
+ var depth_next:=PackedFloat32Array()
+ var depth_sensible:=PackedFloat32Array()
+ var molten_depth:=PackedFloat32Array()
+ var fusion_depth:=PackedFloat32Array()
+ var peak_fusion_mm:float=0.0
+ var max_molten_mm:float=0.0
+ var thermal_cost_ms:float=0.0
  var gamma_slope:float=DGAMMA_DT
  var surface_gamma:=PackedFloat32Array()
  var arc_pressure:=PackedFloat32Array()
@@ -210,6 +228,12 @@ class VolumeFluid:
   rebuilt=0;mesh_cells=0;last_mesh_cells=0;total_triangles=0
   energy.resize(TW*TD);energy.fill(0.0)
   energy_next.resize(TW*TD);energy_next.fill(0.0)
+  depth_energy.resize(PLANE*DEPTH_LAYERS);depth_energy.fill(0.0)
+  depth_next.resize(PLANE*DEPTH_LAYERS);depth_next.fill(0.0)
+  depth_sensible.resize(PLANE*DEPTH_LAYERS);depth_sensible.fill(0.0)
+  molten_depth.resize(PLANE);molten_depth.fill(0.0)
+  fusion_depth.resize(PLANE);fusion_depth.fill(0.0)
+  peak_fusion_mm=0.0;max_molten_mm=0.0;thermal_cost_ms=0.0
   phase.resize(TW*TD);phase.fill(0.0)
   front_phi.resize(TW*TD);front_phi.fill(-2.0)
   front_next.resize(TW*TD);front_next.fill(-2.0)
@@ -242,9 +266,8 @@ class VolumeFluid:
   if q!=0.0:
    fill[i]-=q;fill[j]+=q
 
- # Effective single-layer enthalpy model coupled to a volumetric
- # occupancy grid. Surface-column momentum is a reduced-order game
- # approximation, not a full 3-D pressure projection or validated GTAW CFD.
+ # Enthalpy inversion shared by all six through-thickness control
+ # volumes. Constant sensible heat capacity is a nominal alloy closure.
  func temperature(e:float)->float:
   if e<MELT_START:return AMBIENT+e/HEAT_CAPACITY
   if e<MELT_END:return lerpf(SOLIDUS,LIQUIDUS,(e-MELT_START)/(MELT_END-MELT_START))
@@ -281,8 +304,12 @@ class VolumeFluid:
  func thermal_face(a:int,b:int,previous:float,dt:float)->float:
   var mobility:float=minf(phase[a],phase[b])
   if mobility<.001:return 0.0
-  # Effective shallow molten layer, not a solved penetration depth.
-  var depth:float=maxf(.00003,EFFECTIVE_DEPTH_M*mobility)
+  # Use the connected liquid thickness from the volumetric enthalpy
+  # solution. A shallow side limits transport across the shared face.
+  var da:float=molten_depth[a]*.001
+  var db:float=molten_depth[b]*.001
+  if minf(da,db)<.000001:return 0.0
+  var depth:float=maxf(.000001,2.0*da*db/(da+db))
   var mush:float=MUSHY_A*pow(1.0-mobility,2.0)/(pow(mobility,3.0)+.001)
   var geometric:float=DX_M*DX_M*CELL_M/depth
   var inertia:float=RHO*geometric/(dt*dt)
@@ -292,9 +319,10 @@ class VolumeFluid:
   var stiffness:float=5.0*(surface_gamma[a]+surface_gamma[b])*CELL_M/(DX_M*DX_M)+2.0*RHO*G*CELL_M
   var drive:float=pressure_at(a)-pressure_at(b)+surface_shear(a,b,depth)
   var q:float=(drive+inertia*previous*dt)/(inertia+drag+stiffness)
-  # Preserve an effective solid support and only mobilize melted stock.
-  var donor_a:float=maxf(0.0,column_height[a]-2.0)*mobility
-  var donor_b:float=maxf(0.0,column_height[b]-2.0)*mobility
+  # The resolved molten thickness bounds accessible stock; retain
+  # a small numerical bottom margin in this height-field prototype.
+  var donor_a:float=minf(maxf(0.0,column_height[a]-.05),da/CELL_M)
+  var donor_b:float=minf(maxf(0.0,column_height[b]-.05),db/CELL_M)
   q=clampf(q,-minf(donor_b,float(H-2)-column_height[a]),minf(donor_a,float(H-2)-column_height[b]))
   if absf(q)>1e-8:write_column(a);write_column(b)
   column_height[a]-=q;column_height[b]+=q
@@ -352,6 +380,79 @@ class VolumeFluid:
    hi=lo
   return -INF
 
+ # Three-dimensional conduction of temperature (not enthalpy) with
+ # latent heat inversion. Face fluxes cancel between adjacent volumes.
+ # Surface radiation/convection and an effective backing contact are
+ # the only external losses. A fixed substrate grid is the first
+ # depth-resolved coupling; it is not yet an advected 3D free surface.
+ func advance_depth(supplied:float,weight_sum:float,dt:float):
+  var started:int=Time.get_ticks_usec()
+  var lateral:float=THERMAL_DIFF_MM2_S*dt/pow(MM_PER_CELL/REFINE,2.0)
+  var vertical:float=THERMAL_DIFF_MM2_S*dt/(LAYER_MM*LAYER_MM)
+  var face_area:float=DX_M*DX_M
+  var scale:float=AREA_SCALE*LAYER_SCALE
+  for i in range(depth_energy.size()):
+   var e:float=depth_energy[i]
+   depth_sensible[i]=(temperature(e)-AMBIENT)*HEAT_CAPACITY if e>0.0 else 0.0
+  max_molten_mm=0.0
+  for k in range(DEPTH_LAYERS):
+   var offset:int=k*PLANE
+   for z in range(1,TD-1):
+    for x in range(1,TW-1):
+     var c:int=x+TW*z
+     var i:int=offset+c
+     var t:float=depth_sensible[i]
+     var lap:float=0.0
+     if x>1:lap+=depth_sensible[i-1]-t
+     if x<TW-2:lap+=depth_sensible[i+1]-t
+     if z>1:lap+=depth_sensible[i-TW]-t
+     if z<TD-2:lap+=depth_sensible[i+TW]-t
+     var through:float=0.0
+     if k>0:through+=depth_sensible[i-PLANE]-t
+     if k<DEPTH_LAYERS-1:through+=depth_sensible[i+PLANE]-t
+     var lost:float=0.0
+     var gained:float=0.0
+     if k==0:
+      var tk:float=t/HEAT_CAPACITY+AMBIENT+273.15
+      lost=(EMISSIVITY*STEFAN_BOLTZMANN*(pow(tk,4.0)-pow(AMBIENT+273.15,4.0))+15.0*t/HEAT_CAPACITY)*face_area*dt/scale
+      gained=supplied*heat_weight[c]/maxf(weight_sum,1e-9)/scale
+     elif k==DEPTH_LAYERS-1:
+      lost=BACKING_H*t/HEAT_CAPACITY*face_area*dt/scale
+     var next:float=depth_energy[i]+lateral*lap+vertical*through-lost+gained
+     if next<0.0:
+      lost+=next;next=0.0
+     depth_next[i]=next
+     loss_j+=lost*scale;thermal_total+=next*scale
+  var old:PackedFloat32Array=depth_energy;depth_energy=depth_next;depth_next=old
+  # Connected liquid and fusion envelopes are distinct: current depth
+  # controls fluid mobility; deepest-ever solidus crossing survives
+  # cooling. Integrate phase fractions rather than count binary cells.
+  for z in range(1,TD-1):
+   for x in range(1,TW-1):
+    var c:int=x+TW*z
+    var top:float=depth_energy[c]
+    energy[c]=top
+    var p:float=clampf((top-MELT_START)/(MELT_END-MELT_START),0.0,1.0)
+    if phase[c]!=p:write_column(c)
+    phase[c]=p
+    if p>.001:liquid_columns+=1
+    peak_temp=maxf(peak_temp,temperature(top))
+    moving=maxf(moving,p)
+    var d:float=0.0
+    var penetration:float=0.0
+    for k in range(DEPTH_LAYERS):
+     var e:float=depth_energy[c+k*PLANE]
+     var fraction:float=clampf((e-MELT_START)/(MELT_END-MELT_START),0.0,1.0)
+     if fraction<=.001:break
+     d+=fraction*LAYER_MM
+     penetration=(float(k)+fraction)*LAYER_MM
+    molten_depth[c]=d
+    fusion_depth[c]=maxf(fusion_depth[c],penetration)
+    peak_fusion_mm=maxf(peak_fusion_mm,penetration)
+    max_molten_mm=maxf(max_molten_mm,d)
+    visited+=1
+  thermal_cost_ms=(Time.get_ticks_usec()-started)*.001
+
  func advance_thermal(active:bool,pulse:bool,feed:bool,dt:float):
   var start:int=Time.get_ticks_usec()
   var weight_sum:float=0.0
@@ -369,30 +470,7 @@ class VolumeFluid:
   var supplied:float=power*dt
   input_j+=supplied
   peak_temp=AMBIENT;liquid_columns=0;thermal_total=0.0;moving=0.0;visited=0
-  for z in range(1,TD-1):
-   for x in range(1,TW-1):
-    var c:int=x+TW*z
-    var e:float=energy[c]
-    # No-flux lateral boundaries, explicit stable conduction and
-    # effective sink to the unsolved colder thickness and surroundings.
-    var lap:float=0.0
-    if x>1:lap+=energy[c-1]-e
-    if x<TW-2:lap+=energy[c+1]-e
-    if z>1:lap+=energy[c-TW]-e
-    if z<TD-2:lap+=energy[c+TW]-e
-    var lost:float=e*.55*dt
-    var gained:float=supplied*heat_weight[c]/maxf(weight_sum,1e-9)/AREA_SCALE
-    var next:float=maxf(0.0,e+1.6*REFINE*REFINE*lap*dt-lost+gained)
-    if next<.0001:lost+=next;next=0.0
-    energy_next[c]=next;loss_j+=lost*AREA_SCALE;thermal_total+=next*AREA_SCALE
-    var p:float=clampf((next-MELT_START)/(MELT_END-MELT_START),0.0,1.0)
-    if phase[c]!=p:write_column(c)
-    phase[c]=p
-    if p>.001:liquid_columns+=1
-    peak_temp=maxf(peak_temp,temperature(next))
-    moving=maxf(moving,p)
-    visited+=1
-  var swap:PackedFloat32Array=energy;energy=energy_next;energy_next=swap
+  advance_depth(supplied,weight_sum,dt)
   # Physical rod volume enters only where the receiving pool is molten.
   # Unaccepted rod volume is recorded, never silently deposited cold.
   var rod_area:float=PI*pow(rod_in*25.4*.5,2.0)
@@ -439,7 +517,7 @@ class VolumeFluid:
   for z in range(1,TD-1):
    for x in range(1,TW-1):
     var c:int=x+TW*z
-    if not is_finite(column_height[c]) or column_height[c]<1.99999 or column_height[c]>H-2+.00001:
+    if not is_finite(column_height[c]) or column_height[c]<.04999 or column_height[c]>H-2+.00001:
      healthy=false;return
     total+=column_height[c]*AREA_SCALE
   if absf(total-expected)>.01 or absf(thermal_total-(input_j-loss_j))>.1:
@@ -1174,7 +1252,7 @@ func refresh():
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
  if volume_mode:
   if volume.thermal_mode:
-   status.text=("%.0f FPS | sim %.0f Hz %.2f ms | mesh %.0f Hz | %.0f C | liquid %d | add %.2f | err %.5f"%[fps,simulation_hz,volume.cost_ms,mesh_hz,volume.peak_temp,volume.liquid_columns,volume.expected-volume.initial,absf(volume.total-volume.expected)]) if ok else "Thermal conservation check failed"
+   status.text=("%.0f FPS | sim %.0f Hz %.2f ms | mesh %.0f Hz | %.0f C | melt %.2f mm | fusion %.2f mm | add %.2f | err %.5f"%[fps,simulation_hz,volume.cost_ms,mesh_hz,volume.peak_temp,volume.max_molten_mm,volume.peak_fusion_mm,volume.expected-volume.initial,absf(volume.total-volume.expected)]) if ok else "Thermal conservation check failed"
    return
   status.text=("%.0f FPS | sim %.0f Hz %.2f ms | mesh %.0f Hz %.2f ms | upload %.2f | lag %.0f ms | drop %.2f s | err %.5f"%[fps,simulation_hz,volume.cost_ms,mesh_hz,volume.mesh_ms,mesh_upload_ms,maxi(0,volume.ticks-mesh_applied_tick)*SIM_DT*1000.0,dropped_time,absf(volume.total-volume.expected)]) if ok else "Volume conservation check failed"
   return
