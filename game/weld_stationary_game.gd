@@ -169,7 +169,6 @@ class VolumeFluid:
   q=clampf(q,-minf(fill[j],1.0-fill[i]),minf(fill[i],1.0-fill[j]))
   if q!=0.0:
    fill[i]-=q;fill[j]+=q
-   dirty_samples[i%W]=1;dirty_samples[j%W]=1
 
  func advance(active:bool,pulse:bool,feed:bool=false):
   if not healthy:return
@@ -191,18 +190,16 @@ class VolumeFluid:
      var i:int=at(x,y,z)
      var dx:float=x-source_x
      var target:float=exp(-(dx*dx+dy*dy+dz*dz)*.15) if active else 0.0
-     var old_mobile:float=mobile[i]
      mobile[i]=lerpf(mobile[i],target,.25 if active else .06)
      if mobile[i]<.001:mobile[i]=0.0
      else:
       next_lo=mini(next_lo,x);next_hi=maxi(next_hi,x)
-     if mobile[i]!=old_mobile:dirty_samples[x]=1
      moving=maxf(moving,mobile[i]);visited+=1
      if (pulse or feed) and y>=4 and y<=6 and absf(dx)<4.0:
       var rate:float=.32 if pulse else .085
       var add:float=minf(1.0-fill[i],rate*exp(-(dx*dx+(dy-2.0)*(dy-2.0)+(dz-1.0)*(dz-1.0))*.7))
       if add>0.0:
-       fill[i]+=add;expected+=add;dirty_samples[x]=1
+       fill[i]+=add;expected+=add
   for zz in range(1,D-1):
    for yy in range(1,H-1):
     for xx in range(lo,hi+1):
@@ -214,6 +211,14 @@ class VolumeFluid:
      if x<hi:transfer(i,i+1,0.0)
      if y<H-2:transfer(i,i+W,-.08)
      if z<D-2:transfer(i,i+W*H,0.0)
+  # Every changed sample is inside the previous/new mobile bounds or
+  # the independent filler source. Mark each column once, not each face.
+  var changed_lo:int=mini(active_min,next_lo)
+  var changed_hi:int=maxi(active_max,next_hi)
+  if pulse or feed:
+   changed_lo=mini(changed_lo,maxi(1,floori(source_x)-4))
+   changed_hi=maxi(changed_hi,mini(W-2,ceili(source_x)+4))
+  for x in range(changed_lo,changed_hi+1):dirty_samples[x]=1
   active_min=next_lo;active_max=next_hi
   total=0.0
   for v in fill:
@@ -236,7 +241,8 @@ class VolumeFluid:
   else:
    triangles.append_array(PackedInt32Array([a,b,c,a,c,d]))
 
- func make_mesh(owner_lo:int=0,owner_hi:int=W-2)->ArrayMesh:
+ # Pure data extraction. This method does not touch rendering resources.
+ func mesh_arrays(owner_lo:int=0,owner_hi:int=W-2)->Array:
   var start:int=Time.get_ticks_usec()
   var sample_lo:int=maxi(0,owner_lo-1)
   mesh_cells=(owner_hi-sample_lo+1)*(H-1)*(D-1)
@@ -286,38 +292,71 @@ class VolumeFluid:
     emit_quad(ids[i],ids[i-W*H],ids[i-1-W*H],ids[i-1],Vector3.UP*sign_dir)
    if x>0 and y>0 and inside!=(fill[i+W*H]>=ISO):
     emit_quad(ids[i],ids[i-1],ids[i-1-W],ids[i-W],Vector3.BACK*sign_dir)
-  var mesh:=ArrayMesh.new()
+  var arrays:Array=[]
   if not triangles.is_empty():
-   var arrays:Array=[];arrays.resize(Mesh.ARRAY_MAX)
-   arrays[Mesh.ARRAY_VERTEX]=vertices
-   arrays[Mesh.ARRAY_NORMAL]=normals
-   arrays[Mesh.ARRAY_COLOR]=colors
-   arrays[Mesh.ARRAY_INDEX]=triangles
-   mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+   arrays.resize(Mesh.ARRAY_MAX)
+   arrays[Mesh.ARRAY_VERTEX]=vertices.duplicate()
+   arrays[Mesh.ARRAY_NORMAL]=normals.duplicate()
+   arrays[Mesh.ARRAY_COLOR]=colors.duplicate()
+   arrays[Mesh.ARRAY_INDEX]=triangles.duplicate()
   mesh_ms=(Time.get_ticks_usec()-start)*.001
+  return arrays
+
+ func upload_mesh(arrays:Array)->ArrayMesh:
+  var mesh:=ArrayMesh.new()
+  if not arrays.is_empty():mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
   return mesh
 
- func update_chunks(force:bool=false)->Array[int]:
-  var start:int=Time.get_ticks_usec()
+ func make_mesh(owner_lo:int=0,owner_hi:int=W-2)->ArrayMesh:
+  return upload_mesh(mesh_arrays(owner_lo,owner_hi))
+
+ func has_dirty()->bool:
+  return dirty.has(1) or dirty_samples.has(1)
+
+ func take_dirty(force:bool=false)->Array[int]:
   var changed:Array[int]=[]
-  last_mesh_cells=0
   for x in range(W):
    if dirty_samples[x]!=0:mark_sample(x)
   dirty_samples.fill(0)
   for c in range(CHUNKS):
    if not force and dirty[c]==0:continue
+   dirty[c]=0;changed.append(c)
+  return changed
+
+ func snapshot()->VolumeFluid:
+  var copy:=VolumeFluid.new()
+  copy.fill=fill.duplicate();copy.mobile=mobile.duplicate()
+  copy.ids.resize(COUNT);copy.values.resize(8)
+  return copy
+
+ func build_batch(changed:Array[int])->Dictionary:
+  var start:int=Time.get_ticks_usec()
+  var batches:Array=[]
+  var counts:=PackedInt32Array()
+  var cells:int=0
+  for c in changed:
    var lo:int=c*CHUNK
    var hi:int=mini(W-2,lo+CHUNK-1)
-   chunk_meshes[c]=make_mesh(lo,hi)
+   batches.append(mesh_arrays(lo,hi))
    @warning_ignore("integer_division")
-   chunk_counts[c]=triangles.size()/3
-   last_mesh_cells+=mesh_cells
-   dirty[c]=0;changed.append(c)
-  rebuilt=changed.size()
+   var count:int=triangles.size()/3
+   counts.append(count);cells+=mesh_cells
+  return {"ids":changed,"arrays":batches,"counts":counts,"cells":cells,"ms":(Time.get_ticks_usec()-start)*.001}
+
+ func apply_batch(batch:Dictionary)->Array[int]:
+  var changed:Array[int]=batch["ids"]
+  var batches:Array=batch["arrays"]
+  var counts:PackedInt32Array=batch["counts"]
+  for i in range(changed.size()):
+   var c:int=changed[i]
+   chunk_meshes[c]=upload_mesh(batches[i]);chunk_counts[c]=counts[i]
+  rebuilt=changed.size();last_mesh_cells=batch["cells"];mesh_ms=batch["ms"]
   total_triangles=0
   for n in chunk_counts:total_triangles+=n
-  mesh_ms=(Time.get_ticks_usec()-start)*.001
   return changed
+
+ func update_chunks(force:bool=false)->Array[int]:
+  return apply_batch(build_batch(take_dirty(force)))
 
 signal exit_requested
 var fluid:SurfaceFluid
@@ -332,6 +371,16 @@ var marker:MeshInstance3D
 var next_mesh_tick:int=0
 var volume_mesh:MeshInstance3D
 var chunk_nodes:Array[MeshInstance3D]=[]
+var async_enabled:bool=true
+var mesh_thread:=Thread.new()
+var mesh_snapshot:VolumeFluid
+var mesh_submit_ms:float=0.0
+var mesh_upload_ms:float=0.0
+var mesh_revision:int=0
+var mesh_job_tick:int=0
+var mesh_applied_tick:int=0
+var mesh_jobs:int=0
+var mesh_failures:int=0
 var reference_mesh:MeshInstance3D
 var reference_body:MeshInstance3D
 var mode_button:Button
@@ -455,9 +504,47 @@ void fragment(){
  status=Label.new();layout.add_child(status);refresh()
 func button(parent:Control,label:String,action:Callable)->Button:
  var b=Button.new();b.text=label;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.custom_minimum_size.y=36;parent.add_child(b);b.pressed.connect(action);return b
+func install_chunks(changed:Array[int]):
+ for c in changed:chunk_nodes[c].mesh=volume.chunk_meshes[c]
+
+func request_mesh()->bool:
+ if mesh_thread.is_started():return false
+ if not volume.has_dirty():return false
+ var start:int=Time.get_ticks_usec()
+ var changed:Array[int]=volume.take_dirty()
+ mesh_snapshot=volume.snapshot()
+ mesh_job_tick=volume.ticks
+ var error:int=mesh_thread.start(mesh_snapshot.build_batch.bind(changed))
+ if error!=OK:
+  # A failed launch must never lose invalidations.
+  for c in changed:volume.dirty[c]=1
+  mesh_snapshot=null;mesh_failures+=1
+  return false
+ mesh_submit_ms=(Time.get_ticks_usec()-start)*.001
+ return true
+
+func collect_mesh(block:bool=false,discard:bool=false)->bool:
+ if not mesh_thread.is_started():return false
+ if not block and mesh_thread.is_alive():return false
+ var batch:Variant=mesh_thread.wait_to_finish()
+ mesh_snapshot=null
+ if discard:return true
+ if not batch is Dictionary:
+  volume.dirty.fill(1);mesh_failures+=1
+  return false
+ var start:int=Time.get_ticks_usec()
+ install_chunks(volume.apply_batch(batch))
+ mesh_upload_ms=(Time.get_ticks_usec()-start)*.001
+ mesh_applied_tick=mesh_job_tick;mesh_revision+=1;mesh_jobs+=1
+ return true
+
 func rebuild_chunks(force:bool=false):
- for c in volume.update_chunks(force):
-  chunk_nodes[c].mesh=volume.chunk_meshes[c]
+ collect_mesh(true)
+ install_chunks(volume.update_chunks(force))
+ mesh_applied_tick=volume.ticks
+
+func _exit_tree():
+ collect_mesh(true,true)
 func switch_mode():
  arc_on=false;pending_pulse=false;clock=0.0
  volume_mode=not volume_mode
@@ -474,7 +561,8 @@ func toggle_travel():
 func reset_state():
  arc_on=false;pending_pulse=false;clock=0.0;next_mesh_tick=0
  if volume_mode:
-  volume.reset_state()
+  collect_mesh(true,true)
+  volume.reset_state();mesh_applied_tick=0;mesh_job_tick=0
   if travel_mode:volume.source_x=5.0
   rebuild_chunks(true)
  else:fluid.reset_state()
@@ -486,8 +574,11 @@ func tick():
    volume.source_x=minf(VolumeFluid.W-6,volume.source_x+travel_speed/20.0)
    if volume.source_x>=VolumeFluid.W-6:arc_on=false
   if volume.healthy and (volume.ticks>=next_mesh_tick or (was_moving and volume.moving<=.001) or pending_pulse):
-   rebuild_chunks()
-   next_mesh_tick=volume.ticks+4
+   if not async_enabled:
+    rebuild_chunks()
+    next_mesh_tick=volume.ticks+4
+   elif request_mesh():
+    next_mesh_tick=volume.ticks+4
  else:fluid.advance(arc_on,pending_pulse)
  pending_pulse=false
 func update_camera():
@@ -524,10 +615,14 @@ func refresh():
  filler_button.disabled=not arc_on or not ok
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
  if volume_mode:
-  status.text=("%.1f FPS | volume %.2f ms | mesh %.2f ms | chunks %d/%d | mesh cells %d | X %.1f | err %.5f | add %.2f"%[fps,volume.cost_ms,volume.mesh_ms,volume.rebuilt,VolumeFluid.CHUNKS,volume.last_mesh_cells,volume.source_x,absf(volume.total-volume.expected),volume.expected-volume.initial]) if ok else "Volume conservation check failed"
+  status.text=("%.1f FPS | volume %.2f ms | mesh %.2f ms | submit %.2f | upload %.2f | chunks %d/%d | lag %d | err %.5f"%[fps,volume.cost_ms,volume.mesh_ms,mesh_submit_ms,mesh_upload_ms,volume.rebuilt,VolumeFluid.CHUNKS,maxi(0,volume.ticks-mesh_applied_tick),absf(volume.total-volume.expected)]) if ok else "Volume conservation check failed"
   return
  status.text=("%.1f FPS | surface %.2f ms | steps %d | volume error %.5f | added %.3f"%[fps,fluid.cost_ms,fluid.ticks,absf(fluid.total-fluid.expected),fluid.expected-SurfaceFluid.REST*SurfaceFluid.N*SurfaceFluid.N]) if fluid.healthy else "Surface conservation check failed"
 func _process(dt:float):
+ collect_mesh()
+ # Flush the last dirty snapshot even if the simulation has frozen.
+ if async_enabled and volume_mode and volume.healthy and not arc_on and volume.moving<=.001 and volume.has_dirty():
+  request_mesh()
  clock+=dt
  var interval:float=1.0/20.0 if volume_mode else 1.0/30.0
  if clock>=interval:
