@@ -20,6 +20,8 @@ const HS:float=CAP*(SOLIDUS-AMBIENT)
 const HL:float=CAP*(LIQUIDUS-AMBIENT)+LATENT
 const K:float=.025 # W/(mm K), nominal constant stainless conductivity
 const GAMMA:float=1.5
+const DGAMMA_DT:float=-.00049
+const MU:float=.0067
 const G:float=9806.65
 const DT_MAX:float=.002
 const DIRS:Array[Vector3i]=[Vector3i(1,0,0),Vector3i(-1,0,0),Vector3i(0,1,0),Vector3i(0,-1,0),Vector3i(0,0,1),Vector3i(0,0,-1)]
@@ -227,6 +229,27 @@ func classify():
   if sv>1e-9 and mv<sv:solid[i]=true
   elif mv>1e-9:
    liquid[i]=true;old_velocity[i]=momentum/mv;weights[i]=mv
+ # Deposit particle momentum to surrounding liquid grid nodes with the
+ # same trilinear weights used by grid-to-particle interpolation.
+ var momentum_grid:Dictionary={}
+ var mass_grid:Dictionary={}
+ for j in range(p.size()):
+  if phase(h[j])<.05:continue
+  var q:Vector3=p[j]/DX-Vector3.ONE*.5
+  var base:=Vector3i(floori(q.x),floori(q.y),floori(q.z))
+  var f:Vector3=q-Vector3(base)
+  for z in range(2):
+   for y in range(2):
+    for x in range(2):
+     var c:Vector3i=base+Vector3i(x,y,z)
+     if not inside(c):continue
+     var i:int=idx(c)
+     if not liquid.has(i):continue
+     var w:float=(f.x if x==1 else 1.0-f.x)*(f.y if y==1 else 1.0-f.y)*(f.z if z==1 else 1.0-f.z)*vol[j]
+     momentum_grid[i]=Vector3(momentum_grid.get(i,Vector3.ZERO))+v[j]*w
+     mass_grid[i]=float(mass_grid.get(i,0.0))+w
+ for i in liquid:
+  if float(mass_grid.get(i,0.0))>1e-12:old_velocity[i]=Vector3(momentum_grid[i])/float(mass_grid[i])
  liquid_count=liquid.size()
 
 func face_key(i:int,axis:int)->int:
@@ -324,7 +347,23 @@ func pressure_step(dt:float,amps:float):
   # Gravity and nominal phase-dependent mushy resistance.
   var f:float=phase(h[bins[i][0]])
   var drag:float=1e4*(1.0-f)*(1.0-f)/(f*f*f+.001)/RHO
-  velocity[i]=(u+Vector3.DOWN*G*dt)/(1.0+drag*dt)
+  var lap:=Vector3.ZERO
+  var grad:=Vector3.ZERO
+  var t:float=temperature(h[bins[i][0]])
+  var exposed:bool=false
+  for axis in range(6):
+   var j:int=neighbor(i,DIRS[axis])
+   if liquid.has(j):lap+=Vector3(old_velocity[j])-u
+   elif not is_wall(j):exposed=true
+   var tj:float=float(cell_temp.get(j,t))
+   grad+=Vector3(DIRS[axis])*(tj-t)/(2.0*DX)
+  var normal:Vector3=normal_at(i)
+  var tangent:Vector3=grad-normal*grad.dot(normal)
+  var shear:Vector3=tangent*(DGAMMA_DT*1000.0) if exposed else Vector3.ZERO
+  # Viscous momentum diffusion and thermocapillary surface traction.
+  # The latter is applied over one resolved control-volume thickness.
+  var accel:Vector3=Vector3.DOWN*G+lap*(MU/RHO*1e6/(DX*DX))+shear*(1e6/(RHO*DX))
+  velocity[i]=(u+accel*dt)/(1.0+drag*dt)
   pressure[i]=0.0
  for i in liquid:
   var u:Vector3=velocity[i]
@@ -345,7 +384,9 @@ func pressure_step(dt:float,amps:float):
    if not is_wall(j):
     speed=u.dot(direction)
     if liquid.has(j):speed=.5*(u+Vector3(velocity[j])).dot(direction)
-    else:external[key]=GAMMA*curvature+(arc*maxf(norm.y,0.0) if axis==2 else 0.0)
+    else:
+     var gamma:float=maxf(.6,GAMMA+DGAMMA_DT*(temperature(h[bins[i][0]])-LIQUIDUS))
+     external[key]=gamma*curvature+(arc*maxf(norm.y,0.0) if axis==2 else 0.0)
    face_velocity[key]=speed
  # Jacobi projection on oriented faces: air is a pressure boundary,
  # frozen metal and domain boundaries have zero normal velocity.
@@ -360,7 +401,10 @@ func pressure_step(dt:float,amps:float):
     div+=float(face_velocity[key])
     sum+=float(pressure[j]) if liquid.has(j) else float(external.get(key,0.0))
     count+=1
-   next[i]=(sum-div/alpha)/float(count) if count>0 else 0.0
+   # Particle-volume drift correction: excess volume generates outward
+   # flux. This is not extra filler or an arbitrary bead-shape target.
+   var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/dt*.1
+   next[i]=(sum-(div-target)/alpha)/float(count) if count>0 else 0.0
   pressure=next
  divergence=0.0
  for i in liquid:
@@ -375,7 +419,8 @@ func pressure_step(dt:float,amps:float):
     speed=float(face_velocity[key])-alpha*(pj-float(pressure[i]))
    div+=speed;corrected+=Vector3(DIRS[axis])*speed*.5
   velocity[i]=corrected
-  divergence=maxf(divergence,absf(div)/DX)
+  var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/dt*.1
+  divergence=maxf(divergence,absf(div-target)/DX)
 
 func sample(q:Vector3,field:Dictionary,fallback:Vector3)->Vector3:
  var pos:Vector3=q/DX-Vector3.ONE*.5
