@@ -110,6 +110,7 @@ class VolumeFluid:
  var source_x:float=(W-1)*.5
  var visited:int=0
  var dirty:=PackedByteArray()
+ var dirty_samples:=PackedByteArray()
  var chunk_meshes:Array[ArrayMesh]=[]
  var chunk_counts:=PackedInt32Array()
  var rebuilt:int=0
@@ -149,6 +150,7 @@ class VolumeFluid:
   initial=total;expected=total;moving=0.0;ticks=0;healthy=true;cost_ms=0.0
   active_min=W;active_max=-1;source_x=(W-1)*.5;visited=0;values.resize(8)
   dirty.resize(CHUNKS);dirty.fill(1)
+  dirty_samples.resize(W);dirty_samples.fill(0)
   chunk_meshes.resize(CHUNKS);chunk_counts.resize(CHUNKS);chunk_counts.fill(0)
   rebuilt=0;mesh_cells=0;last_mesh_cells=0;total_triangles=0
 
@@ -167,8 +169,7 @@ class VolumeFluid:
   q=clampf(q,-minf(fill[j],1.0-fill[i]),minf(fill[i],1.0-fill[j]))
   if q!=0.0:
    fill[i]-=q;fill[j]+=q
-   mark_sample(i%W)
-   if i%W!=j%W:mark_sample(j%W)
+   dirty_samples[i%W]=1;dirty_samples[j%W]=1
 
  func advance(active:bool,pulse:bool,feed:bool=false):
   if not healthy:return
@@ -195,13 +196,13 @@ class VolumeFluid:
      if mobile[i]<.001:mobile[i]=0.0
      else:
       next_lo=mini(next_lo,x);next_hi=maxi(next_hi,x)
-     if mobile[i]!=old_mobile:mark_sample(x)
+     if mobile[i]!=old_mobile:dirty_samples[x]=1
      moving=maxf(moving,mobile[i]);visited+=1
      if (pulse or feed) and y>=4 and y<=6 and absf(dx)<4.0:
       var rate:float=.32 if pulse else .085
       var add:float=minf(1.0-fill[i],rate*exp(-(dx*dx+(dy-2.0)*(dy-2.0)+(dz-1.0)*(dz-1.0))*.7))
       if add>0.0:
-       fill[i]+=add;expected+=add;mark_sample(x)
+       fill[i]+=add;expected+=add;dirty_samples[x]=1
   for zz in range(1,D-1):
    for yy in range(1,H-1):
     for xx in range(lo,hi+1):
@@ -300,6 +301,9 @@ class VolumeFluid:
   var start:int=Time.get_ticks_usec()
   var changed:Array[int]=[]
   last_mesh_cells=0
+  for x in range(W):
+   if dirty_samples[x]!=0:mark_sample(x)
+  dirty_samples.fill(0)
   for c in range(CHUNKS):
    if not force and dirty[c]==0:continue
    var lo:int=c*CHUNK
