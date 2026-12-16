@@ -259,35 +259,49 @@ func check_game_fluid():
  backend.free()
  var puddle=preload("res://weld_stationary_game.gd").new()
  add_child(puddle);puddle.set_process(false)
- if not puddle.fluid.ready_gpu:
-  push_error("GAME FLUID DEVICE FAIL: stationary mode initialization");get_tree().quit(1);return
- puddle.tick()
- if puddle.peak!=0.0:
-  push_error("GAME FLUID DEVICE FAIL: idle surface");get_tree().quit(1);return
+ if not puddle.volume_mode or not puddle.volume.healthy or puddle.volume_mesh.mesh==null or puddle.volume.triangles.is_empty():
+  push_error("GAME FLUID DEVICE FAIL: stationary volume initialization");get_tree().quit(1);return
+ var initial:PackedFloat32Array=puddle.volume.fill.duplicate()
+ var mass:float=puddle.volume.total
+ var mesh_before:Mesh=puddle.volume_mesh.mesh
  puddle.arc_on=true
  for i in range(16):puddle.tick()
- var shape:PackedFloat32Array=puddle.fluid.field.duplicate()
- var initial_peak:float=puddle.peak
- if initial_peak<=0.0:
-  push_error("GAME FLUID DEVICE FAIL: stationary input");get_tree().quit(1);return
+ if not puddle.volume.healthy or puddle.volume.fill==initial or absf(puddle.volume.total-mass)>.01:
+  push_error("GAME FLUID DEVICE FAIL: stationary volume motion or conservation");get_tree().quit(1);return
  puddle.pending_pulse=true;puddle.tick()
- if puddle.peak<=initial_peak:
-  push_error("GAME FLUID DEVICE FAIL: game pulse");get_tree().quit(1);return
- puddle.style=1;puddle.reset_state();puddle.arc_on=true
- # Repeat the same number of steps including the idle tick for A/B.
- puddle.arc_on=false;puddle.tick();puddle.arc_on=true
- for i in range(16):puddle.tick()
- if puddle.fluid.field==shape or puddle.peak<=0.0:
-  push_error("GAME FLUID DEVICE FAIL: alternative game pattern");get_tree().quit(1);return
+ if not puddle.volume.healthy or puddle.volume.total<=mass or absf(puddle.volume.total-puddle.volume.expected)>.01 or puddle.volume_mesh.mesh==mesh_before:
+  push_error("GAME FLUID DEVICE FAIL: stationary material addition or mesh refresh");get_tree().quit(1);return
+ puddle.arc_on=false
+ for i in range(160):puddle.volume.advance(false,false)
+ var frozen:PackedFloat32Array=puddle.volume.fill.duplicate()
+ puddle.volume.advance(false,false)
+ if not puddle.volume.healthy or puddle.volume.moving!=0.0 or puddle.volume.fill!=frozen:
+  push_error("GAME FLUID DEVICE FAIL: stationary persistence");get_tree().quit(1);return
+ puddle.volume_mesh.mesh=puddle.volume.make_mesh()
  puddle.matte=true;puddle.refresh()
  await get_tree().process_frame
  await RenderingServer.frame_post_draw
- if puddle.surface_mat.get_shader_parameter("field")!=puddle.fluid.texture:
-  push_error("GAME FLUID DEVICE FAIL: stationary field binding");get_tree().quit(1);return
- print("STATIONARY GAME PASS | input A/B and pulse | peak ",puddle.peak," | GPU ms ",puddle.fluid.cost_ms)
+ if puddle.volume_mesh.mesh.get_surface_count()!=1 or not puddle.volume_mesh.visible or puddle.reference_mesh.visible:
+  push_error("GAME FLUID DEVICE FAIL: stationary mesh binding");get_tree().quit(1);return
+ print("STATIONARY VOLUME PASS | mass ",puddle.volume.total," | triangles ",puddle.volume.triangles.size()/3," | mesh ms ",puddle.volume.mesh_ms)
  puddle.reset_state()
- if puddle.peak!=0.0 or puddle.fluid.field!=puddle.fluid.zero_field():
-  push_error("GAME FLUID DEVICE FAIL: stationary reset");get_tree().quit(1);return
+ if puddle.volume.fill!=initial or puddle.volume.ticks!=0:
+  push_error("GAME FLUID DEVICE FAIL: stationary volume reset");get_tree().quit(1);return
+ puddle.switch_mode()
+ if not puddle.fluid.healthy or puddle.volume_mesh.visible or not puddle.reference_mesh.visible:
+  push_error("GAME FLUID DEVICE FAIL: stationary reference mode");get_tree().quit(1);return
+ var reference:PackedFloat32Array=puddle.fluid.h.duplicate()
+ puddle.arc_on=true
+ for i in range(16):puddle.tick()
+ puddle.pending_pulse=true;puddle.tick()
+ if not puddle.fluid.healthy or puddle.fluid.h==reference or puddle.fluid.total<=float(reference.size())*.45 or absf(puddle.fluid.total-puddle.fluid.expected)>.01:
+  push_error("GAME FLUID DEVICE FAIL: reference surface state");get_tree().quit(1);return
+ if puddle.surface_mat.get_shader_parameter("field")!=puddle.fluid.texture:
+  push_error("GAME FLUID DEVICE FAIL: reference field binding");get_tree().quit(1);return
+ puddle.reset_state()
+ if puddle.fluid.h!=reference or puddle.fluid.ticks!=0:
+  push_error("GAME FLUID DEVICE FAIL: reference reset");get_tree().quit(1);return
+ print("STATIONARY GAME PASS | volumetric motion, conservation, persistent mesh and reference mode")
  puddle.free()
  get_tree().quit()
 func pose_door(amount:float):
