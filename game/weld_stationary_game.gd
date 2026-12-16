@@ -853,8 +853,10 @@ uniform bool thermal_front=false;
 uniform sampler2D front_field : filter_nearest, repeat_disable;
 uniform vec2 front_size=vec2(78.0,34.0);
 varying vec2 front_coord;
+varying float front_top;
 void vertex(){
  front_coord=VERTEX.xz/0.08+vec2(19.5,8.5);
+ front_top=step(0.0,NORMAL.y)*step(0.01,abs(NORMAL.y));
 }
 float cubic(float a,float b,float c,float d,float t){
  float delta=c-b;
@@ -880,7 +882,8 @@ float front_distance(vec2 q){
 }
 void fragment(){
  float live=smoothstep(.01,.45,COLOR.r);
- if(thermal_front){
+ if(thermal_front && front_top<0.5){live=0.0;}
+ if(thermal_front && front_top>=0.5){
   // The molten boundary is a continuous zero contour evaluated at
   // each fragment, not a threshold of the mesh's vertex colors.
   float distance=front_distance(front_coord);
