@@ -434,10 +434,10 @@ func check_game_fluid():
  if not v.healthy or max_liquid<=0 or v.total<=cold_initial+1.0 or absf(v.input_j-10440.0)>.1:
   push_error("GAME FLUID DEVICE FAIL: heated travel or power accounting");get_tree().quit(1);return
  for i in range(1200):v.advance(false,false,false,1.0/60.0)
- var thermal_frozen:PackedFloat32Array=v.fill.duplicate()
+ var thermal_frozen:PackedFloat32Array=v.column_height.duplicate()
  for i in range(30):v.advance(false,false,false,1.0/60.0)
  puddle.rebuild_chunks()
- if not v.healthy or v.liquid_columns!=0 or v.fill!=thermal_frozen or absf(v.total-v.expected)>.01 or not check_chunk_mesh(puddle):
+ if not v.healthy or v.liquid_columns!=0 or v.column_height!=thermal_frozen or absf(v.total-v.expected)>.01 or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: thermal freeze or mesh equivalence");get_tree().quit(1);return
  print("THERMAL WELD PASS | peak C ",max_temp," | liquid columns ",max_liquid," | added cells ",v.total-cold_initial," | rejected ",v.feed_rejected," | energy error ",absf(v.thermal_total-(v.input_j-v.loss_j)))
  # Test a small height change spanning a chunk boundary. Surface indices
@@ -445,10 +445,14 @@ func check_game_fluid():
  var before_arrays:Array=v.mesh_arrays()
  var before_vertices:PackedVector3Array=before_arrays[Mesh.ARRAY_VERTEX]
  var before_indices:PackedInt32Array=before_arrays[Mesh.ARRAY_INDEX]
- var sample:int=18+v.W*8
  var vertex_index:int=16*((v.W-1)*2+1)+36
- v.column_height[sample]+=.05
- v.write_column(sample)
+ # Raise the entire cubic stencil at this coordinate by the same
+ # amount; the reconstructed sample must translate by exactly that.
+ for z in range(14,18):
+  for x in range(34,38):
+   var sample:int=x+v.TW*z
+   v.column_height[sample]+=.05
+   v.write_column(sample)
  var after_arrays:Array=v.mesh_arrays()
  var after_vertices:PackedVector3Array=after_arrays[Mesh.ARRAY_VERTEX]
  var after_indices:PackedInt32Array=after_arrays[Mesh.ARRAY_INDEX]
@@ -460,6 +464,29 @@ func check_game_fluid():
  if not puddle.request_mesh() or not puddle.collect_mesh(true) or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: continuous surface worker seams");get_tree().quit(1);return
  print("SUBCELL SURFACE PASS | fixed indices ",after_indices.size()," | height displacement ",displacement," | worker and chunk geometry match")
+ # Slow travel must move the thermal field continuously at sub-cell
+ # increments, and conserve deposited material at the finer resolution.
+ puddle.reset_state()
+ var previous_center:float=0.0
+ var max_jump:float=0.0
+ var sample_count_slow:int=0
+ for i in range(480):
+  v.advance(true,false,true,1.0/60.0)
+  v.source_x+=1.0/60.0
+  if i<240:continue
+  var weighted:float=0.0
+  var weight:float=0.0
+  for z in range(1,v.TD-1):
+   for x in range(1,v.TW-1):
+    var w:float=v.phase[x+v.TW*z]
+    weight+=w;weighted+=v.fine_coord(x)*w
+  if weight<.001:continue
+  var center:float=weighted/weight
+  if sample_count_slow>0:max_jump=maxf(max_jump,absf(center-previous_center))
+  previous_center=center;sample_count_slow+=1
+ if not v.healthy or sample_count_slow<200 or max_jump>.10 or v.total<=v.initial:
+  push_error("GAME FLUID DEVICE FAIL: slow thermal travel continuity");get_tree().quit(1);return
+ print("SLOW THERMAL TRAVEL PASS | refined ",v.TW,"x",v.TD," | phase centroid max step ",max_jump," | samples ",sample_count_slow)
  v.thermal_mode=false;puddle.reset_state()
  puddle.toggle_travel()
  puddle.switch_mode()
@@ -495,9 +522,9 @@ func check_game_fluid():
   push_error("GAME FLUID DEVICE FAIL: garage material binding");get_tree().quit(1);return
  integrated.arc_on=true
  for i in range(60):integrated.tick(1.0/60.0)
- integrated.refresh()
+ integrated.rebuild_chunks();integrated.refresh()
  if not integrated.volume.healthy or not arc.visible or not wire.visible or absf(torch.position.x-old_x-.003)>.00001 or solver.elapsed!=old_time or absf(arc_shell.scale.y-.002)>.00001 or not check_chunk_mesh(integrated):
-  push_error("GAME FLUID DEVICE FAIL: garage travel, arc or mesh binding");get_tree().quit(1);return
+  push_error("GAME FLUID DEVICE FAIL: garage travel, arc or mesh binding | healthy=%s arc=%s wire=%s dx=%s old time=%s current time=%s gap=%s"%[integrated.volume.healthy,arc.visible,wire.visible,torch.position.x-old_x,old_time,solver.elapsed,arc_shell.scale.y]);get_tree().quit(1);return
  integrated.close_garage()
  if not old_tile.visible or arc.visible or integrated.garage_scene.visible:
   push_error("GAME FLUID DEVICE FAIL: garage restore");get_tree().quit(1);return
