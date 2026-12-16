@@ -459,7 +459,15 @@ class VolumeFluid:
   for iz in range(depth):
    for ix in range(width-1):
     var i:int=ix+width*iz
-    emit_quad(i,i+1,i+1+width,i+width,Vector3.UP)
+    triangles.append_array(PackedInt32Array([i,i+1,i+1+width,i,i+1+width,i+width]))
+  var bottom:int=vertices.size()
+  for iz in range(depth+1):
+   for ix in range(first,last+1):
+    append_vertex(Vector3(sub_coord(ix,W),.5,sub_coord(iz,D)),Vector3.DOWN,0.0)
+  for iz in range(depth):
+   for ix in range(width-1):
+    var i:int=bottom+ix+width*iz
+    triangles.append_array(PackedInt32Array([i,i+1+width,i+1,i,i+width,i+1+width]))
   # Independent exterior walls and bottom close the plate. No interior
   # walls are emitted between chunks. Bottom triangles have same ownership
   # as top segments, independent of the selected chunk range.
@@ -468,13 +476,6 @@ class VolumeFluid:
    var z0:float=.5;var z1:float=D-1.5
    wall(Vector3(x,.5+column_sample(column_height,x,z0),z0),Vector3(xx,.5+column_sample(column_height,xx,z0),z0),Vector3.FORWARD)
    wall(Vector3(x,.5+column_sample(column_height,x,z1),z1),Vector3(xx,.5+column_sample(column_height,xx,z1),z1),Vector3.BACK)
-   for iz in range(depth):
-    var z:float=sub_coord(iz,D);var zz:float=sub_coord(iz+1,D)
-    var a:int=append_vertex(Vector3(x,.5,z),Vector3.DOWN,0.0)
-    var b:int=append_vertex(Vector3(xx,.5,z),Vector3.DOWN,0.0)
-    var c:int=append_vertex(Vector3(xx,.5,zz),Vector3.DOWN,0.0)
-    var d:int=append_vertex(Vector3(x,.5,zz),Vector3.DOWN,0.0)
-    emit_quad(a,b,c,d,Vector3.DOWN)
   for iz in range(depth):
    var z:float=sub_coord(iz,D);var zz:float=sub_coord(iz+1,D)
    if owner_lo==0:
