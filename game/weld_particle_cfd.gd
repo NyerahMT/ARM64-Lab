@@ -314,13 +314,14 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
  # Incoming cold metal shares the receiving bin enthalpy; no free heat.
  var best:int=-1
  var distance:float=3.0*3.0
+ var target_y:float=height_at(arc_x-.9,arc_z)
  for i in near_hot:
   var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
   var col:int=coord(i).x+NX*coord(i).z
   if not arc_exposed.has(i) and int(surface.get(col,-1))!=i:continue
   var j:int=bins[i][0]
   if phase(h[j])<.15:continue
-  var dist:float=Vector2(q.x-arc_x+.9,q.z-arc_z).length_squared()
+  var dist:float=Vector3(q.x-arc_x+.9,q.y+DX*.5-target_y,q.z-arc_z).length_squared()
   if dist<distance:distance=dist;best=i
  if best<0:return
  var amount:float=minf(rod_pending,CELL_VOL*.5)
@@ -637,18 +638,33 @@ func presentation():
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
  copy.ticks=ticks;copy.dropped_time=dropped_time
  copy.hot_cells=hot_cells;copy.thermal_cells=thermal_cells;copy.relocated_points=relocated_points
- copy.bins=bins.duplicate(true);copy.surface=surface.duplicate()
+ copy.bins=bins.duplicate(true);copy.surface=surface.duplicate();copy.density=density.duplicate()
  return copy
 
+# Subcell vertical interface estimate from occupied volume. The root
+# center must not be mistaken for the top of a partially occupied wall.
+func section_coverage(x:float,z:float,y:int)->float:
+ if y<0 or y>=NY:return 0.0
+ var px:float=x/DX-.5;var pz:float=z/DX-.5
+ var bx:int=floori(px);var bz:int=floori(pz)
+ var value:float=0.0
+ for zz in range(2):
+  for xx in range(2):
+   var cx:int=bx+xx;var cz:int=bz+zz
+   if cx<0 or cx>=NX or cz<0 or cz>=NZ:continue
+   var w:float=(1.0-absf(px-cx))*(1.0-absf(pz-cz))
+   value+=w*fraction(cx+NX*(y+NY*cz))
+ return value
+
 func height_at(x:float,z:float)->float:
- var top:float=plate_bottom-BACKING_THICKNESS if groove and backing_enabled else plate_bottom
- var cx:int=clampi(floori(x/DX),0,NX-1)
- var cz:int=clampi(floori(z/DX),0,NZ-1)
- var col:int=cx+NX*cz
- if surface.has(col):
-  var i:int=surface[col]
-  for j in bins[i]:top=maxf(top,p[j].y+pow(vol[j],1.0/3.0)*.5)
- return top
+ var upper:float=0.0
+ for y in range(NY-1,-1,-1):
+  var f:float=section_coverage(x,z,y)
+  if f>=.5:
+   var t:float=clampf((f-.5)/maxf(f-upper,1e-8),0.0,1.0)
+   return (float(y)+.5+t)*DX
+  upper=f
+ return plate_bottom-BACKING_THICKNESS if groove and backing_enabled else plate_bottom
 
 static func validate_sparse()->bool:
  var s:=new()
@@ -698,13 +714,31 @@ static func validate_cpu()->bool:
  var old_energy:float=s.h[root_point]
  s.heat_step(.002,720.0)
  if s.h[root_point]<=old_energy:return false
- print("BACKING STRIP PASS | width mm ",BACKING_WIDTH," | thickness mm ",BACKING_THICKNESS," | direct root heating J/mm3 ",s.h[root_point])
+ var exposed_energy:float=s.h[root_point]
+ if absf(s.height_at(s.arc_x,s.arc_z)-s.plate_bottom)>DX:return false
+ # Manufactured molten backing fixture: demonstrate capture with
+ # conservative cold filler dilution before the full flow reference.
+ var feed_root:int=s.idx(s.cell(Vector3(s.arc_x-.9,s.plate_bottom-DX*.5,s.arc_z)))
+ if not s.bins.has(feed_root) or not s.arc_exposed.has(feed_root):return false
+ for j in s.bins[feed_root]:s.h[j]=HL+3.0
+ s.rebuild_bins()
+ var prior_energy:float=0.0
+ for j in range(s.p.size()):prior_energy+=s.h[j]*s.vol[j]
+ s.inject_rod(.01,30.0,.889,false)
+ # The feed buffer may be smaller than one packet; a manual dab
+ # supplies enough physical volume to exercise capture immediately.
+ s.inject_rod(.01,30.0,.889,true)
+ if s.added_volume<=0.0 or s.backing[s.p.size()-1]!=0 or s.filler[s.p.size()-1]!=1:return false
+ var final_energy:float=0.0
+ for j in range(s.p.size()):final_energy+=s.h[j]*s.vol[j]
+ if absf(final_energy-prior_energy)>1e-8:return false
+ print("BACKING STRIP PASS | width mm ",BACKING_WIDTH," | thickness mm ",BACKING_THICKNESS," | direct root heating J/mm3 ",exposed_energy," | cold filler captured mm3 ",s.added_volume)
 
  # An isolated liquid point in open space must move vertically under
  # gravity with no column or prescribed surface shape constraining it.
  s.p.clear();s.v.clear();s.origin.clear();s.vol.clear();s.h.clear();s.filler.clear();s.ever_molten.clear();s.backing.clear()
  s.append_point(Vector3(6.0,9.0,6.0),CELL_VOL,HL,false)
- s.initial_volume=CELL_VOL;s.supplied_j=CELL_VOL*HL
+ s.initial_volume=CELL_VOL;s.supplied_j=CELL_VOL*HL;s.added_volume=0.0;s.lost_j=0.0
  var old_y:float=s.p[0].y
  s.advance(.004,0.0,0.0,0.0,.889,false)
  if not s.healthy or s.p[0].y>=old_y or absf(s.mass_error)>1e-5:return false
