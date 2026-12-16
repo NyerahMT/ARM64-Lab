@@ -375,7 +375,44 @@ func check_game_fluid():
  if puddle.mesh_thread.is_started() or puddle.volume.fill!=initial or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: stale worker result after reset");get_tree().quit(1);return
  print("ASYNC RESET PASS")
+ # Production scheduler must advance equal simulated time under equal
+ # wall time, independently of render frame cadence.
  puddle.async_enabled=false
+ puddle.arc_on=true
+ for i in range(60):puddle.advance_clock(1.0/60.0)
+ var schedule_state:PackedFloat32Array=puddle.volume.fill.duplicate()
+ var schedule_mass:float=puddle.volume.total
+ var schedule_x:float=puddle.volume.source_x
+ if puddle.volume.ticks!=60 or absf(schedule_x-7.0)>.0001 or puddle.dropped_time>.0001:
+  push_error("GAME FLUID DEVICE FAIL: fixed 60 Hz cadence");get_tree().quit(1);return
+ puddle.reset_state();puddle.arc_on=true
+ for i in range(20):
+  puddle.advance_clock(1.0/120.0)
+  puddle.advance_clock(1.0/24.0)
+ if puddle.volume.ticks!=60 or absf(puddle.volume.source_x-schedule_x)>.0001 or absf(puddle.volume.total-schedule_mass)>.0001 or puddle.volume.fill!=schedule_state:
+  push_error("GAME FLUID DEVICE FAIL: variable frame schedule");get_tree().quit(1);return
+ var stalled:int=puddle.advance_clock(.5)
+ if stalled!=4 or puddle.dropped_time<.4:
+  push_error("GAME FLUID DEVICE FAIL: bounded catch-up");get_tree().quit(1);return
+ print("FIXED CADENCE PASS | 60 steps/sec | equal material and travel at variable frame cadence | catch-up bounded")
+ # Exercise the rate-scaled production solver through a complete travel
+ # and cool-down; the older 20 Hz numerical fixture is retained above.
+ puddle.reset_state()
+ for i in range(870):
+  puddle.volume.advance(true,false,true,1.0/60.0)
+  puddle.volume.source_x=minf(puddle.volume.W-6,puddle.volume.source_x+2.0/60.0)
+ for i in range(480):puddle.volume.advance(false,false,false,1.0/60.0)
+ var fast_coverage:int=0
+ for x in range(5,puddle.volume.W-5):
+  var occupied:bool=false
+  for z in range(1,puddle.volume.D-1):
+   for y in range(4,puddle.volume.H-1):
+    if puddle.volume.fill[puddle.volume.at(x,y,z)]>=.5:occupied=true
+  if occupied:fast_coverage+=1
+ puddle.rebuild_chunks()
+ if not puddle.volume.healthy or absf(puddle.volume.total-puddle.volume.expected)>.01 or fast_coverage<28 or puddle.volume.moving!=0.0 or not check_chunk_mesh(puddle):
+  push_error("GAME FLUID DEVICE FAIL: 60 Hz travel continuity");get_tree().quit(1);return
+ print("60 HZ TRAVEL PASS | covered columns ",fast_coverage," | mass ",puddle.volume.total)
  puddle.toggle_travel()
  puddle.switch_mode()
  if not puddle.fluid.healthy or puddle.volume_mesh.visible or not puddle.reference_mesh.visible:
