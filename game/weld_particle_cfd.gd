@@ -74,6 +74,10 @@ var cost_ms:float=0.0
 var ticks:int=0
 var healthy:bool=true
 var groove:bool=true
+var backing_enabled:bool=true
+const BACKING_WIDTH:float=6.0
+const BACKING_THICKNESS:float=1.5
+var backing:=PackedByteArray()
 var root_gap:float=1.0
 var land:float=.75
 var bevel_deg:float=30.0
@@ -117,18 +121,22 @@ func temperature(e:float)->float:
  return LIQUIDUS+(e-HL)/CAP
 func phase(e:float)->float:
  return clampf((e-HS)/(HL-HS),0.0,1.0)
-func append_point(q:Vector3,volume:float,e:float,rod:bool):
+func append_point(q:Vector3,volume:float,e:float,rod:bool,strip:bool=false):
  p.append(q);origin.append(q);v.append(Vector3.ZERO);vol.append(volume);h.append(e)
- filler.append(1 if rod else 0);ever_molten.append(1 if e>HS else 0)
+ filler.append(1 if rod else 0);ever_molten.append(1 if e>HS else 0);backing.append(1 if strip else 0)
+func in_backing(q:Vector3)->bool:
+ return groove and backing_enabled and q.y>=plate_bottom-BACKING_THICKNESS and q.y<plate_bottom and absf(q.z-arc_z)<BACKING_WIDTH*.5
+
 func in_stock(q:Vector3)->bool:
+ if in_backing(q):return true
  if q.y<plate_bottom or q.y>=plate_top:return false
  if not groove:return true
  var half_open:float=root_gap*.5+maxf(0.0,q.y-plate_bottom-land)*tan(deg_to_rad(bevel_deg))
  return absf(q.z-arc_z)>=half_open
 
-func reset(use_groove:bool=true):
- groove=use_groove
- p.clear();origin.clear();v.clear();vol.clear();h.clear();filler.clear();ever_molten.clear()
+func reset(use_groove:bool=true,use_backing:bool=true):
+ groove=use_groove;backing_enabled=use_backing
+ p.clear();origin.clear();v.clear();vol.clear();h.clear();filler.clear();ever_molten.clear();backing.clear()
  initial_volume=0.0;added_volume=0.0;supplied_j=0.0;lost_j=0.0;rod_pending=0.0
  energy_error=0.0;mass_error=0.0;peak_temp=AMBIENT;liquid_count=0;divergence=0.0
  max_velocity=0.0;ticks=0;healthy=true;arc_x=4.5;cost_ms=0.0;dropped_time=0.0
@@ -138,7 +146,7 @@ func reset(use_groove:bool=true):
   for y in range(1,NY-1):
    for x in range(1,NX-1):
     var center:Vector3=(Vector3(x,y,z)+Vector3.ONE*.5)*DX
-    if center.y<plate_bottom-DX or center.y>plate_top+DX:continue
+    if center.y<plate_bottom-(BACKING_THICKNESS if groove and backing_enabled else 0.0)-DX or center.y>plate_top+DX:continue
     var samples:int=0
     var centroid:=Vector3.ZERO
     for sy in range(4):
@@ -147,7 +155,8 @@ func reset(use_groove:bool=true):
       if in_stock(q):samples+=1;centroid+=q
     if samples>0:
      var volume:float=CELL_VOL*float(samples)/16.0
-     append_point(centroid/float(samples),volume,0.0,false)
+     var q:Vector3=centroid/float(samples)
+     append_point(q,volume,0.0,false,in_backing(q))
      initial_volume+=volume
  rebuild_bins()
 
@@ -604,7 +613,8 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
 func presentation():
  var copy= get_script().new()
  copy.p=p.duplicate();copy.vol=vol.duplicate();copy.h=h.duplicate()
- copy.filler=filler.duplicate();copy.ever_molten=ever_molten.duplicate()
+ copy.filler=filler.duplicate();copy.ever_molten=ever_molten.duplicate();copy.backing=backing.duplicate()
+ copy.groove=groove;copy.backing_enabled=backing_enabled
  copy.arc_x=arc_x;copy.arc_z=arc_z;copy.plate_top=plate_top;copy.plate_bottom=plate_bottom
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
@@ -614,7 +624,7 @@ func presentation():
  return copy
 
 func height_at(x:float,z:float)->float:
- var top:float=plate_bottom
+ var top:float=plate_bottom-BACKING_THICKNESS if groove and backing_enabled else plate_bottom
  var cx:int=clampi(floori(x/DX),0,NX-1)
  var cz:int=clampi(floori(z/DX),0,NZ-1)
  var col:int=cx+NX*cz
@@ -663,9 +673,19 @@ static func validate_cpu()->bool:
  if s.in_stock(Vector3(5.0,s.plate_bottom+.1,s.arc_z)):return false
  if s.in_stock(Vector3(5.0,s.plate_top-.1,s.arc_z+1.0)):return false
  if not s.in_stock(Vector3(5.0,s.plate_bottom+.1,s.arc_z+1.0)):return false
+ # Backing must be actual thermally active metal directly under the root.
+ var root_cell:int=s.idx(s.cell(Vector3(s.arc_x,s.plate_bottom-DX*.5,s.arc_z)))
+ if not s.bins.has(root_cell) or not s.in_backing(s.p[s.bins[root_cell][0]]):return false
+ var root_point:int=s.bins[root_cell][0]
+ if s.backing[root_point]!=1:return false
+ var old_energy:float=s.h[root_point]
+ s.heat_step(.002,720.0)
+ if s.h[root_point]<=old_energy:return false
+ print("BACKING STRIP PASS | width mm ",BACKING_WIDTH," | thickness mm ",BACKING_THICKNESS," | direct root heating J/mm3 ",s.h[root_point])
+
  # An isolated liquid point in open space must move vertically under
  # gravity with no column or prescribed surface shape constraining it.
- s.p.clear();s.v.clear();s.origin.clear();s.vol.clear();s.h.clear();s.filler.clear();s.ever_molten.clear()
+ s.p.clear();s.v.clear();s.origin.clear();s.vol.clear();s.h.clear();s.filler.clear();s.ever_molten.clear();s.backing.clear()
  s.append_point(Vector3(6.0,9.0,6.0),CELL_VOL,HL,false)
  s.initial_volume=CELL_VOL;s.supplied_j=CELL_VOL*HL
  var old_y:float=s.p[0].y
