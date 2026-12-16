@@ -945,6 +945,7 @@ var initial_travel_ipm:float=7.1
 var initial_rod_ipm:float=30.0
 var production_settings:HBoxContainer
 var reset_confirm:ConfirmationDialog
+var exit_confirm:ConfirmationDialog
 var production_gap:SpinBox
 var production_touches:Dictionary={}
 var particle_mode:bool=false
@@ -1079,7 +1080,7 @@ func _ready():
  var header=HBoxContainer.new();layout.add_child(header)
  var title=Label.new();title.text=("SELF MADE / STRAIGHT V-GROOVE" if initial_groove else "SELF MADE / BEAD ON PLATE") if production_mode else ("SELF MADE / THERMAL WELD" if garage!=null else "SELF MADE / VOLUME TRAVEL LAB")
  title.size_flags_horizontal=Control.SIZE_EXPAND_FILL;header.add_child(title)
- button(header,"HOME" if production_mode else "BACK",func():close_garage();arc_on=false;exit_requested.emit())
+ button(header,"HOME" if production_mode else "BACK",func():request_exit())
  var scene:Node3D
  if garage!=null:
   view=Control.new();view.size_flags_vertical=Control.SIZE_EXPAND_FILL;layout.add_child(view)
@@ -1257,6 +1258,20 @@ func parameter(parent:Control,name:String,lo:float,hi:float,increment:float,valu
  spin.custom_minimum_size.y=36;spin.value_changed.connect(change)
  return spin
 
+func request_exit():
+ if not production_mode:
+  close_garage();arc_on=false;exit_requested.emit();return
+ if arc_on:return
+ var has_work:bool=particle_model.ticks>0 if particle_mode else volume.ticks>0
+ if not has_work:
+  close_garage();exit_requested.emit();return
+ if not is_instance_valid(exit_confirm):
+  exit_confirm=ConfirmationDialog.new();add_child(exit_confirm)
+  exit_confirm.title="Return home"
+  exit_confirm.dialog_text="Leaving this workpiece discards its simulated weld. Return home?"
+  exit_confirm.confirmed.connect(func():close_garage();exit_requested.emit())
+ exit_confirm.popup_centered()
+
 func request_reset():
  if not production_mode:reset_state();return
  if arc_on:return
@@ -1316,7 +1331,7 @@ func collect_particle(block:bool=false,discard:bool=false):
 func queue_particle_reset():
  particle_generation+=1
  particle_needs_reset=true;particle_ready=false;particle_worker_error=false
- particle_requested_x=4.5 if travel_mode else ParticleCFD.NX*ParticleCFD.DX*.5
+ particle_requested_x=4.5 if travel_mode or production_mode else ParticleCFD.NX*ParticleCFD.DX*.5
  particle_mesh.mesh=null
  particle_mesh_due=.10
  particle_sim_seconds=0.0;particle_realtime=0.0
@@ -1427,6 +1442,8 @@ func close_garage():
   if is_instance_valid(garage.arc):garage.arc.hide()
   if is_instance_valid(garage.arc_light):garage.arc_light.hide()
   garage.state_dirty=true
+  if production_mode and garage.env!=null:
+   garage.shade_level=0;garage.apply_shade()
   garage.reset_camera()
  garage=null
 
@@ -1461,7 +1478,7 @@ func reset_state():
   collect_mesh(true,true)
   volume.reset_state();mesh_applied_tick=0;mesh_job_tick=0
   front_texture_tick=-1
-  if travel_mode:volume.source_x=5.0
+  if travel_mode or production_mode:volume.source_x=5.0
   rebuild_chunks(true)
  else:fluid.reset_state()
 func tick(dt:float=.05):
