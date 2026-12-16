@@ -283,6 +283,7 @@ func check_game_fluid():
  backend.free()
  var puddle=preload("res://weld_stationary_game.gd").new()
  add_child(puddle);puddle.set_process(false);puddle.async_enabled=false
+ puddle.volume.thermal_mode=false;puddle.reset_state()
  if not puddle.volume_mode or not puddle.volume.healthy or puddle.volume.total_triangles<=0 or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: stationary volume initialization");get_tree().quit(1);return
  var initial:PackedFloat32Array=puddle.volume.fill.duplicate()
@@ -413,6 +414,33 @@ func check_game_fluid():
  if not puddle.volume.healthy or absf(puddle.volume.total-puddle.volume.expected)>.01 or fast_coverage<28 or puddle.volume.moving!=0.0 or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: 60 Hz travel continuity");get_tree().quit(1);return
  print("60 HZ TRAVEL PASS | covered columns ",fast_coverage," | mass ",puddle.volume.total)
+ # Separate physical-unit thermal experiment. Cold filler cannot deposit;
+ # power must affect melting; the frozen deposited volume must persist.
+ puddle.volume.thermal_mode=true
+ puddle.reset_state()
+ var v=puddle.volume
+ var cold_initial:float=v.total
+ v.amps=0.0
+ for i in range(60):v.advance(true,false,true,1.0/60.0)
+ if not v.healthy or v.total!=cold_initial or v.liquid_columns!=0 or v.feed_rejected<=0.0:
+  push_error("GAME FLUID DEVICE FAIL: cold thermal feed");get_tree().quit(1);return
+ puddle.reset_state();v.amps=120.0;v.volts=10.0
+ var max_liquid:int=0
+ var max_temp:float=20.0
+ for i in range(870):
+  v.advance(true,false,true,1.0/60.0)
+  v.source_x=minf(v.W-6,v.source_x+2.0/60.0)
+  max_liquid=maxi(max_liquid,v.liquid_columns);max_temp=maxf(max_temp,v.peak_temp)
+ if not v.healthy or max_liquid<=0 or v.total<=cold_initial+1.0 or absf(v.input_j-10440.0)>.1:
+  push_error("GAME FLUID DEVICE FAIL: heated travel or power accounting");get_tree().quit(1);return
+ for i in range(1200):v.advance(false,false,false,1.0/60.0)
+ var thermal_frozen:PackedFloat32Array=v.fill.duplicate()
+ for i in range(30):v.advance(false,false,false,1.0/60.0)
+ puddle.rebuild_chunks()
+ if not v.healthy or v.liquid_columns!=0 or v.fill!=thermal_frozen or absf(v.total-v.expected)>.01 or not check_chunk_mesh(puddle):
+  push_error("GAME FLUID DEVICE FAIL: thermal freeze or mesh equivalence");get_tree().quit(1);return
+ print("THERMAL WELD PASS | peak C ",max_temp," | liquid columns ",max_liquid," | added cells ",v.total-cold_initial," | rejected ",v.feed_rejected," | energy error ",absf(v.thermal_total-(v.input_j-v.loss_j)))
+ v.thermal_mode=false;puddle.reset_state()
  puddle.toggle_travel()
  puddle.switch_mode()
  if not puddle.fluid.healthy or puddle.volume_mesh.visible or not puddle.reference_mesh.visible:
