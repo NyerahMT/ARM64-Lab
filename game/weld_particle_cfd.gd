@@ -224,15 +224,97 @@ func classify():
    else:sv+=vol[j];v[j]=Vector3.ZERO
   # Resolved frozen material is an impermeable obstacle; cells with
   # both phases use a mushy mobility approximation at this resolution.
-  if sv>=CELL_VOL*.5 and mv<sv:solid[i]=true
+  if sv>1e-9 and mv<sv:solid[i]=true
   elif mv>1e-9:
    liquid[i]=true;old_velocity[i]=momentum/mv;weights[i]=mv
  liquid_count=liquid.size()
 
 func face_key(i:int,axis:int)->int:
  return i*6+axis
-func axis_value(q:Vector3,axis:int)->float:
- return q[axis/2]
+# Material-space density reconstruction: compact trilinear kernel at
+# cell centers. The interface is extracted from the resulting continuous
+# scalar field, not a height map; holes and suspended root are representable.
+const CORNERS:Array[Vector3i]=[Vector3i(0,0,0),Vector3i(1,0,0),Vector3i(1,1,0),Vector3i(0,1,0),Vector3i(0,0,1),Vector3i(1,0,1),Vector3i(1,1,1),Vector3i(0,1,1)]
+const EDGES:Array[Vector2i]=[Vector2i(0,1),Vector2i(1,2),Vector2i(2,3),Vector2i(3,0),Vector2i(4,5),Vector2i(5,6),Vector2i(6,7),Vector2i(7,4),Vector2i(0,4),Vector2i(1,5),Vector2i(2,6),Vector2i(3,7)]
+func local_pos(q:Vector3)->Vector3:
+ return (q-Vector3(NX*DX*.5,plate_top,NZ*DX*.5))*(.08/1.5)
+func density_field()->Array:
+ var f:=PackedFloat32Array();f.resize(N);f.fill(0.0)
+ var hot:=PackedFloat32Array();hot.resize(N);hot.fill(0.0)
+ for j in range(p.size()):
+  var q:Vector3=p[j]/DX-Vector3.ONE*.5
+  var b:=Vector3i(floori(q.x),floori(q.y),floori(q.z))
+  var t:Vector3=q-Vector3(b)
+  var liquid_fraction:float=phase(h[j])
+  for z in range(2):
+   for y in range(2):
+    for x in range(2):
+     var c:Vector3i=b+Vector3i(x,y,z)
+     if not inside(c):continue
+     var i:int=idx(c)
+     var w:float=(t.x if x==1 else 1.0-t.x)*(t.y if y==1 else 1.0-t.y)*(t.z if z==1 else 1.0-t.z)*vol[j]/CELL_VOL
+     f[i]+=w;hot[i]+=w*liquid_fraction
+ return [f,hot]
+
+func emit_quad(indices:PackedInt32Array,verts:PackedVector3Array,a:int,b:int,c:int,d:int,outward:Vector3):
+ if mini(mini(a,b),mini(c,d))<0:return
+ if (verts[b]-verts[a]).cross(verts[c]-verts[a]).dot(outward)>0.0:
+  indices.append_array(PackedInt32Array([a,c,b,a,d,c]))
+ else:indices.append_array(PackedInt32Array([a,b,c,a,c,d]))
+
+func mesh_arrays()->Array:
+ var fields:Array=density_field()
+ var f:PackedFloat32Array=fields[0]
+ var hot:PackedFloat32Array=fields[1]
+ var ids:=PackedInt32Array();ids.resize(N);ids.fill(-1)
+ var verts:=PackedVector3Array()
+ var norms:=PackedVector3Array()
+ var colors:=PackedColorArray()
+ var indices:=PackedInt32Array()
+ var mixed:=PackedInt32Array()
+ var values:=PackedFloat32Array();values.resize(8)
+ for z in range(NZ-1):
+  for y in range(NY-1):
+   for x in range(NX-1):
+    var c:=Vector3i(x,y,z)
+    var mask:int=0
+    var live:float=0.0
+    for k in range(8):
+     var i:int=idx(c+CORNERS[k])
+     values[k]=f[i]
+     if values[k]>=.5:mask|=1<<k
+     live=maxf(live,hot[i]/maxf(f[i],.001))
+    if mask==0 or mask==255:continue
+    var sum:=Vector3.ZERO
+    var hits:int=0
+    for edge in EDGES:
+     var a:int=edge.x;var b:int=edge.y
+     if (values[a]>=.5)==(values[b]>=.5):continue
+     var t:float=(.5-values[a])/(values[b]-values[a])
+     sum+=Vector3(CORNERS[a]).lerp(Vector3(CORNERS[b]),t)
+     hits+=1
+    if hits==0:continue
+    var n:Vector3=-Vector3(values[1]+values[2]+values[5]+values[6]-values[0]-values[3]-values[4]-values[7],values[2]+values[3]+values[6]+values[7]-values[0]-values[1]-values[4]-values[5],values[4]+values[5]+values[6]+values[7]-values[0]-values[1]-values[2]-values[3]).normalized()
+    var base:int=idx(c)
+    ids[base]=verts.size();mixed.append(base)
+    verts.append(local_pos((Vector3(c)+Vector3.ONE*.5+sum/float(hits))*DX))
+    norms.append(n if n.length_squared()>.001 else Vector3.UP)
+    colors.append(Color(.29,.32,.35).lerp(Color(.65,.67,.69),clampf(live,0.0,1.0)))
+ for i in mixed:
+  var c:Vector3i=coord(i)
+  var filled:bool=f[i]>=.5
+  var sign_dir:float=1.0 if filled else -1.0
+  if c.y>0 and c.z>0 and filled!=(f[i+1]>=.5):
+   emit_quad(indices,verts,ids[i],ids[i-NX],ids[i-NX-NX*NY],ids[i-NX*NY],Vector3.RIGHT*sign_dir)
+  if c.x>0 and c.z>0 and filled!=(f[i+NX]>=.5):
+   emit_quad(indices,verts,ids[i],ids[i-NX*NY],ids[i-1-NX*NY],ids[i-1],Vector3.UP*sign_dir)
+  if c.x>0 and c.y>0 and filled!=(f[i+NX*NY]>=.5):
+   emit_quad(indices,verts,ids[i],ids[i-1],ids[i-1-NX],ids[i-NX],Vector3.BACK*sign_dir)
+ var a:Array=[]
+ if not indices.is_empty():
+  a.resize(Mesh.ARRAY_MAX);a[Mesh.ARRAY_VERTEX]=verts;a[Mesh.ARRAY_NORMAL]=norms;a[Mesh.ARRAY_COLOR]=colors;a[Mesh.ARRAY_INDEX]=indices
+ return a
+
 func pressure_step(dt:float,amps:float):
  face_velocity.clear();pressure.clear();external.clear()
  if liquid.is_empty():return
@@ -332,7 +414,7 @@ func advect(dt:float):
    var c:Vector3i=cell(candidate)
    if not inside(c) or solid.has(idx(c)):
     speed[axis]=0.0
-   else:p[j][axis]=candidate[axis]
+   else:p[j]=candidate
   v[j]=speed
 
 func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool):
@@ -376,6 +458,8 @@ static func validate_cpu()->bool:
  var s:=new()
  s.reset(true)
  var n:int=s.p.size()
+ var mesh:Array=s.mesh_arrays()
+ if mesh.is_empty() or mesh[Mesh.ARRAY_VERTEX].size()<8:return false
  if n<=0 or s.initial_volume<=0.0:return false
  # The actual cut must be empty at the root and open more at the top.
  if s.in_stock(Vector3(5.0,s.plate_bottom+.1,s.arc_z)):return false
