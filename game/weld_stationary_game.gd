@@ -526,6 +526,8 @@ class VolumeFluid:
     var x:int=xx if ticks%2==0 else TW-1-xx
     var z:int=zz if ticks%2==0 else TD-1-zz
     var c:int=x+TW*z
+    if phase[c]<.001:
+     flow_x[c]=0.0;flow_z[c]=0.0;continue
     if x<TW-2:flow_x[c]=thermal_face(c,c+1,flow_x[c],dt)
     if z<TD-2:flow_z[c]=thermal_face(c,c+TW,flow_z[c],dt)
   total=0.0
@@ -851,11 +853,20 @@ class SectionView:
  var thermal_view:bool=false
  func _draw():
   if model==null:return
-  var left:float=18.0
-  var right:float=size.x-18.0
-  var bottom:float=size.y-24.0
-  var sx:float=(right-left)/float(model.TD-2)
-  var sy:float=(bottom-12.0)/maxf(8.0,model.H*model.MM_PER_CELL)
+  # Equal physical scale: a 0.75 mm lateral cell is exactly as wide
+  # as a 0.75 mm thermal layer is high. Fit the actual section.
+  var pitch_mm:float=model.MM_PER_CELL/model.REFINE
+  var width_mm:float=float(model.TD-2)*pitch_mm
+  var max_height:float=3.0*model.MM_PER_CELL
+  for z in range(1,model.TD-1):
+   var c:int=clampi(section_x,1,model.TW-2)+model.TW*z
+   max_height=maxf(max_height,model.column_height[c]*model.MM_PER_CELL)
+  var height_mm:float=maxf(8.0,max_height+1.0)
+  var sy:float=minf(maxf(size.x-36.0,1.0)/width_mm,maxf(size.y-48.0,1.0)/height_mm)
+  var sx:float=pitch_mm*sy
+  var left:float=(size.x-width_mm*sy)*.5
+  var right:float=left+width_mm*sy
+  var bottom:float=(size.y-30.0+height_mm*sy)*.5
   draw_rect(Rect2(Vector2.ZERO,size),Color("#171c22"))
   var original:float=bottom-3.0*model.MM_PER_CELL*sy
   for z in range(1,model.TD-1):
@@ -889,7 +900,13 @@ class SectionView:
    draw_line(Vector2(x,bottom-h*sy),Vector2(x+sx,bottom-h*sy),Color("#dce6ef"),1.0)
   draw_line(Vector2(left,original),Vector2(right,original),Color("#50616e"),1.0)
   var font:Font=ThemeDB.fallback_font
-  draw_string(font,Vector2(left,size.y-7.0),"Base / filler | cyan: historical fusion" if not thermal_view else "Thermal field | cyan: historical fusion",HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#dce6ef"))
+  var legend:String="Base / filler | cyan: historical fusion" if not thermal_view else "Thermal field | cyan: historical fusion"
+  draw_string(font,Vector2(12,size.y-7.0),legend+" | 1:1 aspect",HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#dce6ef"))
+  var bar_start:Vector2=Vector2(right-2.0*sy,14.0)
+  draw_line(bar_start,bar_start+Vector2(2.0*sy,0),Color("#dce6ef"),1.5)
+  draw_line(bar_start-Vector2(0,3),bar_start+Vector2(0,3),Color("#dce6ef"),1.0)
+  draw_line(bar_start+Vector2(2.0*sy,-3),bar_start+Vector2(2.0*sy,3),Color("#dce6ef"),1.0)
+  draw_string(font,bar_start+Vector2(0,13),"2 mm",HORIZONTAL_ALIGNMENT_LEFT,-1,11,Color("#dce6ef"))
 
 class ParticleSection:
  extends Control
@@ -912,7 +929,10 @@ class ParticleSection:
    if heat:c=Color("#344454").lerp(Color("#ffdc9a"),clampf((model.temperature(model.h[j])-20.0)/1430.0,0.0,1.0))
    draw_circle(center,maxf(radius,.5),c)
    if model.ever_molten[j]!=0:draw_arc(center,maxf(radius,.5),0.0,TAU,12,Color("#65d6d5"),.8)
-  draw_string(ThemeDB.fallback_font,Vector2(12,size.y-5),"Material points | cyan: melted previously | section %.1f mm"%x_mm,HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#dce6ef"))
+  draw_string(ThemeDB.fallback_font,Vector2(12,size.y-5),"Material points | cyan: melted previously | section %.1f mm | 1:1 aspect"%x_mm,HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#dce6ef"))
+  var bar_start:=Vector2(size.x*.5+model.NZ*model.DX*scale*.5-2.0*scale,12.0)
+  draw_line(bar_start,bar_start+Vector2(2.0*scale,0),Color("#dce6ef"),1.5)
+  draw_string(ThemeDB.fallback_font,bar_start+Vector2(0,13),"2 mm",HORIZONTAL_ALIGNMENT_LEFT,-1,11,Color("#dce6ef"))
 
 signal exit_requested
 var particle_mode:bool=false
@@ -1177,7 +1197,7 @@ void fragment(){
  particle_section_slider=HSlider.new();particle_section_slider.min_value=ParticleCFD.DX;particle_section_slider.max_value=(ParticleCFD.NX-1)*ParticleCFD.DX;particle_section_slider.step=ParticleCFD.DX*.5;particle_section_slider.size_flags_horizontal=Control.SIZE_EXPAND_FILL
  particle_controls.add_child(particle_section_slider)
  button(particle_controls,"MATERIAL / HEAT",func():particle_inspector.heat=not particle_inspector.heat;particle_inspector.queue_redraw())
- particle_inspector=ParticleSection.new();particle_inspector.model=particle_model;particle_inspector.custom_minimum_size.y=150;particle_panel.add_child(particle_inspector)
+ particle_inspector=ParticleSection.new();particle_inspector.model=particle_model;particle_inspector.custom_minimum_size.y=180;particle_panel.add_child(particle_inspector)
  particle_section_slider.value_changed.connect(func(value:float):particle_inspector.x_mm=value;particle_inspector.queue_redraw())
  particle_panel.hide()
  section_panel=VBoxContainer.new();layout.add_child(section_panel)
@@ -1186,7 +1206,7 @@ void fragment(){
  section_slider=HSlider.new();section_slider.min_value=1;section_slider.max_value=VolumeFluid.TW-2;section_slider.step=1;section_slider.size_flags_horizontal=Control.SIZE_EXPAND_FILL
  section_controls.add_child(section_slider)
  button(section_controls,"MATERIAL / HEAT",func():section_view.thermal_view=not section_view.thermal_view;section_view.queue_redraw())
- section_view=SectionView.new();section_view.model=volume;section_view.custom_minimum_size.y=150;section_panel.add_child(section_view)
+ section_view=SectionView.new();section_view.model=volume;section_view.custom_minimum_size.y=180;section_panel.add_child(section_view)
  section_slider.value_changed.connect(func(value:float):section_view.section_x=int(value);section_view.queue_redraw())
  section_panel.hide()
  status=Label.new();layout.add_child(status);refresh()
@@ -1201,7 +1221,7 @@ func particle_job(model,gen:int,reset:bool,step:float,amps:float,volts:float,fee
  var simulated:float=maxf(0.0,step-(model.dropped_time-before))
  model.arc_x=minf((ParticleCFD.NX-3)*ParticleCFD.DX,model.arc_x+speed*simulated)
  # Positions and section snapshot must refer to the same post-advection state.
- model.rebuild_bins()
+ model.ensure_bins()
  var arrays:Array=[]
  var ms:float=0.0
  if mesh_due or reset:
@@ -1249,7 +1269,9 @@ func schedule_particle(dt:float)->int:
  if reset:particle_worker_model=ParticleCFD.new()
  # No catch-up backlog: real simulation time is explicit in HUD.
  # Two millisecond physical steps retain the existing stability bound.
- var step:float=0.0 if reset else minf(maxf(dt,0.0),.004)
+ # A job advances a complete frame interval with the same stable
+ # physical substeps. The former 4 ms cap imposed a 24% speed ceiling.
+ var step:float=0.0 if reset else minf(maxf(dt,0.0),SIM_DT)
  var run_mesh:bool=reset or particle_mesh_due>=.10
  var work:=particle_job.bind(particle_worker_model,particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and travel_mode and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh)
  var error:int=particle_thread.start(work)
@@ -1511,7 +1533,7 @@ func refresh():
   if particle_worker_error:status.text="3D worker failed; reset to retry"
   elif not particle_ready:status.text="Preparing 3D bevel on worker..."
   else:
-   status.text=("%.0f FPS | %.1f%% real time | CFD %.1f ms | mesh %.1f ms | points %d | %.0f C | liquid %d | mass %.6f | heat %.4f"%[fps,particle_realtime*100.0,particle_model.cost_ms,particle_last_mesh_ms,particle_model.p.size(),particle_model.peak_temp,particle_model.liquid_count,particle_model.mass_error,particle_model.energy_error]) if ok else "3D particle conservation check failed"
+   status.text=("%.0f FPS | %.1f%% RT | CFD %.1f ms | %.0f C | hot %d | liquid %d | thermal %d | moved %d | heat err %.4f"%[fps,particle_realtime*100.0,particle_model.cost_ms,particle_model.peak_temp,particle_model.hot_cells,particle_model.liquid_count,particle_model.thermal_cells,particle_model.relocated_points,particle_model.energy_error]) if ok else "3D particle conservation check failed"
   return
  if volume_mode:
   if volume.thermal_mode:
