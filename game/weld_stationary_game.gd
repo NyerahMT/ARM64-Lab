@@ -105,6 +105,10 @@ class VolumeFluid:
  # Physical scale of the experimental bead-on-plate mode. Rendering uses
  # CELL scene units; material calculations use MM_PER_CELL millimeters.
  const MM_PER_CELL:float=1.5
+ const REFINE:int=2
+ const TW:int=(W-2)*REFINE+2
+ const TD:int=(D-2)*REFINE+2
+ const AREA_SCALE:float=1.0/(REFINE*REFINE)
  const HEAT_CAPACITY:float=.0171
  const SOLIDUS:float=1370.0
  const LIQUIDUS:float=1450.0
@@ -183,21 +187,21 @@ class VolumeFluid:
   dirty_samples.resize(W);dirty_samples.fill(0)
   chunk_meshes.resize(CHUNKS);chunk_counts.resize(CHUNKS);chunk_counts.fill(0)
   rebuilt=0;mesh_cells=0;last_mesh_cells=0;total_triangles=0
-  energy.resize(W*D);energy.fill(0.0)
-  energy_next.resize(W*D);energy_next.fill(0.0)
-  phase.resize(W*D);phase.fill(0.0)
-  column_height.resize(W*D);column_height.fill(0.0)
-  head.resize(W*D);head.fill(0.0)
-  flow_x.resize(W*D);flow_x.fill(0.0)
-  flow_z.resize(W*D);flow_z.fill(0.0)
-  heat_weight.resize(W*D);heat_weight.fill(0.0)
-  for z in range(1,D-1):
-   for x in range(1,W-1):column_height[x+W*z]=3.0
+  energy.resize(TW*TD);energy.fill(0.0)
+  energy_next.resize(TW*TD);energy_next.fill(0.0)
+  phase.resize(TW*TD);phase.fill(0.0)
+  column_height.resize(TW*TD);column_height.fill(0.0)
+  head.resize(TW*TD);head.fill(0.0)
+  flow_x.resize(TW*TD);flow_x.fill(0.0)
+  flow_z.resize(TW*TD);flow_z.fill(0.0)
+  heat_weight.resize(TW*TD);heat_weight.fill(0.0)
+  for z in range(1,TD-1):
+   for x in range(1,TW-1):column_height[x+TW*z]=3.0
   peak_temp=AMBIENT;liquid_columns=0;input_j=0.0;loss_j=0.0;thermal_total=0.0;feed_requested=0.0;feed_rejected=0.0
 
  func mark_sample(x:int):
   # A quad owned at x uses lattice samples from x-1 through x+1.
-  var halo:int=2 if thermal_mode else 1
+  var halo:int=3 if thermal_mode else 1
   @warning_ignore("integer_division")
   var first:int=maxi(0,x-halo)/CHUNK
   @warning_ignore("integer_division")
@@ -220,16 +224,15 @@ class VolumeFluid:
   if e<MELT_END:return lerpf(SOLIDUS,LIQUIDUS,(e-MELT_START)/(MELT_END-MELT_START))
   return LIQUIDUS+(e-MELT_END)/HEAT_CAPACITY
 
+ # Thermal columns are authoritative; the old occupancy field is
+ # retained only for legacy mode. A fine cell covers one quarter of a
+ # coarse column's area, and the height unit remains the same.
+ func fine_coord(i:int)->float:
+  return .5+(float(i)-.5)/REFINE
+
  func write_column(c:int):
-  var x:int=c%W
-  @warning_ignore("integer_division")
-  var z:int=c/W
-  for y in range(1,H-1):
-   var i:int=at(x,y,z)
-   var v:float=clampf(column_height[c]-float(y-1),0.0,1.0)
-   var m:float=phase[c] if absf(float(y)-column_height[c])<=2.0 else 0.0
-   if fill[i]!=v or mobile[i]!=m:dirty_samples[x]=1
-   fill[i]=v;mobile[i]=m
+  var x:float=fine_coord(c%TW)
+  dirty_samples[clampi(roundi(x),1,W-2)]=1
 
  func thermal_face(a:int,b:int,previous:float,dt:float)->float:
   var mobility:float=minf(phase[a],phase[b])
@@ -238,6 +241,7 @@ class VolumeFluid:
   var q:float=velocity*dt*mobility
   # Preserve a solid support layer in this flat-plate prototype.
   q=clampf(q,-minf(maxf(0.0,column_height[b]-2.0),float(H-2)-column_height[a]),minf(maxf(0.0,column_height[a]-2.0),float(H-2)-column_height[b]))
+  if absf(q)>1e-8:write_column(a);write_column(b)
   column_height[a]-=q;column_height[b]+=q
   return velocity if absf(q)>1e-8 else 0.0
 
@@ -248,33 +252,34 @@ class VolumeFluid:
   var center_z:float=(D-1)*.5
   var power:float=.60*amps*volts if active else 0.0
   var sigma:float=1.4
-  for z in range(1,D-1):
-   for x in range(1,W-1):
-    var c:int=x+W*z
-    var dx:float=x-source_x
-    var dz:float=z-center_z
+  for z in range(1,TD-1):
+   for x in range(1,TW-1):
+    var c:int=x+TW*z
+    var dx:float=fine_coord(x)-source_x
+    var dz:float=fine_coord(z)-center_z
     var w:float=exp(-(dx*dx+dz*dz)/(2.0*sigma*sigma)) if active and absf(dx)<6.0 and absf(dz)<6.0 else 0.0
     heat_weight[c]=w;weight_sum+=w
   var supplied:float=power*dt
   input_j+=supplied
   peak_temp=AMBIENT;liquid_columns=0;thermal_total=0.0;moving=0.0;visited=0
-  for z in range(1,D-1):
-   for x in range(1,W-1):
-    var c:int=x+W*z
+  for z in range(1,TD-1):
+   for x in range(1,TW-1):
+    var c:int=x+TW*z
     var e:float=energy[c]
     # No-flux lateral boundaries, explicit stable conduction and
     # effective sink to the unsolved colder thickness and surroundings.
     var lap:float=0.0
     if x>1:lap+=energy[c-1]-e
-    if x<W-2:lap+=energy[c+1]-e
-    if z>1:lap+=energy[c-W]-e
-    if z<D-2:lap+=energy[c+W]-e
+    if x<TW-2:lap+=energy[c+1]-e
+    if z>1:lap+=energy[c-TW]-e
+    if z<TD-2:lap+=energy[c+TW]-e
     var lost:float=e*.55*dt
-    var gained:float=supplied*heat_weight[c]/maxf(weight_sum,1e-9)
-    var next:float=maxf(0.0,e+1.6*lap*dt-lost+gained)
+    var gained:float=supplied*heat_weight[c]/maxf(weight_sum,1e-9)/AREA_SCALE
+    var next:float=maxf(0.0,e+1.6*REFINE*REFINE*lap*dt-lost+gained)
     if next<.0001:lost+=next;next=0.0
-    energy_next[c]=next;loss_j+=lost;thermal_total+=next
+    energy_next[c]=next;loss_j+=lost*AREA_SCALE;thermal_total+=next*AREA_SCALE
     var p:float=clampf((next-MELT_START)/(MELT_END-MELT_START),0.0,1.0)
+    if phase[c]!=p:write_column(c)
     phase[c]=p
     if p>.001:liquid_columns+=1
     peak_temp=maxf(peak_temp,temperature(next))
@@ -288,44 +293,44 @@ class VolumeFluid:
   if pulse and active:incoming+=rod_area*2.0/pow(MM_PER_CELL,3.0)
   feed_requested+=incoming
   if incoming>0.0:
-   for z in range(1,D-1):
-    for x in range(1,W-1):
-     var c:int=x+W*z
-     var dx:float=x-source_x+.65
-     var dz:float=z-center_z
+   for z in range(1,TD-1):
+    for x in range(1,TW-1):
+     var c:int=x+TW*z
+     var dx:float=fine_coord(x)-source_x+.65
+     var dz:float=fine_coord(z)-center_z
      var w:float=exp(-(dx*dx+dz*dz)*.9)*phase[c] if absf(dx)<3.0 and absf(dz)<3.0 else 0.0
      heat_weight[c]=w;feed_sum+=w
    var accepted:float=0.0
    if feed_sum>.01:
-    for z in range(1,D-1):
-     for x in range(1,W-1):
-      var c:int=x+W*z
-      var add:float=minf(float(H-2)-column_height[c],incoming*heat_weight[c]/feed_sum)
-      column_height[c]+=add;accepted+=add
+    for z in range(1,TD-1):
+     for x in range(1,TW-1):
+      var c:int=x+TW*z
+      var add:float=minf(float(H-2)-column_height[c],incoming*heat_weight[c]/feed_sum/AREA_SCALE)
+      if add>0.0:write_column(c)
+      column_height[c]+=add;accepted+=add*AREA_SCALE
    expected+=accepted;feed_rejected+=incoming-accepted
   # A curvature-sensitive surface head and damped face momentum replace
   # direct occupancy diffusion. All exchanges use equal/opposite volume.
-  for z in range(1,D-1):
-   for x in range(1,W-1):
-    var c:int=x+W*z
+  for z in range(1,TD-1):
+   for x in range(1,TW-1):
+    var c:int=x+TW*z
     var h:float=column_height[c]
-    var lap:float=column_height[c-1]+column_height[c+1]+column_height[c-W]+column_height[c+W]-4.0*h
-    head[c]=h-.65*lap
-  for zz in range(1,D-1):
-   for xx in range(1,W-1):
-    var x:int=xx if ticks%2==0 else W-1-xx
-    var z:int=zz if ticks%2==0 else D-1-zz
-    var c:int=x+W*z
-    if x<W-2:flow_x[c]=thermal_face(c,c+1,flow_x[c],dt)
-    if z<D-2:flow_z[c]=thermal_face(c,c+W,flow_z[c],dt)
+    var lap:float=column_height[c-1]+column_height[c+1]+column_height[c-TW]+column_height[c+TW]-4.0*h
+    head[c]=h-.65*lap*REFINE*REFINE
+  for zz in range(1,TD-1):
+   for xx in range(1,TW-1):
+    var x:int=xx if ticks%2==0 else TW-1-xx
+    var z:int=zz if ticks%2==0 else TD-1-zz
+    var c:int=x+TW*z
+    if x<TW-2:flow_x[c]=thermal_face(c,c+1,flow_x[c],dt)
+    if z<TD-2:flow_z[c]=thermal_face(c,c+TW,flow_z[c],dt)
   total=0.0
-  for z in range(1,D-1):
-   for x in range(1,W-1):
-    var c:int=x+W*z
+  for z in range(1,TD-1):
+   for x in range(1,TW-1):
+    var c:int=x+TW*z
     if not is_finite(column_height[c]) or column_height[c]<1.99999 or column_height[c]>H-2+.00001:
      healthy=false;return
-    write_column(c)
-    for y in range(1,H-1):total+=fill[at(x,y,z)]
+    total+=column_height[c]*AREA_SCALE
   if absf(total-expected)>.01 or absf(thermal_total-(input_j-loss_j))>.1:
    healthy=false;return
   # Continue conduction and cooldown after the last liquid disappears.
@@ -410,11 +415,28 @@ class VolumeFluid:
  # Thermal mode has a single-valued material column, so reconstruct its
  # actual continuous height directly rather than thresholding occupancy.
  # Fixed topology is intentional; this path cannot represent overhangs.
+ # Shape-preserving cubic Hermite interpolation. It passes through
+ # material samples, avoids overshoot, and removes bilinear slope kinks.
+ func monotone(a:float,b:float,c:float,d:float,t:float)->float:
+  var delta:float=c-b
+  var left:float=b-a
+  var right:float=d-c
+  var m0:float=2.0*left*delta/(left+delta) if left*delta>0.0 else 0.0
+  var m1:float=2.0*right*delta/(right+delta) if right*delta>0.0 else 0.0
+  var t2:float=t*t
+  var t3:float=t2*t
+  return (2.0*t3-3.0*t2+1.0)*b+(t3-2.0*t2+t)*m0+(-2.0*t3+3.0*t2)*c+(t3-t2)*m1
+
+ func row_sample(field:PackedFloat32Array,ix:int,z:int,t:float)->float:
+  var base:int=clampi(z,1,TD-2)*TW
+  return monotone(field[base+maxi(1,ix-1)],field[base+ix],field[base+mini(TW-2,ix+1)],field[base+mini(TW-2,ix+2)],t)
+
  func column_sample(field:PackedFloat32Array,x:float,z:float)->float:
-  x=clampf(x,1.0,float(W-2));z=clampf(z,1.0,float(D-2))
+  x=clampf((x-.5)*REFINE+.5,1.0,float(TW-2))
+  z=clampf((z-.5)*REFINE+.5,1.0,float(TD-2))
   var ix:int=floori(x);var iz:int=floori(z)
-  var jx:int=mini(ix+1,W-2);var jz:int=mini(iz+1,D-2)
-  return lerpf(lerpf(field[ix+W*iz],field[jx+W*iz],x-ix),lerpf(field[ix+W*jz],field[jx+W*jz],x-ix),z-iz)
+  var t:float=x-ix
+  return monotone(row_sample(field,ix,iz-1,t),row_sample(field,ix,iz,t),row_sample(field,ix,iz+1,t),row_sample(field,ix,iz+2,t),z-iz)
 
  func grid_coord(i:int,limit:int)->float:
   if i==0:return .5
