@@ -46,6 +46,20 @@ var external:Dictionary={}
 var cell_heat:Dictionary={}
 var cell_temp:Dictionary={}
 var surface:Dictionary={}
+# Cold stock retains its original particles, mass, composition and heat.
+# Only the near-melt band gets mechanical activation work. Exactly warm
+# cells and their conductive neighbors remain in the thermal stencil.
+const WAKE_C:float=1200.0
+const SLEEP_C:float=1100.0
+var warm_cells:Dictionary={}
+var near_hot:Dictionary={}
+var moving_ids:=PackedInt32Array()
+var point_cell:=PackedInt32Array()
+var topology_count:int=-1
+var neighbor_ids:=PackedInt32Array()
+var thermal_cells:int=0
+var hot_cells:int=0
+var relocated_points:int=0
 var initial_volume:float=0.0
 var added_volume:float=0.0
 var supplied_j:float=0.0
@@ -82,6 +96,21 @@ func cell(q:Vector3)->Vector3i:
 func neighbor(i:int,d:Vector3i)->int:
  var c:Vector3i=coord(i)+d
  return idx(c) if inside(c) else -1
+
+func prepare_connectivity():
+ if neighbor_ids.size()==N*6:return
+ neighbor_ids.resize(N*6)
+ for i in range(N):
+  for axis in range(6):neighbor_ids[i*6+axis]=neighbor(i,DIRS[axis])
+
+func adjacent(i:int,axis:int)->int:
+ return neighbor_ids[i*6+axis] if i>=0 else -1
+
+func update_thermal_cache(i:int,t:float):
+ if t>AMBIENT:warm_cells[i]=true
+ else:warm_cells.erase(i)
+ if t>=WAKE_C or (near_hot.has(i) and t>=SLEEP_C):near_hot[i]=true
+ else:near_hot.erase(i)
 func temperature(e:float)->float:
  if e<HS:return AMBIENT+e/CAP
  if e<HL:return lerpf(SOLIDUS,LIQUIDUS,(e-HS)/(HL-HS))
@@ -123,11 +152,16 @@ func reset(use_groove:bool=true):
  rebuild_bins()
 
 func rebuild_bins():
+ prepare_connectivity()
  bins.clear();density.clear();cell_heat.clear();cell_temp.clear();surface.clear()
+ warm_cells.clear();near_hot.clear();moving_ids.clear()
+ point_cell.resize(p.size());point_cell.fill(-1)
+ topology_count=p.size()
  for j in range(p.size()):
   var c:Vector3i=cell(p[j])
   if not inside(c):healthy=false;continue
   var i:int=idx(c)
+  point_cell[j]=i
   if not bins.has(i):bins[i]=[]
   bins[i].append(j)
   density[i]=float(density.get(i,0.0))+vol[j]
@@ -135,7 +169,55 @@ func rebuild_bins():
   var col:int=c.x+NX*c.z
   if not surface.has(col) or c.y>coord(int(surface[col])).y:surface[col]=i
  for i in bins:
-  cell_temp[i]=temperature(float(cell_heat[i])/maxf(float(density[i]),1e-12))
+  var t:float=temperature(float(cell_heat[i])/maxf(float(density[i]),1e-12))
+  cell_temp[i]=t;update_thermal_cache(i,t)
+
+func ensure_bins():
+ if topology_count!=p.size():rebuild_bins()
+
+# Rebin only actual cell crossings and inserted filler. Frozen particle
+# membership never changes just because the torch advances.
+func relocate(changed:PackedInt32Array):
+ if changed.is_empty():return
+ var touched:Dictionary={}
+ var cols:Dictionary={}
+ var old_size:int=point_cell.size()
+ if old_size<p.size():point_cell.resize(p.size())
+ for j in changed:
+  var old:int=point_cell[j] if j<old_size else -1
+  var c:Vector3i=cell(p[j])
+  if not inside(c):healthy=false;continue
+  var next:int=idx(c)
+  if old==next:continue
+  if old>=0:
+   var members:Array=bins[old];members.erase(j)
+   if members.is_empty():bins.erase(old)
+   else:bins[old]=members
+   touched[old]=true
+   var q:Vector3i=coord(old);cols[q.x+NX*q.z]=true
+  if not bins.has(next):bins[next]=[]
+  bins[next].append(j)
+  point_cell[j]=next;touched[next]=true
+  cols[c.x+NX*c.z]=true
+  relocated_points+=1
+ topology_count=p.size()
+ for i in touched:
+  if not bins.has(i):
+   density.erase(i);cell_heat.erase(i);cell_temp.erase(i);warm_cells.erase(i);near_hot.erase(i)
+   continue
+  var mass:float=0.0;var energy:float=0.0
+  for j in bins[i]:mass+=vol[j];energy+=vol[j]*h[j]
+  density[i]=mass;cell_heat[i]=energy
+  var t:float=temperature(energy/maxf(mass,1e-12))
+  cell_temp[i]=t;update_thermal_cache(i,t)
+ for col in cols:
+  surface.erase(col)
+  @warning_ignore("integer_division")
+  var z:int=col/NX
+  var x:int=col%NX
+  for y in range(NY-1,-1,-1):
+   var i:int=x+NX*(y+NY*z)
+   if bins.has(i):surface[col]=i;break
 
 func heat_step(dt:float,power:float):
  var delta:Dictionary={}
@@ -150,42 +232,54 @@ func heat_step(dt:float,power:float):
    exposure[i]=w;weight_sum+=w
  var input:float=power*dt if weight_sum>0.0 else 0.0
  supplied_j+=input
- for i in bins:
-  var t:float=cell_temp[i]
-  # Exactly ambient pairs exchange zero energy. Retain cold neighbors
-  # of hot cells so conductive flux across the thermal front is intact.
-  if t==AMBIENT:
-   var warm_neighbor:bool=false
-   for direction in DIRS:
-    if float(cell_temp.get(neighbor(i,direction),AMBIENT))>AMBIENT:
-     warm_neighbor=true;break
-   if not warm_neighbor and not exposure.has(i):continue
-  var exposed:int=0
+ # Exact sparse conduction: ambient/ambient faces have zero flux.
+ # Include every warm cell and its occupied one-ring neighbors, no
+ # temperature cutoff for diffusion into colder base material.
+ var work:Dictionary=exposure.duplicate()
+ for i in warm_cells:
+  work[i]=true
   for axis in range(6):
-   var j:int=neighbor(i,DIRS[axis])
-   if not bins.has(j):exposed+=1;continue
-   if axis%2!=0:continue
+   var j:int=adjacent(i,axis)
+   if bins.has(j):work[j]=true
+ thermal_cells=work.size()
+ # Compute each conductive face exactly once.
+ for i in work:
+  var t:float=cell_temp[i]
+  for axis in [0,2,4]:
+   var j:int=adjacent(i,axis)
+   if not bins.has(j):continue
+   var tj:float=cell_temp[j]
+   if tj==t:continue
    var contact:float=minf(1.0,minf(float(density[i]),float(density[j]))/CELL_VOL)
-   var q:float=K*DX*contact*(float(cell_temp[j])-t)*dt
+   var q:float=K*DX*contact*(tj-t)*dt
    delta[i]=float(delta.get(i,0.0))+q
    delta[j]=float(delta.get(j,0.0))-q
+ # Loss and source are evaluated after assembling the conservative
+ # conductive flux. No cold thermal volume is deleted.
+ for i in work:
+  var t:float=cell_temp[i]
+  var exposed:int=0
+  if t>AMBIENT:
+   for axis in range(6):
+    if not bins.has(adjacent(i,axis)):exposed+=1
   var tk:float=t+273.15
   var loss:float=(.35*5.670374419e-8*(pow(tk,4.0)-pow(AMBIENT+273.15,4.0))+15.0*(t-AMBIENT))*DX*DX*1e-6*exposed*dt
   loss=minf(maxf(loss,0.0),maxf(0.0,float(cell_heat[i])+float(delta.get(i,0.0))))
   lost_j+=loss
   delta[i]=float(delta.get(i,0.0))-loss+input*float(exposure.get(i,0.0))/maxf(weight_sum,1e-12)
- # All particles in one control volume equilibrate to its conservative
- # average. Particle enthalpy subsequently travels with moving metal.
  peak_temp=AMBIENT
- for i in bins:
-  if not delta.has(i) and float(cell_heat[i])==0.0:continue
-  var e:float=(float(cell_heat[i])+float(delta.get(i,0.0)))/float(density[i])
+ for i in delta:
+  var mass:float=density[i]
+  var e:float=(float(cell_heat[i])+float(delta[i]))/mass
   if e<-.000001 or not is_finite(e):healthy=false
   e=maxf(0.0,e)
+  var t:float=temperature(e)
+  cell_heat[i]=e*mass;cell_temp[i]=t;update_thermal_cache(i,t)
   for j in bins[i]:
    h[j]=e
    if e>HS:ever_molten[j]=1
-   peak_temp=maxf(peak_temp,temperature(e))
+   if phase(e)<.05:v[j]=Vector3.ZERO
+  peak_temp=maxf(peak_temp,t)
 
 func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
  rod_pending+=PI*pow(diameter_mm*.5,2.0)*(rod_ipm*25.4/60.0*dt+(2.0 if pulse else 0.0))
@@ -194,7 +288,7 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
  # Incoming cold metal shares the receiving bin enthalpy; no free heat.
  var best:int=-1
  var distance:float=3.0*3.0
- for i in bins:
+ for i in near_hot:
   var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
   var col:int=coord(i).x+NX*coord(i).z
   if int(surface.get(col,-1))!=i:continue
@@ -212,19 +306,22 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
  var q:Vector3=(Vector3(coord(best))+Vector3(.5,.88,.5))*DX
  append_point(q,amount,mixed,true)
  rod_pending-=amount;added_volume+=amount
+ relocate(PackedInt32Array([p.size()-1]))
 
 func fraction(i:int)->float:
  return clampf(float(density.get(i,0.0))/CELL_VOL,0.0,1.0)
 func normal_at(i:int)->Vector3:
  if i<0:return Vector3.ZERO
- var grad:=Vector3(fraction(neighbor(i,DIRS[0]))-fraction(neighbor(i,DIRS[1])),fraction(neighbor(i,DIRS[2]))-fraction(neighbor(i,DIRS[3])),fraction(neighbor(i,DIRS[4]))-fraction(neighbor(i,DIRS[5])))
+ var grad:=Vector3(fraction(adjacent(i,0))-fraction(adjacent(i,1)),fraction(adjacent(i,2))-fraction(adjacent(i,3)),fraction(adjacent(i,4))-fraction(adjacent(i,5)))
  return -grad.normalized()
 func is_wall(i:int)->bool:
- return i<0 or solid.has(i)
+ return i<0 or (bins.has(i) and not liquid.has(i))
 
 func classify():
  liquid.clear();solid.clear();old_velocity.clear();velocity.clear();weights.clear()
- for i in bins:
+ moving_ids.clear()
+ hot_cells=near_hot.size()
+ for i in near_hot:
   var mv:float=0.0
   var sv:float=0.0
   var momentum:=Vector3.ZERO
@@ -238,12 +335,15 @@ func classify():
   if sv>1e-9 and mv<sv:solid[i]=true
   elif mv>1e-9:
    liquid[i]=true;old_velocity[i]=momentum/mv;weights[i]=mv
+   for j in bins[i]:
+    if phase(h[j])>=.05:moving_ids.append(j)
+  if not liquid.has(i):
+   for j in bins[i]:v[j]=Vector3.ZERO
  # Deposit particle momentum to surrounding liquid grid nodes with the
  # same trilinear weights used by grid-to-particle interpolation.
  var momentum_grid:Dictionary={}
  var mass_grid:Dictionary={}
- for j in range(p.size()):
-  if phase(h[j])<.05:continue
+ for j in moving_ids:
   var q:Vector3=p[j]/DX-Vector3.ONE*.5
   var base:=Vector3i(floori(q.x),floori(q.y),floori(q.z))
   var f:Vector3=q-Vector3(base)
@@ -361,7 +461,7 @@ func pressure_step(dt:float,amps:float):
   var t:float=temperature(h[bins[i][0]])
   var exposed:bool=false
   for axis in range(6):
-   var j:int=neighbor(i,DIRS[axis])
+   var j:int=adjacent(i,axis)
    if liquid.has(j):lap+=Vector3(old_velocity[j])-u
    elif not is_wall(j):exposed=true
    var tj:float=float(cell_temp.get(j,t))
@@ -379,14 +479,14 @@ func pressure_step(dt:float,amps:float):
   var norm:Vector3=normal_at(i)
   var curvature:float=0.0
   for axis in range(6):
-   var j:int=neighbor(i,DIRS[axis])
+   var j:int=adjacent(i,axis)
    curvature+=normal_at(j).dot(Vector3(DIRS[axis]))
   curvature=clampf(curvature/(2.0*DX*.001),-2.0/(DX*.001),2.0/(DX*.001))
   var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
   var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
   var arc:float=1.25663706212e-6*amps*amps/(8.0*PI*PI*.0014*.0014)*exp(-r2/(2.0*1.4*1.4))
   for axis in range(6):
-   var j:int=neighbor(i,DIRS[axis])
+   var j:int=adjacent(i,axis)
    var direction:Vector3=Vector3(DIRS[axis])
    var key:int=face_key(i,axis)
    var speed:float=0.0
@@ -404,7 +504,7 @@ func pressure_step(dt:float,amps:float):
   for i in liquid:
    var sum:float=0.0;var count:int=0;var div:float=0.0
    for axis in range(6):
-    var j:int=neighbor(i,DIRS[axis])
+    var j:int=adjacent(i,axis)
     if is_wall(j):continue
     var key:int=face_key(i,axis)
     div+=float(face_velocity[key])
@@ -420,7 +520,7 @@ func pressure_step(dt:float,amps:float):
   var corrected:=Vector3.ZERO
   var div:float=0.0
   for axis in range(6):
-   var j:int=neighbor(i,DIRS[axis])
+   var j:int=adjacent(i,axis)
    var key:int=face_key(i,axis)
    var speed:float=0.0
    if not is_wall(j):
@@ -450,8 +550,8 @@ func sample(q:Vector3,field:Dictionary,fallback:Vector3)->Vector3:
 
 func advect(dt:float):
  max_velocity=0.0
- for j in range(p.size()):
-  if phase(h[j])<.05:v[j]=Vector3.ZERO;continue
+ var changed:=PackedInt32Array()
+ for j in moving_ids:
   var here:int=idx(cell(p[j]))
   if not liquid.has(here):v[j]=Vector3.ZERO;continue
   var pic:Vector3=sample(p[j],velocity,Vector3.ZERO)
@@ -466,24 +566,24 @@ func advect(dt:float):
    var candidate:Vector3=p[j]
    candidate[axis]=next[axis]
    var c:Vector3i=cell(candidate)
-   if not inside(c) or solid.has(idx(c)):
+   if not inside(c) or is_wall(idx(c)) and bins.has(idx(c)):
     speed[axis]=0.0
    else:p[j]=candidate
   v[j]=speed
+  if idx(cell(p[j]))!=here:changed.append(j)
+ relocate(changed)
 
 func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool):
  if not healthy:return
  var start:int=Time.get_ticks_usec()
+ ensure_bins()
+ relocated_points=0
  var left:float=dt
  var steps:int=0
  while left>1e-8 and steps<24:
   var sub:float=minf(left,minf(DT_MAX,.35*DX/maxf(max_velocity,1.0)))
-  rebuild_bins()
   heat_step(sub,.60*amps*volts)
-  if rod_ipm>0.0 or pulse:
-   var old_count:int=p.size()
-   inject_rod(sub,rod_ipm,diameter_mm,pulse and steps==0)
-   if p.size()!=old_count:rebuild_bins()
+  if rod_ipm>0.0 or pulse:inject_rod(sub,rod_ipm,diameter_mm,pulse and steps==0)
   classify()
   pressure_step(sub,amps)
   advect(sub)
@@ -509,6 +609,7 @@ func presentation():
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
  copy.ticks=ticks;copy.dropped_time=dropped_time
+ copy.hot_cells=hot_cells;copy.thermal_cells=thermal_cells;copy.relocated_points=relocated_points
  copy.bins=bins.duplicate(true);copy.surface=surface.duplicate()
  return copy
 
