@@ -1384,7 +1384,9 @@ func return_travel():
 # This worker owns all mutable CFD state. Scene nodes, UI and ArrayMesh
 # uploads remain on the main thread. At most one bounded job is in flight.
 func particle_job(model,gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool,new_arc:bool,preheat:float):
- if reset:model.reset(true)
+ if reset:
+  model.reset(true)
+  model.enable_gpu()
  if new_arc:model.arc_elapsed=0.0
  if requested_x>=0.0:model.arc_x=requested_x
  var before:float=model.dropped_time
@@ -1440,7 +1442,9 @@ func schedule_particle(dt:float)->int:
  if not particle_needs_reset and (not particle_ready or not particle_model.healthy):return 0
  if not particle_needs_reset and not arc_on and not pending_pulse and particle_model.peak_temp<25.0 and particle_requested_x<0.0:return 0
  var reset:bool=particle_needs_reset
- if reset:particle_worker_model=ParticleCFD.new()
+ if reset:
+  if particle_worker_model!=null:particle_worker_model.close_gpu()
+  particle_worker_model=ParticleCFD.new()
  # Persistent engine worker pool, bounded time debt, unchanged
  # physical substep limits. No new OS thread per simulation batch.
  var step:float=0.0 if reset else minf(maxf(particle_wall_clock,dt),SIM_DT*2.0)
@@ -1548,6 +1552,7 @@ func close_garage():
 func _exit_tree():
  collect_mesh(true,true)
  collect_particle(true,true)
+ if particle_worker_model!=null:particle_worker_model.close_gpu()
  close_garage()
 func switch_mode():
  arc_on=false;pending_pulse=false;clock=0.0
@@ -1730,7 +1735,8 @@ func refresh():
   if particle_worker_error:status.text="3D worker failed; reset to retry"
   elif not particle_ready:status.text="Preparing 3D bevel on worker..."
   else:
-   status.text=("%.0f FPS | %.1f%% RT | CFD %.1f ms | %.0f C | hot %d | liquid %d | thermal %d | moved %d | heat err %.4f"%[fps,particle_realtime*100.0,particle_model.cost_ms,particle_model.peak_temp,particle_model.hot_cells,particle_model.liquid_count,particle_model.thermal_cells,particle_model.relocated_points,particle_model.energy_error]) if ok else "3D particle conservation check failed"
+   var thermal_mode_text:String="GPU HEAT" if particle_model.gpu_steps>0 and particle_model.gpu_error.is_empty() else ("CPU HEAT / "+particle_model.gpu_error if not particle_model.gpu_error.is_empty() else "GPU HEAT READY")
+   status.text=("%.0f FPS | %.1f%% RT | %s | CFD %.1f ms | %.0f C | liquid %d | heat err %.4f"%[fps,particle_realtime*100.0,thermal_mode_text,particle_model.cost_ms,particle_model.peak_temp,particle_model.liquid_count,particle_model.energy_error]) if ok else "3D particle conservation check failed"
   return
  if volume_mode:
   if volume.thermal_mode:
