@@ -917,6 +917,7 @@ class ParticleSection:
  var cache_model
  var cache_x:float=-INF
  var cache_heat:bool=false
+ var last_slice_ms:int=-1000
  const SAMPLE:int=8
  func rebuild_slice():
   # Evaluate the same trilinear material kernel as the 3D density mesh
@@ -970,7 +971,7 @@ class ParticleSection:
     color.a=smoothstep(.42,.58,d)
     image.set_pixel(ix,iy,color)
   slice_texture=ImageTexture.create_from_image(image)
-  cache_model=model;cache_x=x_mm;cache_heat=heat
+  cache_model=model;cache_x=x_mm;cache_heat=heat;last_slice_ms=Time.get_ticks_msec()
  func sample_field(field:PackedFloat32Array,z:float,y:float)->float:
   var iz:int=floori(z);var iy:int=floori(y)
   var value:float=0.0
@@ -984,7 +985,9 @@ class ParticleSection:
   if model==null:return
   draw_rect(Rect2(Vector2.ZERO,size),Color("#171c22"))
   if model.p.is_empty():return
-  if cache_model!=model or cache_x!=x_mm or cache_heat!=heat or slice_texture==null:rebuild_slice()
+  # Limit live refresh cost, but changing the inspection plane or
+  # display channel immediately redraws the selected slice.
+  if cache_x!=x_mm or cache_heat!=heat or slice_texture==null or (cache_model!=model and Time.get_ticks_msec()-last_slice_ms>=150):rebuild_slice()
   var sx:float=(size.x-32.0)/(model.NZ*model.DX)
   var sy:float=(size.y-36.0)/(model.NY*model.DX)
   var scale:float=minf(sx,sy)
@@ -1141,7 +1144,7 @@ func _ready():
   var background=ColorRect.new();background.color=Color("#20252b");add_child(background);background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);background.mouse_filter=Control.MOUSE_FILTER_IGNORE
  var layout=VBoxContainer.new();add_child(layout);layout.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
  var header=HBoxContainer.new();layout.add_child(header)
- var title=Label.new();title.text=("SELF MADE / STRAIGHT V-GROOVE" if initial_groove else "SELF MADE / BEAD ON PLATE") if production_mode else ("SELF MADE / THERMAL WELD" if garage!=null else "SELF MADE / VOLUME TRAVEL LAB")
+ var title=Label.new();title.text=("SELF MADE / BACKED V-GROOVE" if initial_groove else "SELF MADE / BEAD ON PLATE") if production_mode else ("SELF MADE / THERMAL WELD" if garage!=null else "SELF MADE / VOLUME TRAVEL LAB")
  title.size_flags_horizontal=Control.SIZE_EXPAND_FILL;header.add_child(title)
  button(header,"HOME" if production_mode else "BACK",func():request_exit())
  var scene:Node3D
@@ -1151,7 +1154,7 @@ func _ready():
   scene=Node3D.new();garage.add_child(scene);garage_scene=scene
   # The existing solid plate becomes the backing fixture; the new
   # coupon bottom sits on its upper surface, 2 mm below work origin.
-  scene.position=garage.work_origin()+Vector3.UP*(3.0*VolumeFluid.MM_PER_CELL*.001-.002)
+  scene.position=garage.work_origin()+Vector3.UP*(3.0*VolumeFluid.MM_PER_CELL*.001-.002+(ParticleCFD.BACKING_THICKNESS*.001 if production_mode and initial_groove else 0.0))
   scene.scale=Vector3.ONE*(VolumeFluid.MM_PER_CELL*.001/VolumeFluid.CELL)
   for node in garage.plate_tiles:hide_garage_node(node)
   travel_mode=true
