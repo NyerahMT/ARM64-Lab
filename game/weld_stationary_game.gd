@@ -935,6 +935,18 @@ class ParticleSection:
   draw_string(ThemeDB.fallback_font,bar_start+Vector2(0,13),"2 mm",HORIZONTAL_ALIGNMENT_LEFT,-1,11,Color("#dce6ef"))
 
 signal exit_requested
+# Shipping mode uses the same backend as the regression fixture but
+# selects a workpiece before the weld, never a graphics experiment.
+var production_mode:bool=false
+var initial_groove:bool=false
+var initial_amps:float=120.0
+var initial_volts:float=10.0
+var initial_travel_ipm:float=7.1
+var initial_rod_ipm:float=30.0
+var production_settings:HBoxContainer
+var reset_confirm:ConfirmationDialog
+var production_gap:SpinBox
+var production_touches:Dictionary={}
 var particle_mode:bool=false
 var particle_model=ParticleCFD.new()
 var particle_worker_model=ParticleCFD.new()
@@ -1065,8 +1077,9 @@ func _ready():
   var background=ColorRect.new();background.color=Color("#20252b");add_child(background);background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);background.mouse_filter=Control.MOUSE_FILTER_IGNORE
  var layout=VBoxContainer.new();add_child(layout);layout.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
  var header=HBoxContainer.new();layout.add_child(header)
- var title=Label.new();title.text="SELF MADE / THERMAL WELD" if garage!=null else "SELF MADE / VOLUME TRAVEL LAB";title.size_flags_horizontal=Control.SIZE_EXPAND_FILL;header.add_child(title)
- button(header,"BACK",func():close_garage();arc_on=false;exit_requested.emit())
+ var title=Label.new();title.text=("SELF MADE / STRAIGHT V-GROOVE" if initial_groove else "SELF MADE / BEAD ON PLATE") if production_mode else ("SELF MADE / THERMAL WELD" if garage!=null else "SELF MADE / VOLUME TRAVEL LAB")
+ title.size_flags_horizontal=Control.SIZE_EXPAND_FILL;header.add_child(title)
+ button(header,"HOME" if production_mode else "BACK",func():close_garage();arc_on=false;exit_requested.emit())
  var scene:Node3D
  if garage!=null:
   view=Control.new();view.size_flags_vertical=Control.SIZE_EXPAND_FILL;layout.add_child(view)
@@ -1105,6 +1118,10 @@ func _ready():
  surface_mat.set_shader_parameter("field",fluid.texture)
  surface_mat.set_shader_parameter("enabled",true)
  volume=VolumeFluid.new();volume.thermal_mode=true;volume.reset_state()
+ if production_mode:
+  volume.amps=initial_amps;volume.volts=initial_volts;volume.rod_ipm=initial_rod_ipm
+  travel_speed=initial_travel_ipm*25.4/(60.0*VolumeFluid.MM_PER_CELL)
+  feed_on=initial_rod_ipm>0.0
  if garage!=null:volume.source_x=5.0
  volume_mesh=MeshInstance3D.new();scene.add_child(volume_mesh)
  particle_mesh=MeshInstance3D.new();scene.add_child(particle_mesh);particle_mesh.hide()
@@ -1180,7 +1197,7 @@ void fragment(){
  base_button=button(controls,"FEED ON",func():toggle_feed())
  filler_button=button(controls,"FILLER",func():pending_pulse=true)
  matte_button=button(controls,"MATTE OFF",func():matte=not matte)
- button(controls,"RESET",func():reset_state())
+ button(controls,"NEW WORKPIECE" if production_mode else "RESET",func():request_reset())
  var settings=HBoxContainer.new();layout.add_child(settings)
  physics_button=button(settings,"THERMAL",func():volume.thermal_mode=not volume.thermal_mode;reset_state())
  amps_button=button(settings,"120 A",func():volume.amps=60.0 if volume.amps>=180.0 else volume.amps+30.0)
@@ -1209,7 +1226,51 @@ void fragment(){
  section_view=SectionView.new();section_view.model=volume;section_view.custom_minimum_size.y=180;section_panel.add_child(section_view)
  section_slider.value_changed.connect(func(value:float):section_view.section_x=int(value);section_view.queue_redraw())
  section_panel.hide()
+ if production_mode:
+  mode_button.hide();physics_button.hide();particle_button.hide()
+  amps_button.hide();volts_button.hide();rod_button.hide();speed_button.hide()
+  if is_instance_valid(gap_button):gap_button.hide()
+  matte_button.hide()
+  # Supported controls are direct setpoints rather than cycle buttons.
+  production_settings=HBoxContainer.new();layout.add_child(production_settings)
+  layout.move_child(production_settings,controls.get_index()+1)
+  parameter(production_settings,"CURRENT A",40,250,1,volume.amps,func(value:float):volume.amps=value)
+  parameter(production_settings,"VOLTAGE V",8,16,.1,volume.volts,func(value:float):volume.volts=value)
+  parameter(production_settings,"TRAVEL IPM",.5,20,.1,initial_travel_ipm,func(value:float):travel_speed=value*25.4/(60.0*VolumeFluid.MM_PER_CELL))
+  parameter(production_settings,"FILLER IPM",0,60,.5,volume.rod_ipm,func(value:float):volume.rod_ipm=value)
+  production_gap=parameter(production_settings,"GAP in",.03,.16,.005,garage_gap_mm/25.4,func(value:float):garage_gap_mm=value*25.4)
+  button(settings,"RETURN X",func():return_travel())
+  button(settings,"RESET VIEW",func():
+   if garage!=null:garage.reset_camera()
+  )
+  if garage!=null:
+   button(settings,"SOUND",func():garage.audio_muted=not garage.audio_muted)
+   parameter(settings,"SHADE",0,6,1,0,func(value:float):garage.shade_level=int(value);garage.apply_shade())
+  if initial_groove:
+   particle_mode=true;volume_mesh.hide();particle_mesh.show();queue_particle_reset()
  status=Label.new();layout.add_child(status);refresh()
+
+func parameter(parent:Control,name:String,lo:float,hi:float,increment:float,value:float,change:Callable)->SpinBox:
+ var group:=VBoxContainer.new();parent.add_child(group);group.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ var title:=Label.new();group.add_child(title);title.text=name;title.add_theme_font_size_override("font_size",12)
+ var spin:=SpinBox.new();group.add_child(spin);spin.min_value=lo;spin.max_value=hi;spin.step=increment;spin.value=value
+ spin.custom_minimum_size.y=36;spin.value_changed.connect(change)
+ return spin
+
+func request_reset():
+ if not production_mode:reset_state();return
+ if arc_on:return
+ if not is_instance_valid(reset_confirm):
+  reset_confirm=ConfirmationDialog.new();add_child(reset_confirm)
+  reset_confirm.title="New workpiece";reset_confirm.dialog_text="Discard all deposited material on this workpiece?"
+  reset_confirm.confirmed.connect(reset_state)
+ reset_confirm.popup_centered()
+
+func return_travel():
+ if arc_on:return
+ if particle_mode:particle_requested_x=4.5
+ else:volume.source_x=5.0
+ refresh()
 
 # This worker owns all mutable CFD state. Scene nodes, UI and ArrayMesh
 # uploads remain on the main thread. At most one bounded job is in flight.
@@ -1273,7 +1334,7 @@ func schedule_particle(dt:float)->int:
  # physical substeps. The former 4 ms cap imposed a 24% speed ceiling.
  var step:float=0.0 if reset else minf(maxf(dt,0.0),SIM_DT)
  var run_mesh:bool=reset or particle_mesh_due>=.10
- var work:=particle_job.bind(particle_worker_model,particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and travel_mode and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh)
+ var work:=particle_job.bind(particle_worker_model,particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh)
  var error:int=particle_thread.start(work)
  if error!=OK:
   particle_worker_error=true;arc_on=false;return 0
@@ -1383,6 +1444,9 @@ func toggle_feed():
  else:style=1-style
 func toggle_travel():
  if not volume_mode:return
+ if production_mode:
+  travel_mode=not travel_mode
+  return
  arc_on=false;travel_mode=not travel_mode
  if particle_mode:
   particle_requested_x=4.5 if travel_mode else ParticleCFD.NX*ParticleCFD.DX*.5
@@ -1406,7 +1470,7 @@ func tick(dt:float=.05):
  if volume_mode:
   var was_moving:bool=volume.moving>.001
   var before_tick:int=volume.ticks
-  volume.advance(arc_on,pending_pulse,arc_on and travel_mode and feed_on,dt)
+  volume.advance(arc_on,pending_pulse,arc_on and feed_on and (travel_mode or production_mode),dt)
   rate_steps+=volume.ticks-before_tick
   if travel_mode and arc_on:
    volume.source_x=minf(VolumeFluid.W-6,volume.source_x+travel_speed*dt)
@@ -1426,6 +1490,24 @@ func update_camera():
  camera.look_at(target)
 func orbit_input(event:InputEvent):
  if garage!=null:
+  if production_mode and event is InputEventScreenTouch:
+   if event.pressed:production_touches[event.index]=event.position
+   else:production_touches.erase(event.index)
+   return
+  if production_mode and event is InputEventScreenDrag:
+   if not production_touches.has(event.index):production_touches[event.index]=event.position-event.relative
+   var previous:Vector2=production_touches[event.index]
+   if production_touches.size()==1:garage.rotate_camera(event.relative)
+   else:
+    var other:Vector2=Vector2.ZERO
+    for key in production_touches:
+     if key!=event.index:other=production_touches[key];break
+    var old_distance:float=previous.distance_to(other)
+    var new_distance:float=event.position.distance_to(other)
+    if old_distance>5.0 and new_distance>5.0:garage.zoom_camera(new_distance/old_distance)
+    garage.pan_camera(event.relative*.5)
+   production_touches[event.index]=event.position
+   return
   if event is InputEventMouseMotion and event.button_mask & MOUSE_BUTTON_MASK_LEFT:garage.rotate_camera(event.relative)
   elif event is InputEventScreenDrag:garage.rotate_camera(event.relative)
   elif event is InputEventMagnifyGesture:garage.zoom_camera(event.factor)
@@ -1512,9 +1594,9 @@ func refresh():
  if particle_panel.visible:particle_inspector.queue_redraw()
  mode_button.disabled=particle_mode;physics_button.disabled=particle_mode
  var ok:bool=(particle_ready and particle_model.healthy and not particle_worker_error) if particle_mode else (volume.healthy if volume_mode else fluid.healthy)
- arc_button.text="ARC ON" if arc_on else "ARC OFF"
+ arc_button.text=("STOP" if arc_on else "START") if production_mode else ("ARC ON" if arc_on else "ARC OFF")
  arc_button.disabled=not ok
- travel_button.text="TRAVEL ON" if travel_mode else "TRAVEL OFF"
+ travel_button.text=("HOLD TRAVEL" if travel_mode else "RESUME TRAVEL") if production_mode else ("TRAVEL ON" if travel_mode else "TRAVEL OFF")
  travel_button.disabled=not volume_mode
  speed_button.text=("%.1f IPM"%(travel_speed*VolumeFluid.MM_PER_CELL*60.0/25.4)) if volume.thermal_mode and volume_mode else ("SPD %.0f"%travel_speed)
  physics_button.text="THERMAL" if volume.thermal_mode else "LEGACY"
