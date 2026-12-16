@@ -1036,8 +1036,15 @@ var production_gap:SpinBox
 var production_touches:Dictionary={}
 var particle_mode:bool=false
 var particle_model=ParticleCFD.new()
-var particle_worker_model=ParticleCFD.new()
-var particle_task:int=-1
+# A local RenderingDevice has a single lifetime owner. Never hand its
+# resources between arbitrary worker-pool threads or the scene thread.
+var particle_worker_model
+var particle_thread:=Thread.new()
+var particle_request:=Semaphore.new()
+var particle_done:=Semaphore.new()
+var particle_work:Callable
+var particle_busy:bool=false
+var particle_shutdown:bool=false
 var particle_result:Dictionary={}
 var particle_new_arc:bool=false
 var particle_preheat:float=.8
@@ -1383,10 +1390,32 @@ func return_travel():
 
 # This worker owns all mutable CFD state. Scene nodes, UI and ArrayMesh
 # uploads remain on the main thread. At most one bounded job is in flight.
-func particle_job(model,gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool,new_arc:bool,preheat:float):
- if reset:
-  model.reset(true)
-  model.enable_gpu()
+func particle_loop():
+ while true:
+  particle_request.wait()
+  if particle_shutdown:break
+  particle_work.call()
+  particle_done.post()
+ if particle_worker_model!=null:
+  particle_worker_model.close_gpu()
+  particle_worker_model=null
+
+func stop_particle_worker():
+ if not particle_thread.is_started():return
+ collect_particle(true,true)
+ particle_shutdown=true
+ particle_request.post()
+ particle_thread.wait_to_finish()
+ particle_shutdown=false
+ particle_work=Callable()
+
+func particle_job(gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool,new_arc:bool,preheat:float):
+ if reset or particle_worker_model==null:
+  if particle_worker_model!=null:particle_worker_model.close_gpu()
+  particle_worker_model=ParticleCFD.new()
+  particle_worker_model.reset(true)
+  particle_worker_model.enable_gpu()
+ var model=particle_worker_model
  if new_arc:model.arc_elapsed=0.0
  if requested_x>=0.0:model.arc_x=requested_x
  var before:float=model.dropped_time
@@ -1403,13 +1432,11 @@ func particle_job(model,gen:int,reset:bool,step:float,amps:float,volts:float,fee
  particle_result={"generation":gen,"snapshot":model.presentation(),"simulated":simulated,"has_mesh":mesh_due or reset,"arrays":arrays,"mesh_ms":ms}
 
 func collect_particle(block:bool=false,discard:bool=false):
- if particle_task<0:return
- if not block and not WorkerThreadPool.is_task_completed(particle_task):return
- var error:int=WorkerThreadPool.wait_for_task_completion(particle_task)
- particle_task=-1
+ if not particle_busy:return
+ if block:particle_done.wait()
+ elif not particle_done.try_wait():return
+ particle_busy=false
  var result:Dictionary=particle_result;particle_result={}
- if error!=OK:
-  particle_worker_error=true;arc_on=false;return
  if discard:return
  if result.is_empty():
   particle_worker_error=true;arc_on=false;return
@@ -1438,22 +1465,23 @@ func queue_particle_reset():
 
 func schedule_particle(dt:float)->int:
  collect_particle()
- if particle_task>=0 or particle_worker_error:return 0
+ if particle_busy or particle_worker_error:return 0
  if not particle_needs_reset and (not particle_ready or not particle_model.healthy):return 0
  if not particle_needs_reset and not arc_on and not pending_pulse and particle_model.peak_temp<25.0 and particle_requested_x<0.0:return 0
  var reset:bool=particle_needs_reset
- if reset:
-  if particle_worker_model!=null:particle_worker_model.close_gpu()
-  particle_worker_model=ParticleCFD.new()
- # Persistent engine worker pool, bounded time debt, unchanged
+ if not particle_thread.is_started():
+  particle_shutdown=false
+  if particle_thread.start(particle_loop)!=OK:
+   particle_worker_error=true;arc_on=false;return 0
+ # One persistent owner thread, bounded time debt, unchanged
  # physical substep limits. No new OS thread per simulation batch.
  var step:float=0.0 if reset else minf(maxf(particle_wall_clock,dt),SIM_DT*2.0)
  var run_mesh:bool=reset or particle_mesh_due>=.10
- var work:=particle_job.bind(particle_worker_model,particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh,particle_new_arc,particle_preheat if production_mode else 0.0)
+ var work:=particle_job.bind(particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh,particle_new_arc,particle_preheat if production_mode else 0.0)
  particle_result={}
- particle_task=WorkerThreadPool.add_task(work,false,"Welding particle CFD")
- if particle_task<0:
-  particle_worker_error=true;arc_on=false;return 0
+ particle_work=work
+ particle_busy=true
+ particle_request.post()
  particle_wall_clock=maxf(0.0,particle_wall_clock-step)
  particle_needs_reset=false;particle_requested_x=-1.0;particle_new_arc=false
  if not reset:pending_pulse=false
@@ -1551,8 +1579,7 @@ func close_garage():
 
 func _exit_tree():
  collect_mesh(true,true)
- collect_particle(true,true)
- if particle_worker_model!=null:particle_worker_model.close_gpu()
+ stop_particle_worker()
  close_garage()
 func switch_mode():
  arc_on=false;pending_pulse=false;clock=0.0
