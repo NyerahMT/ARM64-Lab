@@ -913,24 +913,87 @@ class ParticleSection:
  var model
  var x_mm:float=4.5
  var heat:bool=false
+ var slice_texture:ImageTexture
+ var cache_model
+ var cache_x:float=-INF
+ var cache_heat:bool=false
+ const SAMPLE:int=8
+ func rebuild_slice():
+  # Evaluate the same trilinear material kernel as the 3D density mesh
+  # on a finer transverse raster. This is inspection interpolation,
+  # not eightfold physical resolution.
+  var f:=PackedFloat32Array()
+  var rod:=PackedFloat32Array()
+  var strip:=PackedFloat32Array()
+  var fused:=PackedFloat32Array()
+  var thermal:=PackedFloat32Array()
+  var n:int=model.NY*model.NZ
+  f.resize(n);rod.resize(n);strip.resize(n);fused.resize(n);thermal.resize(n)
+  var xp:float=x_mm/model.DX-.5
+  var x0:int=floori(xp);var tx:float=xp-x0
+  for j in range(model.p.size()):
+   var p:Vector3=model.p[j]/model.DX-Vector3.ONE*.5
+   var bx:int=floori(p.x)
+   var wx:float=0.0
+   for xx in range(2):
+    var ix:int=bx+xx
+    var grid_weight:float=1.0-absf(p.x-ix)
+    if ix==x0:wx+=grid_weight*(1.0-tx)
+    elif ix==x0+1:wx+=grid_weight*tx
+   if wx<=0.0:continue
+   var by:int=floori(p.y);var bz:int=floori(p.z)
+   var volume:float=model.vol[j]/model.CELL_VOL
+   var temp:float=model.temperature(model.h[j])
+   for yy in range(2):
+    for zz in range(2):
+     var y:int=by+yy;var z:int=bz+zz
+     if y<0 or y>=model.NY or z<0 or z>=model.NZ:continue
+     var i:int=z+model.NZ*y
+     var w:float=volume*wx*(1.0-absf(p.y-y))*(1.0-absf(p.z-z))
+     f[i]+=w;rod[i]+=w*model.filler[j];strip[i]+=w*model.backing[j]
+     fused[i]+=w*model.ever_molten[j];thermal[i]+=w*temp
+  var image:=Image.create_empty(model.NZ*SAMPLE,model.NY*SAMPLE,false,Image.FORMAT_RGBA8)
+  for iy in range(image.get_height()):
+   var y:float=(float(image.get_height()-iy)-.5)/SAMPLE-.5
+   for ix in range(image.get_width()):
+    var z:float=(ix+.5)/SAMPLE-.5
+    var d:float=sample_field(f,z,y)
+    if d<.42:continue
+    var fraction:float=clampf(sample_field(rod,z,y)/maxf(d,.0001),0.0,1.0)
+    var support:float=clampf(sample_field(strip,z,y)/maxf(d,.0001),0.0,1.0)
+    var was_molten:float=clampf(sample_field(fused,z,y)/maxf(d,.0001),0.0,1.0)
+    var color:Color=Color("#8798a6").lerp(Color("#526779"),support).lerp(Color("#e1bc7e"),fraction)
+    if heat:
+     var temp:float=sample_field(thermal,z,y)/maxf(d,.0001)
+     color=Color("#344454").lerp(Color("#ffdc9a"),clampf((temp-20.0)/1430.0,0.0,1.0))
+    if was_molten>.4 and was_molten<.6:color=Color("#65d6d5")
+    color.a=smoothstep(.42,.58,d)
+    image.set_pixel(ix,iy,color)
+  slice_texture=ImageTexture.create_from_image(image)
+  cache_model=model;cache_x=x_mm;cache_heat=heat
+ func sample_field(field:PackedFloat32Array,z:float,y:float)->float:
+  var iz:int=floori(z);var iy:int=floori(y)
+  var value:float=0.0
+  for yy in range(2):
+   for zz in range(2):
+    var a:int=iz+zz;var b:int=iy+yy
+    if a<0 or a>=model.NZ or b<0 or b>=model.NY:continue
+    value+=field[a+model.NZ*b]*(1.0-absf(z-a))*(1.0-absf(y-b))
+  return value
  func _draw():
   if model==null:return
   draw_rect(Rect2(Vector2.ZERO,size),Color("#171c22"))
+  if model.p.is_empty():return
+  if cache_model!=model or cache_x!=x_mm or cache_heat!=heat or slice_texture==null:rebuild_slice()
   var sx:float=(size.x-32.0)/(model.NZ*model.DX)
-  var sy:float=(size.y-28.0)/(model.NY*model.DX)
+  var sy:float=(size.y-36.0)/(model.NY*model.DX)
   var scale:float=minf(sx,sy)
-  var offset:=Vector2((size.x-model.NZ*model.DX*scale)*.5,size.y-20.0)
-  for j in range(model.p.size()):
-   var q:Vector3=model.p[j]
-   if absf(q.x-x_mm)>model.DX*.5:continue
-   var center:Vector2=offset+Vector2(q.z,-q.y)*scale
-   var radius:float=pow(model.vol[j],1.0/3.0)*scale*.48
-   var c:Color=Color("#8798a6") if model.filler[j]==0 else Color("#e1bc7e")
-   if heat:c=Color("#344454").lerp(Color("#ffdc9a"),clampf((model.temperature(model.h[j])-20.0)/1430.0,0.0,1.0))
-   draw_circle(center,maxf(radius,.5),c)
-   if model.ever_molten[j]!=0:draw_arc(center,maxf(radius,.5),0.0,TAU,12,Color("#65d6d5"),.8)
-  draw_string(ThemeDB.fallback_font,Vector2(12,size.y-5),"Material points | cyan: melted previously | section %.1f mm | 1:1 aspect"%x_mm,HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#dce6ef"))
-  var bar_start:=Vector2(size.x*.5+model.NZ*model.DX*scale*.5-2.0*scale,12.0)
+  var dims:=Vector2(model.NZ*model.DX,model.NY*model.DX)*scale
+  var offset:=Vector2((size.x-dims.x)*.5,(size.y-24.0-dims.y)*.5)
+  draw_texture_rect(slice_texture,Rect2(offset,dims),false)
+  var legend:String="Heat / cyan: fusion transition" if heat else "Base / filler / blue-gray backing / cyan: fusion transition"
+  draw_string(ThemeDB.fallback_font,Vector2(12,size.y-5),legend+" | %.1f mm | 1:1 aspect"%x_mm,HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#dce6ef"))
+  var bar_start:=Vector2(offset.x+dims.x-2.0*scale,12.0)
   draw_line(bar_start,bar_start+Vector2(2.0*scale,0),Color("#dce6ef"),1.5)
   draw_string(ThemeDB.fallback_font,bar_start+Vector2(0,13),"2 mm",HORIZONTAL_ALIGNMENT_LEFT,-1,11,Color("#dce6ef"))
 
@@ -1215,7 +1278,7 @@ void fragment(){
  particle_section_slider=HSlider.new();particle_section_slider.min_value=ParticleCFD.DX;particle_section_slider.max_value=(ParticleCFD.NX-1)*ParticleCFD.DX;particle_section_slider.step=ParticleCFD.DX*.5;particle_section_slider.size_flags_horizontal=Control.SIZE_EXPAND_FILL
  particle_controls.add_child(particle_section_slider)
  button(particle_controls,"MATERIAL / HEAT",func():particle_inspector.heat=not particle_inspector.heat;particle_inspector.queue_redraw())
- particle_inspector=ParticleSection.new();particle_inspector.model=particle_model;particle_inspector.custom_minimum_size.y=180;particle_panel.add_child(particle_inspector)
+ particle_inspector=ParticleSection.new();particle_inspector.model=particle_model;particle_inspector.custom_minimum_size.y=220;particle_panel.add_child(particle_inspector)
  particle_section_slider.value_changed.connect(func(value:float):particle_inspector.x_mm=value;particle_inspector.queue_redraw())
  particle_panel.hide()
  section_panel=VBoxContainer.new();layout.add_child(section_panel)
