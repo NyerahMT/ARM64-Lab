@@ -46,6 +46,7 @@ var external:Dictionary={}
 var cell_heat:Dictionary={}
 var cell_temp:Dictionary={}
 var surface:Dictionary={}
+var arc_exposed:Dictionary={}
 # Cold stock retains its original particles, mass, composition and heat.
 # Only the near-melt band gets mechanical activation work. Exactly warm
 # cells and their conductive neighbors remain in the thermal stencil.
@@ -232,13 +233,29 @@ func heat_step(dt:float,power:float):
  var delta:Dictionary={}
  var exposure:Dictionary={}
  var weight_sum:float=0.0
- for col in surface:
-  var i:int=surface[col]
-  var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
-  var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
-  if power>0.0 and r2<64.0:
-   var w:float=exp(-r2/(2.0*2.1*2.1))
-   exposure[i]=w;weight_sum+=w
+ arc_exposed.clear()
+ if power>0.0:
+  for col in surface:
+   var top:int=surface[col]
+   var c:Vector3i=coord(top)
+   var q:Vector3=(Vector3(c)+Vector3.ONE*.5)*DX
+   var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
+   if r2>=64.0:continue
+   var beam:float=exp(-r2/(2.0*2.1*2.1))
+   # Fractional coverage allows the beam to reach lower exposed metal
+   # through partially occupied bevel cells. This is a vertical beam
+   # approximation, not a resolved plasma ray trace.
+   var transmission:float=1.0
+   for y in range(c.y,-1,-1):
+    var i:int=c.x+NX*(y+NY*c.z)
+    if not bins.has(i):continue
+    var coverage:float=fraction(i)
+    var intercepted:float=transmission*coverage
+    if intercepted>1e-6:
+     var w:float=beam*intercepted
+     exposure[i]=w;weight_sum+=w;arc_exposed[i]=intercepted
+    transmission*=1.0-coverage
+    if transmission<1e-6:break
  var input:float=power*dt if weight_sum>0.0 else 0.0
  supplied_j+=input
  # Exact sparse conduction: ambient/ambient faces have zero flux.
@@ -300,7 +317,7 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
  for i in near_hot:
   var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
   var col:int=coord(i).x+NX*coord(i).z
-  if int(surface.get(col,-1))!=i:continue
+  if not arc_exposed.has(i) and int(surface.get(col,-1))!=i:continue
   var j:int=bins[i][0]
   if phase(h[j])<.15:continue
   var dist:float=Vector2(q.x-arc_x+.9,q.z-arc_z).length_squared()
