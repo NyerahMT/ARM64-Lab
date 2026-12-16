@@ -424,6 +424,30 @@ func check_game_fluid():
  for i in range(60):v.advance(true,false,true,1.0/60.0)
  if not v.healthy or v.total!=cold_initial or v.liquid_columns!=0 or v.feed_rejected<=0.0:
   push_error("GAME FLUID DEVICE FAIL: cold thermal feed");get_tree().quit(1);return
+ # Manufactured flat surface: uniform pressure and tension produce
+ # no transfer; an imposed tension gradient moves liquid toward the
+ # higher-tension face. Capillary and arc load depress raised/loaded
+ # material, with equal and opposite volume exchange.
+ puddle.reset_state()
+ var ca:int=20+v.TW*16
+ var cb:int=ca+1
+ v.phase[ca]=1.0;v.phase[cb]=1.0
+ var q0:float=v.thermal_face(ca,cb,0.0,1.0/60.0)
+ v.surface_gamma[ca]=1.4;v.surface_gamma[cb]=1.6
+ var q1:float=v.thermal_face(ca,cb,0.0,1.0/60.0)
+ var pair_mass:float=v.column_height[ca]+v.column_height[cb]
+ if absf(q0)>.000001 or q1<=0.0 or absf(pair_mass-6.0)>.00001 or v.gamma_at_temperature(1600.0)>=v.gamma_at_temperature(1450.0):
+  push_error("GAME FLUID DEVICE FAIL: GTAW surface-tension momentum");get_tree().quit(1);return
+ v.column_height[ca]=3.0;v.column_height[cb]=3.0
+ v.surface_gamma[ca]=1.5;v.surface_gamma[cb]=1.5
+ v.arc_pressure[ca]=100.0
+ var q2:float=v.thermal_face(ca,cb,0.0,1.0/60.0)
+ v.arc_pressure[ca]=0.0
+ v.column_height[ca]=3.1;v.column_height[cb]=3.0
+ var q3:float=v.thermal_face(ca,cb,0.0,1.0/60.0)
+ if q2<=0.0 or q3<=0.0 or absf(v.column_height[ca]+v.column_height[cb]-6.1)>.00001:
+  push_error("GAME FLUID DEVICE FAIL: GTAW arc and capillary pressure");get_tree().quit(1);return
+ print("GTAW MOMENTUM PASS | Marangoni ",q1," | arc pressure ",q2," | capillary ",q3," | conservative exchange")
  puddle.reset_state();v.amps=120.0;v.volts=10.0
  var max_liquid:int=0
  var max_temp:float=20.0
