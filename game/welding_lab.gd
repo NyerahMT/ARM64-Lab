@@ -282,7 +282,7 @@ func check_game_fluid():
  print("GAME RELIEF RUNTIME PASS | two passes | covered samples ",before," -> ",backend.game.surface.coverage())
  backend.free()
  var puddle=preload("res://weld_stationary_game.gd").new()
- add_child(puddle);puddle.set_process(false)
+ add_child(puddle);puddle.set_process(false);puddle.async_enabled=false
  if not puddle.volume_mode or not puddle.volume.healthy or puddle.volume.total_triangles<=0 or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: stationary volume initialization");get_tree().quit(1);return
  var initial:PackedFloat32Array=puddle.volume.fill.duplicate()
@@ -345,6 +345,37 @@ func check_game_fluid():
   push_error("GAME FLUID DEVICE FAIL: traveling volume continuity");get_tree().quit(1);return
  print("STATIONARY TRAVEL PASS | covered columns ",covered," | mass ",puddle.volume.total," | mesh ms ",chunk_ms)
  print("CHUNK MESH PASS | partial rebuilds ",partial,"/",sample_count," | mean scanned cubes ",float(sample_work)/sample_count," | full cubes ",(puddle.volume.W-1)*(puddle.volume.H-1)*(puddle.volume.D-1)," | exact triangle signatures match")
+ # Exercise the actual async tick path, including a change while a
+ # snapshot is in flight and reset while a worker is outstanding.
+ puddle.reset_state()
+ puddle.async_enabled=true
+ puddle.arc_on=true
+ puddle.tick()
+ if not puddle.mesh_thread.is_started():
+  push_error("GAME FLUID DEVICE FAIL: worker not started");get_tree().quit(1);return
+ var old_mesh:Mesh=puddle.chunk_nodes[0].mesh
+ var before_jobs:int=puddle.mesh_jobs
+ for i in range(8):puddle.tick()
+ if not puddle.volume.has_dirty() or puddle.request_mesh() or puddle.chunk_nodes[0].mesh!=old_mesh:
+  push_error("GAME FLUID DEVICE FAIL: worker backpressure or snapshot isolation");get_tree().quit(1);return
+ var deadline:int=Time.get_ticks_msec()+5000
+ while not puddle.collect_mesh():
+  if Time.get_ticks_msec()>deadline:
+   push_error("GAME FLUID DEVICE FAIL: worker timeout");get_tree().quit(1);return
+  await get_tree().process_frame
+ if puddle.mesh_jobs!=before_jobs+1 or puddle.mesh_applied_tick>=puddle.volume.ticks or not puddle.volume.has_dirty() or not puddle.request_mesh():
+  push_error("GAME FLUID DEVICE FAIL: pending dirty state lost");get_tree().quit(1);return
+ if not puddle.collect_mesh(true) or puddle.mesh_applied_tick!=puddle.volume.ticks or not check_chunk_mesh(puddle):
+  push_error("GAME FLUID DEVICE FAIL: worker geometry equivalence");get_tree().quit(1);return
+ print("ASYNC MESH PASS | worker jobs ",puddle.mesh_jobs," | submit ms ",puddle.mesh_submit_ms," | upload ms ",puddle.mesh_upload_ms," | exact geometry")
+ puddle.volume.advance(true,false,true)
+ if not puddle.request_mesh():
+  push_error("GAME FLUID DEVICE FAIL: reset fixture worker");get_tree().quit(1);return
+ puddle.reset_state()
+ if puddle.mesh_thread.is_started() or puddle.volume.fill!=initial or not check_chunk_mesh(puddle):
+  push_error("GAME FLUID DEVICE FAIL: stale worker result after reset");get_tree().quit(1);return
+ print("ASYNC RESET PASS")
+ puddle.async_enabled=false
  puddle.toggle_travel()
  puddle.switch_mode()
  if not puddle.fluid.healthy or puddle.volume_mesh.visible or not puddle.reference_mesh.visible:
