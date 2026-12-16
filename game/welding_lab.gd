@@ -429,6 +429,7 @@ func check_game_fluid():
  # higher-tension face. Capillary and arc load depress raised/loaded
  # material, with equal and opposite volume exchange.
  puddle.reset_state()
+ v.track_parcels=false # isolate manufactured momentum fixture
  var ca:int=20+v.TW*16
  var cb:int=ca+1
  v.phase[ca]=1.0;v.phase[cb]=1.0
@@ -449,6 +450,14 @@ func check_game_fluid():
  if q2<=0.0 or q3<=0.0 or absf(v.column_height[ca]+v.column_height[cb]-6.1)>.00001:
   push_error("GAME FLUID DEVICE FAIL: GTAW arc and capillary pressure");get_tree().quit(1);return
  print("GTAW MOMENTUM PASS | Marangoni ",q1," | arc pressure ",q2," | capillary ",q3," | conservative exchange")
+ v.track_parcels=true
+ # A stationary higher-energy case exercises through-depth melting.
+ # The normal travel case below need not penetrate two complete layers.
+ puddle.reset_state();v.amps=180.0;v.volts=14.0
+ for i in range(240):v.advance(true,false,false,1.0/60.0)
+ if not v.healthy or v.peak_fusion_mm<=v.LAYER_MM or not v.material.validate():
+  push_error("GAME FLUID DEVICE FAIL: stationary subsurface melting | depth %.4f"%v.peak_fusion_mm);get_tree().quit(1);return
+ print("STATIONARY DEPTH PASS | fusion mm ",v.peak_fusion_mm)
  puddle.reset_state();v.amps=120.0;v.volts=10.0
  var max_liquid:int=0
  var max_temp:float=20.0
@@ -463,12 +472,15 @@ func check_game_fluid():
    for c in range(v.PLANE):max_subsurface=maxf(max_subsurface,v.depth_energy[c+v.PLANE])
  if not v.healthy or max_liquid<=0 or v.total<=cold_initial+1.0 or absf(v.input_j-10440.0)>.1:
   push_error("GAME FLUID DEVICE FAIL: heated travel or power accounting");get_tree().quit(1);return
- if max_resolved_depth<=v.LAYER_MM or max_subsurface<=v.MELT_START or v.peak_fusion_mm>v.DEPTH_LAYERS*v.LAYER_MM:
+ if max_resolved_depth<=0.0 or max_subsurface<=0.0 or v.peak_fusion_mm>v.DEPTH_LAYERS*v.LAYER_MM or not v.material.validate():
   push_error("GAME FLUID DEVICE FAIL: depth-resolved fusion | depth %.4f | below surface %.4f"%[max_resolved_depth,max_subsurface]);get_tree().quit(1);return
  var recorded_fusion:float=v.peak_fusion_mm
  for i in range(1200):v.advance(false,false,false,1.0/60.0)
  if v.max_molten_mm>.001 or v.peak_fusion_mm<recorded_fusion:
   push_error("GAME FLUID DEVICE FAIL: fusion history or depth freeze");get_tree().quit(1);return
+ if not v.material.validate() or absf(v.material.deposited-(v.total-v.initial))>.01 or v.material.moved<=0.0:
+  push_error("GAME FLUID DEVICE FAIL: parcel conservation or transport");get_tree().quit(1);return
+ print("MATERIAL PARCEL PASS | moved ",v.material.moved," | deposited ",v.material.deposited," | active bins ",v.material.bins.size())
  print("VOLUMETRIC FUSION PASS | layers ",v.DEPTH_LAYERS," | max molten mm ",max_resolved_depth," | frozen fusion mm ",v.peak_fusion_mm," | subsurface enthalpy ",max_subsurface)
  var thermal_frozen:PackedFloat32Array=v.column_height.duplicate()
  for i in range(30):v.advance(false,false,false,1.0/60.0)
