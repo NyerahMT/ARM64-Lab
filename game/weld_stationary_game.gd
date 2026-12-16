@@ -94,7 +94,7 @@ class SurfaceFluid:
 # This is not MPM, engineering CFD, or a calibrated process model.
 class VolumeFluid:
  extends RefCounted
- const W:int=18
+ const W:int=40
  const H:int=12
  const D:int=18
  const COUNT:int=W*H*D
@@ -103,6 +103,13 @@ class VolumeFluid:
  const CORNERS:Array[Vector3i]=[Vector3i(0,0,0),Vector3i(1,0,0),Vector3i(1,1,0),Vector3i(0,1,0),Vector3i(0,0,1),Vector3i(1,0,1),Vector3i(1,1,1),Vector3i(0,1,1)]
  const EDGES:Array[Vector2i]=[Vector2i(0,1),Vector2i(1,2),Vector2i(2,3),Vector2i(3,0),Vector2i(4,5),Vector2i(5,6),Vector2i(6,7),Vector2i(7,4),Vector2i(0,4),Vector2i(1,5),Vector2i(2,6),Vector2i(3,7)]
  var fill:=PackedFloat32Array()
+ var active_min:int=W
+ var active_max:int=-1
+ var source_x:float=(W-1)*.5
+ var visited:int=0
+ var mixed:=PackedInt32Array()
+ var values:=PackedFloat32Array()
+ var offsets:PackedInt32Array=PackedInt32Array([0,1,1+W,W,W*H,1+W*H,1+W+W*H,W+W*H])
  var mobile:=PackedFloat32Array()
  var ids:=PackedInt32Array()
  var vertices:=PackedVector3Array()
@@ -131,6 +138,7 @@ class VolumeFluid:
     for x in range(1,W-1):
      fill[at(x,y,z)]=1.0;total+=1.0
   initial=total;expected=total;moving=0.0;ticks=0;healthy=true;cost_ms=0.0
+  active_min=W;active_max=-1;source_x=(W-1)*.5;visited=0;values.resize(8)
 
  func transfer(i:int,j:int,bias:float):
   var m:float=minf(mobile[i],mobile[j])
@@ -139,34 +147,47 @@ class VolumeFluid:
   q=clampf(q,-minf(fill[j],1.0-fill[i]),minf(fill[i],1.0-fill[j]))
   fill[i]-=q;fill[j]+=q
 
- func advance(active:bool,pulse:bool):
+ func advance(active:bool,pulse:bool,feed:bool=false):
   if not healthy:return
   var start:int=Time.get_ticks_usec()
-  moving=0.0
+  var lo:int=active_min
+  var hi:int=active_max
+  if active or pulse:
+   lo=mini(lo,maxi(1,floori(source_x)-8))
+   hi=maxi(hi,mini(W-2,ceili(source_x)+8))
+  moving=0.0;visited=0
+  if lo>hi:return
+  var next_lo:int=W
+  var next_hi:int=-1
   for z in range(1,D-1):
+   var dz:float=z-(D-1)*.5
    for y in range(1,H-1):
-    for x in range(1,W-1):
+    var dy:float=(y-3.5)*1.5
+    for x in range(lo,hi+1):
      var i:int=at(x,y,z)
-     var q:=Vector3(x-(W-1)*.5,(y-3.5)*1.5,z-(D-1)*.5)
-     var target:float=exp(-q.length_squared()*.15) if active else 0.0
+     var dx:float=x-source_x
+     var target:float=exp(-(dx*dx+dy*dy+dz*dz)*.15) if active else 0.0
      mobile[i]=lerpf(mobile[i],target,.25 if active else .06)
      if mobile[i]<.001:mobile[i]=0.0
-     moving=maxf(moving,mobile[i])
-     if pulse and y>=4 and y<=6:
-      var add:float=minf(1.0-fill[i],.32*exp(-q.distance_squared_to(Vector3(0,2.0,1))*.7))
+     else:
+      next_lo=mini(next_lo,x);next_hi=maxi(next_hi,x)
+     moving=maxf(moving,mobile[i]);visited+=1
+     if (pulse or feed) and y>=4 and y<=6 and absf(dx)<4.0:
+      var rate:float=.32 if pulse else .085
+      var add:float=minf(1.0-fill[i],rate*exp(-(dx*dx+(dy-2.0)*(dy-2.0)+(dz-1.0)*(dz-1.0))*.7))
       fill[i]+=add;expected+=add
-  # Alternate traversal direction to reduce directional bias. Transfers
-  # conserve occupancy and enforce capacity before each face update.
   for zz in range(1,D-1):
    for yy in range(1,H-1):
-    for xx in range(1,W-1):
-     var x:int=xx if ticks%2==0 else W-1-xx
+    for xx in range(lo,hi+1):
+     var x:int=xx if ticks%2==0 else lo+hi-xx
      var y:int=yy if ticks%2==0 else H-1-yy
      var z:int=zz if ticks%2==0 else D-1-zz
      var i:int=at(x,y,z)
-     if x<W-2:transfer(i,at(x+1,y,z),0.0)
-     if y<H-2:transfer(i,at(x,y+1,z),-.08)
-     if z<D-2:transfer(i,at(x,y,z+1),0.0)
+     if mobile[i]<.001:continue
+     if x<hi:transfer(i,i+1,0.0)
+     if y<H-2:transfer(i,i+W,-.08)
+     if z<D-2:transfer(i,i+W*H,0.0)
+  active_min=next_lo;active_max=next_hi
   total=0.0
   for v in fill:
    if not is_finite(v) or v<-.00001 or v>1.00001:
@@ -190,20 +211,20 @@ class VolumeFluid:
 
  func make_mesh()->ArrayMesh:
   var start:int=Time.get_ticks_usec()
-  ids.fill(-1);vertices.clear();normals.clear();colors.clear();triangles.clear()
+  ids.fill(-1);vertices.clear();normals.clear();colors.clear();triangles.clear();mixed.clear()
   # Surface nets: one averaged edge-crossing vertex per mixed cube.
   for z in range(D-1):
    for y in range(H-1):
     for x in range(W-1):
-     var values:=PackedFloat32Array()
-     var live:float=0.0
+     var base:int=at(x,y,z)
      var mask:int=0
      for k in range(8):
-      var c:Vector3i=CORNERS[k]
-      var i:int=at(x+c.x,y+c.y,z+c.z)
-      values.append(fill[i]);live=maxf(live,mobile[i])
-      if fill[i]>=ISO:mask|=1<<k
+      var v:float=fill[base+offsets[k]]
+      values[k]=v
+      if v>=ISO:mask|=1<<k
      if mask==0 or mask==255:continue
+     var live:float=0.0
+     for offset in offsets:live=maxf(live,mobile[base+offset])
      var sum:=Vector3.ZERO
      var hits:int=0
      for edge in EDGES:
@@ -217,35 +238,24 @@ class VolumeFluid:
      var gz:float=values[4]+values[5]+values[6]+values[7]-values[0]-values[1]-values[2]-values[3]
      var normal:= -Vector3(gx,gy,gz).normalized()
      if normal.length_squared()<.001:normal=Vector3.UP
-     ids[at(x,y,z)]=vertices.size()
+     ids[base]=vertices.size();mixed.append(base)
      vertices.append(pos(Vector3(x,y,z)+sum/float(hits)))
      normals.append(normal);colors.append(Color(live,0.0,0.0,1.0))
-  # Each sign-changing lattice edge connects its four incident cubes.
-  for z in range(1,D-1):
-   for y in range(1,H-1):
-    for x in range(1,W-1):
-     var i:int=at(x,y,z)
-     var inside:bool=fill[i]>=ISO
-     var sign_dir:float=1.0 if inside else -1.0
-     if inside!=(fill[at(x+1,y,z)]>=ISO):
-      emit_quad(ids[i],ids[at(x,y-1,z)],ids[at(x,y-1,z-1)],ids[at(x,y,z-1)],Vector3.RIGHT*sign_dir)
-     if inside!=(fill[at(x,y+1,z)]>=ISO):
-      emit_quad(ids[i],ids[at(x,y,z-1)],ids[at(x-1,y,z-1)],ids[at(x-1,y,z)],Vector3.UP*sign_dir)
-     if inside!=(fill[at(x,y,z+1)]>=ISO):
-      emit_quad(ids[i],ids[at(x-1,y,z)],ids[at(x-1,y-1,z)],ids[at(x,y-1,z)],Vector3.BACK*sign_dir)
-  # Negative outer boundary edges must also close the initial block.
-  for z in range(1,D-1):
-   for y in range(1,H-1):
-    if fill[at(1,y,z)]>=ISO:
-     emit_quad(ids[at(0,y,z)],ids[at(0,y-1,z)],ids[at(0,y-1,z-1)],ids[at(0,y,z-1)],Vector3.LEFT)
-  for z in range(1,D-1):
-   for x in range(1,W-1):
-    if fill[at(x,1,z)]>=ISO:
-     emit_quad(ids[at(x,0,z)],ids[at(x,0,z-1)],ids[at(x-1,0,z-1)],ids[at(x-1,0,z)],Vector3.DOWN)
-  for y in range(1,H-1):
-   for x in range(1,W-1):
-    if fill[at(x,y,1)]>=ISO:
-     emit_quad(ids[at(x,y,0)],ids[at(x-1,y,0)],ids[at(x-1,y-1,0)],ids[at(x,y-1,0)],Vector3.FORWARD)
+  # Every crossing edge has a mixed owner cube. Visit those cubes only.
+  for i in mixed:
+   @warning_ignore("integer_division")
+   var z:int=i/(W*H)
+   @warning_ignore("integer_division")
+   var y:int=(i/W)%H
+   var x:int=i%W
+   var inside:bool=fill[i]>=ISO
+   var sign_dir:float=1.0 if inside else -1.0
+   if y>0 and z>0 and inside!=(fill[i+1]>=ISO):
+    emit_quad(ids[i],ids[i-W],ids[i-W-W*H],ids[i-W*H],Vector3.RIGHT*sign_dir)
+   if x>0 and z>0 and inside!=(fill[i+W]>=ISO):
+    emit_quad(ids[i],ids[i-W*H],ids[i-1-W*H],ids[i-1],Vector3.UP*sign_dir)
+   if x>0 and y>0 and inside!=(fill[i+W*H]>=ISO):
+    emit_quad(ids[i],ids[i-1],ids[i-1-W],ids[i-W],Vector3.BACK*sign_dir)
   var mesh:=ArrayMesh.new()
   if not triangles.is_empty():
    var arrays:Array=[];arrays.resize(Mesh.ARRAY_MAX)
@@ -261,6 +271,13 @@ signal exit_requested
 var fluid:SurfaceFluid
 var volume:VolumeFluid
 var volume_mode:bool=true
+var travel_mode:bool=false
+var travel_speed:float=2.0
+var feed_on:bool=true
+var travel_button:Button
+var speed_button:Button
+var marker:MeshInstance3D
+var next_mesh_tick:int=0
 var volume_mesh:MeshInstance3D
 var reference_mesh:MeshInstance3D
 var reference_body:MeshInstance3D
@@ -284,7 +301,7 @@ var elapsed:float=0.0
 var frames:int=0
 var yaw:float=.25
 var pitch:float=.85
-var distance:float=1.9
+var distance:float=3.6
 const SURFACE:String="""shader_type spatial;
 render_mode cull_disabled;
 uniform sampler2D field : filter_linear, repeat_disable;
@@ -324,7 +341,7 @@ func _ready():
  var background=ColorRect.new();background.color=Color("#20252b");add_child(background);background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);background.mouse_filter=Control.MOUSE_FILTER_IGNORE
  var layout=VBoxContainer.new();add_child(layout);layout.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
  var header=HBoxContainer.new();layout.add_child(header)
- var title=Label.new();title.text="SELF MADE / STATIONARY PUDDLE";title.size_flags_horizontal=Control.SIZE_EXPAND_FILL;header.add_child(title)
+ var title=Label.new();title.text="SELF MADE / VOLUME TRAVEL LAB";title.size_flags_horizontal=Control.SIZE_EXPAND_FILL;header.add_child(title)
  button(header,"BACK",func():arc_on=false;exit_requested.emit())
  view=SubViewportContainer.new();view.stretch=true;view.size_flags_vertical=Control.SIZE_EXPAND_FILL;layout.add_child(view);view.gui_input.connect(orbit_input)
  var vp=SubViewport.new();vp.own_world_3d=true;vp.render_target_update_mode=SubViewport.UPDATE_ALWAYS;view.add_child(vp)
@@ -365,11 +382,17 @@ void fragment(){
 """
  volume_mat.shader=volume_shader;volume_mesh.material_override=volume_mat
  volume_mesh.mesh=volume.make_mesh()
+ marker=MeshInstance3D.new()
+ var marker_shape:=SphereMesh.new();marker_shape.radius=.025;marker_shape.height=.05;marker.mesh=marker_shape
+ var marker_mat:=StandardMaterial3D.new();marker_mat.shading_mode=BaseMaterial3D.SHADING_MODE_UNSHADED;marker_mat.albedo_color=Color("#f8ba59");marker.material_override=marker_mat
+ scene.add_child(marker);marker.visible=false
  reference_body.visible=false;reference_mesh.visible=false
  var controls=HBoxContainer.new();layout.add_child(controls)
  mode_button=button(controls,"VOLUME",func():switch_mode())
  arc_button=button(controls,"ARC OFF",func():arc_on=not arc_on)
- base_button=button(controls,"FINISH A",func():style=1-style)
+ travel_button=button(controls,"TRAVEL OFF",func():toggle_travel())
+ speed_button=button(controls,"SPEED 2",func():travel_speed=1.0 if travel_speed>=4.0 else travel_speed*2.0)
+ base_button=button(controls,"FEED ON",func():toggle_feed())
  filler_button=button(controls,"FILLER",func():pending_pulse=true)
  matte_button=button(controls,"MATTE OFF",func():matte=not matte)
  button(controls,"RESET",func():reset_state())
@@ -381,16 +404,31 @@ func switch_mode():
  volume_mode=not volume_mode
  volume_mesh.visible=volume_mode
  reference_body.visible=not volume_mode;reference_mesh.visible=not volume_mode
+func toggle_feed():
+ if volume_mode:feed_on=not feed_on
+ else:style=1-style
+func toggle_travel():
+ if not volume_mode:return
+ arc_on=false;travel_mode=not travel_mode
+ if travel_mode:volume.source_x=5.0
+ else:volume.source_x=(VolumeFluid.W-1)*.5
 func reset_state():
- arc_on=false;pending_pulse=false;clock=0.0
+ arc_on=false;pending_pulse=false;clock=0.0;next_mesh_tick=0
  if volume_mode:
-  volume.reset_state();volume_mesh.mesh=volume.make_mesh()
+  volume.reset_state()
+  if travel_mode:volume.source_x=5.0
+  volume_mesh.mesh=volume.make_mesh()
  else:fluid.reset_state()
 func tick():
  if volume_mode:
-  volume.advance(arc_on,pending_pulse)
-  if volume.healthy and (volume.ticks%3==0 or volume.moving<=.001 or pending_pulse):
+  var was_moving:bool=volume.moving>.001
+  volume.advance(arc_on,pending_pulse,arc_on and travel_mode and feed_on)
+  if travel_mode and arc_on:
+   volume.source_x=minf(VolumeFluid.W-6,volume.source_x+travel_speed/20.0)
+   if volume.source_x>=VolumeFluid.W-6:arc_on=false
+  if volume.healthy and (volume.ticks>=next_mesh_tick or (was_moving and volume.moving<=.001) or pending_pulse):
    volume_mesh.mesh=volume.make_mesh()
+   next_mesh_tick=volume.ticks+4
  else:fluid.advance(arc_on,pending_pulse)
  pending_pulse=false
 func update_camera():
@@ -417,12 +455,17 @@ func refresh():
  var ok:bool=volume.healthy if volume_mode else fluid.healthy
  arc_button.text="ARC ON" if arc_on else "ARC OFF"
  arc_button.disabled=not ok
- base_button.text="FINISH A" if style==0 else "FINISH B"
- base_button.disabled=volume_mode
+ travel_button.text="TRAVEL ON" if travel_mode else "TRAVEL OFF"
+ travel_button.disabled=not volume_mode
+ speed_button.text="SPD %.0f"%travel_speed
+ speed_button.disabled=not volume_mode or not travel_mode
+ base_button.text=("FEED ON" if feed_on else "FEED OFF") if volume_mode else ("FINISH A" if style==0 else "FINISH B")
+ marker.visible=volume_mode and travel_mode
+ marker.position=volume.pos(Vector3(volume.source_x,7.0,(VolumeFluid.D-1)*.5))
  filler_button.disabled=not arc_on or not ok
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
  if volume_mode:
-  status.text=("%.1f FPS | volume %.2f ms | mesh %.2f ms | tris %d | mass error %.5f | added %.3f"%[fps,volume.cost_ms,volume.mesh_ms,volume.triangles.size()/3,absf(volume.total-volume.expected),volume.expected-volume.initial]) if ok else "Volume conservation check failed"
+  status.text=("%.1f FPS | volume %.2f ms | mesh %.2f ms | cells %d | X %.1f | err %.5f | add %.2f"%[fps,volume.cost_ms,volume.mesh_ms,volume.visited,volume.source_x,absf(volume.total-volume.expected),volume.expected-volume.initial]) if ok else "Volume conservation check failed"
   return
  status.text=("%.1f FPS | surface %.2f ms | steps %d | volume error %.5f | added %.3f"%[fps,fluid.cost_ms,fluid.ticks,absf(fluid.total-fluid.expected),fluid.expected-SurfaceFluid.REST*SurfaceFluid.N*SurfaceFluid.N]) if fluid.healthy else "Surface conservation check failed"
 func _process(dt:float):
