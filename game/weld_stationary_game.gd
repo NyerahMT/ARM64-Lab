@@ -918,8 +918,14 @@ class ParticleSection:
  var cache_x:float=-INF
  var cache_heat:bool=false
  var last_slice_ms:int=-1000
+ var slice_task:int=-1
+ var slice_result:Dictionary={}
  const SAMPLE:int=8
- func rebuild_slice():
+ # Snapshot passed explicitly; the worker never reads mutable UI state.
+ func rebuild_slice(snapshot,plane:float,heat_view:bool):
+  var model=snapshot
+  var x_mm:float=plane
+  var heat:bool=heat_view
   # Evaluate the same trilinear material kernel as the 3D density mesh
   # on a finer transverse raster. This is inspection interpolation,
   # not eightfold physical resolution.
@@ -958,36 +964,50 @@ class ParticleSection:
    var y:float=(float(image.get_height()-iy)-.5)/SAMPLE-.5
    for ix in range(image.get_width()):
     var z:float=(ix+.5)/SAMPLE-.5
-    var d:float=sample_field(f,z,y)
+    var d:float=sample_field(f,z,y,model.NZ,model.NY)
     if d<.42:continue
-    var fraction:float=clampf(sample_field(rod,z,y)/maxf(d,.0001),0.0,1.0)
-    var support:float=clampf(sample_field(strip,z,y)/maxf(d,.0001),0.0,1.0)
-    var was_molten:float=clampf(sample_field(fused,z,y)/maxf(d,.0001),0.0,1.0)
+    var fraction:float=clampf(sample_field(rod,z,y,model.NZ,model.NY)/maxf(d,.0001),0.0,1.0)
+    var support:float=clampf(sample_field(strip,z,y,model.NZ,model.NY)/maxf(d,.0001),0.0,1.0)
+    var was_molten:float=clampf(sample_field(fused,z,y,model.NZ,model.NY)/maxf(d,.0001),0.0,1.0)
     var color:Color=Color("#8798a6").lerp(Color("#526779"),support).lerp(Color("#e1bc7e"),fraction)
     if heat:
-     var temp:float=sample_field(thermal,z,y)/maxf(d,.0001)
+     var temp:float=sample_field(thermal,z,y,model.NZ,model.NY)/maxf(d,.0001)
      color=Color("#344454").lerp(Color("#ffdc9a"),clampf((temp-20.0)/1430.0,0.0,1.0))
     if was_molten>.4 and was_molten<.6:color=Color("#65d6d5")
     color.a=smoothstep(.42,.58,d)
     image.set_pixel(ix,iy,color)
-  slice_texture=ImageTexture.create_from_image(image)
-  cache_model=model;cache_x=x_mm;cache_heat=heat;last_slice_ms=Time.get_ticks_msec()
- func sample_field(field:PackedFloat32Array,z:float,y:float)->float:
+  slice_result={"image":image,"model":snapshot,"x":plane,"heat":heat_view}
+ func sample_field(field:PackedFloat32Array,z:float,y:float,nz:int,ny:int)->float:
   var iz:int=floori(z);var iy:int=floori(y)
   var value:float=0.0
   for yy in range(2):
    for zz in range(2):
     var a:int=iz+zz;var b:int=iy+yy
-    if a<0 or a>=model.NZ or b<0 or b>=model.NY:continue
-    value+=field[a+model.NZ*b]*(1.0-absf(z-a))*(1.0-absf(y-b))
+    if a<0 or a>=nz or b<0 or b>=ny:continue
+    value+=field[a+nz*b]*(1.0-absf(z-a))*(1.0-absf(y-b))
   return value
+ func _process(_dt:float):
+  if slice_task>=0 and WorkerThreadPool.is_task_completed(slice_task):
+   var error:int=WorkerThreadPool.wait_for_task_completion(slice_task)
+   slice_task=-1
+   if error==OK and not slice_result.is_empty():
+    if is_visible_in_tree() and slice_result["x"]==x_mm and slice_result["heat"]==heat:
+     slice_texture=ImageTexture.create_from_image(slice_result["image"])
+     cache_model=slice_result["model"];cache_x=x_mm;cache_heat=heat
+    slice_result={};queue_redraw()
+  if not is_visible_in_tree() or model==null or model.p.is_empty() or slice_task>=0:return
+  if cache_x!=x_mm or cache_heat!=heat or slice_texture==null or (cache_model!=model and Time.get_ticks_msec()-last_slice_ms>=200):
+   last_slice_ms=Time.get_ticks_msec()
+   slice_task=WorkerThreadPool.add_task(rebuild_slice.bind(model,x_mm,heat),false,"Weld section reconstruction")
+ func _exit_tree():
+  if slice_task>=0:
+   WorkerThreadPool.wait_for_task_completion(slice_task)
+   slice_task=-1
  func _draw():
   if model==null:return
   draw_rect(Rect2(Vector2.ZERO,size),Color("#171c22"))
   if model.p.is_empty():return
-  # Limit live refresh cost, but changing the inspection plane or
-  # display channel immediately redraws the selected slice.
-  if cache_x!=x_mm or cache_heat!=heat or slice_texture==null or (cache_model!=model and Time.get_ticks_msec()-last_slice_ms>=150):rebuild_slice()
+  if slice_texture==null:return
   var sx:float=(size.x-32.0)/(model.NZ*model.DX)
   var sy:float=(size.y-36.0)/(model.NY*model.DX)
   var scale:float=minf(sx,sy)
