@@ -54,6 +54,7 @@ var error:String=""
 var cells:int=0
 var last_ms:float=0.0
 var dispatches:int=0
+var owner_thread:int=0
 
 func uniform(binding:int,buffer:RID)->RDUniform:
  var u:=RDUniform.new()
@@ -64,6 +65,7 @@ func uniform(binding:int,buffer:RID)->RDUniform:
 func initialize(n:int)->bool:
  if ready:return cells==n
  cells=n
+ owner_thread=OS.get_thread_caller_id()
  if RenderingServer.get_rendering_device()==null:
   error="RenderingDevice unavailable";return false
  rd=RenderingServer.create_local_rendering_device()
@@ -81,8 +83,10 @@ func initialize(n:int)->bool:
  pipeline=rd.compute_pipeline_create(shader)
  if not pipeline.is_valid():
   error="Pipeline creation failed";close();return false
- for i in range(2):buffers.append(rd.storage_buffer_create(n*16))
- source_buffer=rd.storage_buffer_create(n*4)
+ var zeros:=PackedByteArray();zeros.resize(n*16)
+ var source_zeros:=PackedByteArray();source_zeros.resize(n*4)
+ for i in range(2):buffers.append(rd.storage_buffer_create(n*16,zeros))
+ source_buffer=rd.storage_buffer_create(n*4,source_zeros)
  if not buffers[0].is_valid() or not buffers[1].is_valid() or not source_buffer.is_valid():
   error="Thermal buffer allocation failed";close();return false
  for i in range(2):
@@ -93,15 +97,25 @@ func initialize(n:int)->bool:
  ready=true;return true
 
 func solve(input:PackedFloat32Array,source:PackedFloat32Array,nx:int,ny:int,nz:int,dt:float,dx:float,cv:float,power:float,cap:float,hs:float,hl:float,k:float,steps:int)->PackedFloat32Array:
- if not ready or input.size()!=cells*4 or source.size()!=cells or steps<1:return PackedFloat32Array()
+ error=""
+ if OS.get_thread_caller_id()!=owner_thread:
+  error="GPU thread ownership mismatch";return PackedFloat32Array()
+ if not ready or input.size()!=cells*4 or source.size()!=cells or steps<1:
+  error="GPU input size or device readiness";return PackedFloat32Array()
  var started:int=Time.get_ticks_usec()
  var data:PackedByteArray=input.to_byte_array()
  var weights:PackedByteArray=source.to_byte_array()
- if rd.buffer_update(buffers[0],0,data.size(),data)!=OK:return PackedFloat32Array()
- if rd.buffer_update(source_buffer,0,weights.size(),weights)!=OK:return PackedFloat32Array()
+ var upload_error:int=rd.buffer_update(buffers[0],0,data.size(),data)
+ if upload_error!=OK:
+  error="GPU state upload: %s (%d)"%[error_string(upload_error),upload_error];return PackedFloat32Array()
+ upload_error=rd.buffer_update(source_buffer,0,weights.size(),weights)
+ if upload_error!=OK:
+  error="GPU source upload: %s (%d)"%[error_string(upload_error),upload_error];return PackedFloat32Array()
  var constants:PackedByteArray=PackedInt32Array([nx,ny,nz,cells]).to_byte_array()
  constants.append_array(PackedFloat32Array([dt,dx,cv,power,cap,hs,hl,k]).to_byte_array())
  var list:int=rd.compute_list_begin()
+ if list<0:
+  error="GPU compute list creation failed";return PackedFloat32Array()
  rd.compute_list_bind_compute_pipeline(list,pipeline)
  rd.compute_list_set_push_constant(list,constants,constants.size())
  for i in range(steps):
@@ -109,7 +123,11 @@ func solve(input:PackedFloat32Array,source:PackedFloat32Array,nx:int,ny:int,nz:i
   rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1)
   if i+1<steps:rd.compute_list_add_barrier(list)
  rd.compute_list_end();rd.submit();rd.sync()
- var out:PackedFloat32Array=rd.buffer_get_data(buffers[steps%2]).to_float32_array()
+ var bytes:PackedByteArray=rd.buffer_get_data(buffers[steps%2],0,cells*16)
+ if bytes.size()!=cells*16:
+  error="GPU readback %d/%d bytes on %s"%[bytes.size(),cells*16,RenderingServer.get_current_rendering_driver_name()]
+  return PackedFloat32Array()
+ var out:PackedFloat32Array=bytes.to_float32_array()
  last_ms=(Time.get_ticks_usec()-started)*.001
  dispatches+=steps
  return out
