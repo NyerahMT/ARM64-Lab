@@ -440,6 +440,26 @@ func check_game_fluid():
  if not v.healthy or v.liquid_columns!=0 or v.fill!=thermal_frozen or absf(v.total-v.expected)>.01 or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: thermal freeze or mesh equivalence");get_tree().quit(1);return
  print("THERMAL WELD PASS | peak C ",max_temp," | liquid columns ",max_liquid," | added cells ",v.total-cold_initial," | rejected ",v.feed_rejected," | energy error ",absf(v.thermal_total-(v.input_j-v.loss_j)))
+ # Test a small height change spanning a chunk boundary. Surface indices
+ # must remain identical and the actual vertex must follow the material.
+ var before_arrays:Array=v.mesh_arrays()
+ var before_vertices:PackedVector3Array=before_arrays[Mesh.ARRAY_VERTEX]
+ var before_indices:PackedInt32Array=before_arrays[Mesh.ARRAY_INDEX]
+ var sample:int=18+v.W*8
+ var vertex_index:int=16*((v.W-1)*2+1)+36
+ v.column_height[sample]+=.05
+ v.write_column(sample)
+ var after_arrays:Array=v.mesh_arrays()
+ var after_vertices:PackedVector3Array=after_arrays[Mesh.ARRAY_VERTEX]
+ var after_indices:PackedInt32Array=after_arrays[Mesh.ARRAY_INDEX]
+ var displacement:float=after_vertices[vertex_index].y-before_vertices[vertex_index].y
+ if after_indices!=before_indices or after_vertices.size()!=before_vertices.size() or absf(displacement-.05*v.CELL)>.00001:
+  push_error("GAME FLUID DEVICE FAIL: subcell surface continuity");get_tree().quit(1);return
+ # Submit the dirty boundary samples to the worker and compare all
+ # published triangle signatures against the complete continuous mesh.
+ if not puddle.request_mesh() or not puddle.collect_mesh(true) or not check_chunk_mesh(puddle):
+  push_error("GAME FLUID DEVICE FAIL: continuous surface worker seams");get_tree().quit(1);return
+ print("SUBCELL SURFACE PASS | fixed indices ",after_indices.size()," | height displacement ",displacement," | worker and chunk geometry match")
  v.thermal_mode=false;puddle.reset_state()
  puddle.toggle_travel()
  puddle.switch_mode()
