@@ -1,5 +1,6 @@
 extends Control
 const MaterialParcels=preload("res://weld_material_parcels.gd")
+const ParticleCFD=preload("res://weld_particle_cfd.gd")
 # Device checkpoint: stationary volume and height comparison modes.
 # Conservative free-surface game fluid. All quantities are game units.
 # Height is the actual visible surface, not passive dye. This is not a
@@ -890,7 +891,39 @@ class SectionView:
   var font:Font=ThemeDB.fallback_font
   draw_string(font,Vector2(left,size.y-7.0),"Base / filler | cyan: historical fusion" if not thermal_view else "Thermal field | cyan: historical fusion",HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#dce6ef"))
 
+class ParticleSection:
+ extends Control
+ var model
+ var x_mm:float=4.5
+ var heat:bool=false
+ func _draw():
+  if model==null:return
+  draw_rect(Rect2(Vector2.ZERO,size),Color("#171c22"))
+  var sx:float=(size.x-32.0)/(model.NZ*model.DX)
+  var sy:float=(size.y-28.0)/(model.NY*model.DX)
+  var scale:float=minf(sx,sy)
+  var offset:=Vector2((size.x-model.NZ*model.DX*scale)*.5,size.y-20.0)
+  for j in range(model.p.size()):
+   var q:Vector3=model.p[j]
+   if absf(q.x-x_mm)>model.DX*.5:continue
+   var center:Vector2=offset+Vector2(q.z,-q.y)*scale
+   var radius:float=pow(model.vol[j],1.0/3.0)*scale*.48
+   var c:Color=Color("#8798a6") if model.filler[j]==0 else Color("#e1bc7e")
+   if heat:c=Color("#344454").lerp(Color("#ffdc9a"),clampf((model.temperature(model.h[j])-20.0)/1430.0,0.0,1.0))
+   draw_circle(center,maxf(radius,.5),c)
+   if model.ever_molten[j]!=0:draw_arc(center,maxf(radius,.5),0.0,TAU,12,Color("#65d6d5"),.8)
+  draw_string(ThemeDB.fallback_font,Vector2(12,size.y-5),"Material points | cyan: melted previously | section %.1f mm"%x_mm,HORIZONTAL_ALIGNMENT_LEFT,-1,12,Color("#dce6ef"))
+
 signal exit_requested
+var particle_mode:bool=false
+var particle_model=ParticleCFD.new()
+var particle_mesh:MeshInstance3D
+var particle_button:Button
+var particle_mesh_clock:float=0.0
+var particle_last_mesh_ms:float=0.0
+var particle_inspector:ParticleSection
+var particle_section_slider:HSlider
+var particle_panel:VBoxContainer
 var section_panel:VBoxContainer
 var section_view:SectionView
 var section_slider:HSlider
@@ -1044,6 +1077,10 @@ func _ready():
  volume=VolumeFluid.new();volume.thermal_mode=true;volume.reset_state()
  if garage!=null:volume.source_x=5.0
  volume_mesh=MeshInstance3D.new();scene.add_child(volume_mesh)
+ particle_mesh=MeshInstance3D.new();scene.add_child(particle_mesh);particle_mesh.hide()
+ var particle_mat:=StandardMaterial3D.new()
+ particle_mat.vertex_color_use_as_albedo=true;particle_mat.metallic=.85;particle_mat.roughness=.36
+ particle_mesh.material_override=particle_mat
  volume_mat=ShaderMaterial.new()
  var volume_shader:=Shader.new()
  volume_shader.code="""shader_type spatial;
@@ -1123,6 +1160,16 @@ void fragment(){
   mode_button.hide();physics_button.hide()
   gap_button=button(settings,"GAP 2.0 mm",func():garage_gap_mm=1.0 if garage_gap_mm>=3.0 else garage_gap_mm+.5)
  button(settings,"SECTION",func():toggle_section())
+ particle_button=button(settings,"3D V",func():toggle_particles())
+ particle_panel=VBoxContainer.new();layout.add_child(particle_panel)
+ var particle_controls:=HBoxContainer.new();particle_panel.add_child(particle_controls)
+ var particle_label:=Label.new();particle_label.text="3D SECTION";particle_controls.add_child(particle_label)
+ particle_section_slider=HSlider.new();particle_section_slider.min_value=ParticleCFD.DX;particle_section_slider.max_value=(ParticleCFD.NX-1)*ParticleCFD.DX;particle_section_slider.step=ParticleCFD.DX*.5;particle_section_slider.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+ particle_controls.add_child(particle_section_slider)
+ button(particle_controls,"MATERIAL / HEAT",func():particle_inspector.heat=not particle_inspector.heat;particle_inspector.queue_redraw())
+ particle_inspector=ParticleSection.new();particle_inspector.model=particle_model;particle_inspector.custom_minimum_size.y=150;particle_panel.add_child(particle_inspector)
+ particle_section_slider.value_changed.connect(func(value:float):particle_inspector.x_mm=value;particle_inspector.queue_redraw())
+ particle_panel.hide()
  section_panel=VBoxContainer.new();layout.add_child(section_panel)
  var section_controls:=HBoxContainer.new();section_panel.add_child(section_controls)
  section_label=Label.new();section_controls.add_child(section_label)
@@ -1134,7 +1181,37 @@ void fragment(){
  section_panel.hide()
  status=Label.new();layout.add_child(status);refresh()
 
+func rebuild_particle_mesh():
+ var start:int=Time.get_ticks_usec()
+ var data:Array=particle_model.mesh_arrays()
+ var result:=ArrayMesh.new()
+ if not data.is_empty():result.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,data)
+ particle_mesh.mesh=result
+ particle_last_mesh_ms=(Time.get_ticks_usec()-start)*.001
+ rate_meshes+=1
+
+func toggle_particles():
+ if not volume_mode or not volume.thermal_mode:return
+ arc_on=false;pending_pulse=false;clock=0.0
+ collect_mesh(true,true)
+ particle_mode=not particle_mode
+ volume_mesh.visible=not particle_mode
+ particle_mesh.visible=particle_mode
+ section_panel.hide();particle_panel.hide()
+ if particle_mode:
+  particle_model.reset(true);particle_mesh_clock=0.0;rebuild_particle_mesh()
+ else:
+  rebuild_chunks(true)
+ refresh()
+
 func toggle_section():
+ if particle_mode:
+  particle_panel.visible=not particle_panel.visible
+  if particle_panel.visible:
+   particle_section_slider.value=particle_model.arc_x
+   particle_inspector.x_mm=particle_section_slider.value
+   particle_inspector.queue_redraw()
+  return
  if not volume_mode or not volume.thermal_mode:return
  section_panel.visible=not section_panel.visible
  if section_panel.visible:
@@ -1215,10 +1292,15 @@ func toggle_feed():
 func toggle_travel():
  if not volume_mode:return
  arc_on=false;travel_mode=not travel_mode
+ if particle_mode:
+  particle_model.arc_x=4.5 if travel_mode else ParticleCFD.NX*ParticleCFD.DX*.5
+  return
  if travel_mode:volume.source_x=5.0
  else:volume.source_x=(VolumeFluid.W-1)*.5
 func reset_state():
  arc_on=false;pending_pulse=false;clock=0.0;next_mesh_tick=0;dropped_time=0.0;rate_steps=0;rate_meshes=0
+ if particle_mode:
+  particle_model.reset(true);particle_mesh_clock=0.0;rebuild_particle_mesh();return
  if volume_mode:
   collect_mesh(true,true)
   volume.reset_state();mesh_applied_tick=0;mesh_job_tick=0
@@ -1227,6 +1309,18 @@ func reset_state():
   rebuild_chunks(true)
  else:fluid.reset_state()
 func tick(dt:float=.05):
+ if particle_mode:
+  var before_drop:float=particle_model.dropped_time
+  particle_model.advance(dt,volume.amps if arc_on else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and travel_mode else 0.0,volume.rod_in*25.4,pending_pulse and arc_on)
+  var elapsed_sim:float=maxf(0.0,dt-(particle_model.dropped_time-before_drop))
+  if travel_mode and arc_on:
+   particle_model.arc_x=minf((ParticleCFD.NX-3)*ParticleCFD.DX,particle_model.arc_x+travel_speed*VolumeFluid.MM_PER_CELL*elapsed_sim)
+   if particle_model.arc_x>=(ParticleCFD.NX-3)*ParticleCFD.DX:arc_on=false
+  rate_steps+=1;particle_mesh_clock+=elapsed_sim
+  if particle_mesh_clock>=.10 or pending_pulse:
+   particle_mesh_clock=0.0;rebuild_particle_mesh()
+  pending_pulse=false
+  return
  if volume_mode:
   var was_moving:bool=volume.moving>.001
   var before_tick:int=volume.ticks
@@ -1274,13 +1368,16 @@ func update_garage_pose():
  var h:float=volume.column_sample(volume.column_height,volume.source_x,z)
  var x:float=(volume.source_x-(VolumeFluid.W-1)*.5)*VolumeFluid.MM_PER_CELL*.001
  var y:float=(h-3.0)*VolumeFluid.MM_PER_CELL*.001
+ if particle_mode:
+  x=(particle_model.arc_x-ParticleCFD.NX*ParticleCFD.DX*.5)*.001
+  y=(particle_model.height_at(particle_model.arc_x,particle_model.arc_z)-particle_model.plate_top)*.001
  var gap:float=garage_gap_mm*.001
  var tip_y:float=garage.ELECTRODE_TIP
  var p:Vector3=garage_scene.position+Vector3(x,y+gap-tip_y,0.0)
  garage.torch.position=p
  var foot:=Vector3(0.0,tip_y-gap,0.0)
  var tip:=Vector3(0.0,tip_y,0.0)
- garage.arc.visible=arc_on and volume.healthy
+ garage.arc.visible=arc_on and (particle_model.healthy if particle_mode else volume.healthy)
  garage.arc_light.visible=garage.arc.visible
  garage.arc_shell.position=(foot+tip)*.5
  var strength:float=clampf(volume.amps/160.0,.025,1.65)
@@ -1288,11 +1385,14 @@ func update_garage_pose():
  garage.arc_shell.scale=Vector3(width,gap,width)
  garage.arc_light.position=(foot+tip)*.5
  garage.arc_light.light_energy=.018*strength
- garage.plasma_mat.set_shader_parameter("phase_time",float(volume.ticks)*SIM_DT)
+ garage.plasma_mat.set_shader_parameter("phase_time",float(particle_model.ticks if particle_mode else volume.ticks)*SIM_DT)
  garage.plasma_mat.set_shader_parameter("strength",3.6*strength)
  var feed_x:float=maxf(1.0,volume.source_x-.65)
  var feed_height:float=volume.column_sample(volume.column_height,feed_x,z)
  var rod_end:=Vector3((feed_x-volume.source_x)*VolumeFluid.MM_PER_CELL*.001,foot.y+(feed_height-h)*VolumeFluid.MM_PER_CELL*.001,0.0)
+ if particle_mode:
+  var rod_y:float=(particle_model.height_at(particle_model.arc_x-.9,particle_model.arc_z)-particle_model.plate_top)*.001
+  rod_end=Vector3(-.0009,foot.y+rod_y-y,0.0)
  garage.aim_segment(garage.wire,rod_end,garage.wire_base)
  garage.wire.visible=feed_on
  garage.wire_end.hide();garage.rod_ball.hide();garage.fall_ball.hide()
@@ -1302,8 +1402,8 @@ func update_garage_pose():
 # Publish on the render thread. A compact scalar texture allows the
 # optical front to update independently of the asynchronous mesh.
 func publish_front():
- volume_mat.set_shader_parameter("thermal_front",volume.thermal_mode)
- if not volume.thermal_mode:return
+ volume_mat.set_shader_parameter("thermal_front",volume.thermal_mode and not particle_mode)
+ if not volume.thermal_mode or particle_mode:return
  if front_texture!=null and front_texture_tick==volume.ticks:return
  var img:=Image.create_from_data(VolumeFluid.TW,VolumeFluid.TD,false,Image.FORMAT_RF,volume.front_phi.to_byte_array())
  if front_texture==null:
@@ -1326,14 +1426,17 @@ func refresh():
  surface_mat.set_shader_parameter("matte",matte)
  volume_mat.set_shader_parameter("matte",matte)
  mode_button.text="VOLUME" if volume_mode else "HEIGHT"
- var ok:bool=volume.healthy if volume_mode else fluid.healthy
+ particle_button.text="3D V ON" if particle_mode else "3D V"
+ if particle_panel.visible:particle_inspector.queue_redraw()
+ mode_button.disabled=particle_mode;physics_button.disabled=particle_mode
+ var ok:bool=particle_model.healthy if particle_mode else (volume.healthy if volume_mode else fluid.healthy)
  arc_button.text="ARC ON" if arc_on else "ARC OFF"
  arc_button.disabled=not ok
  travel_button.text="TRAVEL ON" if travel_mode else "TRAVEL OFF"
  travel_button.disabled=not volume_mode
  speed_button.text=("%.1f IPM"%(travel_speed*VolumeFluid.MM_PER_CELL*60.0/25.4)) if volume.thermal_mode and volume_mode else ("SPD %.0f"%travel_speed)
  physics_button.text="THERMAL" if volume.thermal_mode else "LEGACY"
- physics_button.disabled=not volume_mode
+ physics_button.disabled=not volume_mode or particle_mode
  amps_button.text="%.0f A"%volume.amps;volts_button.text="%.0f V"%volume.volts
  rod_button.text=".035 ROD %.0f IPM"%volume.rod_ipm
  amps_button.disabled=not volume_mode or not volume.thermal_mode
@@ -1344,6 +1447,9 @@ func refresh():
  marker.position=volume.pos(Vector3(volume.source_x,7.0,(VolumeFluid.D-1)*.5))
  filler_button.disabled=not arc_on or not ok
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
+ if particle_mode:
+  status.text=("%.0f FPS | 3D %.1f ms | mesh %.1f ms | points %d | %.0f C | liquid cells %d | mass %.6f | heat %.4f"%[fps,particle_model.cost_ms,particle_last_mesh_ms,particle_model.p.size(),particle_model.peak_temp,particle_model.liquid_count,particle_model.mass_error,particle_model.energy_error]) if ok else "3D particle conservation check failed"
+  return
  if volume_mode:
   if volume.thermal_mode:
    status.text=("%.0f FPS | sim %.0f Hz %.2f ms | mesh %.0f Hz | %.0f C | melt %.2f mm | fusion %.2f mm | add %.2f | err %.5f"%[fps,simulation_hz,volume.cost_ms,mesh_hz,volume.peak_temp,volume.max_molten_mm,volume.peak_fusion_mm,volume.expected-volume.initial,absf(volume.total-volume.expected)]) if ok else "Thermal conservation check failed"
@@ -1354,6 +1460,15 @@ func refresh():
 # Fixed-time accumulator: preserve travel/feed time under ordinary frame
 # jitter, bound catch-up work under stalls and report discarded time.
 func advance_clock(dt:float)->int:
+ # Reference backend runs a single bounded frame step; report rather
+ # than compound a CPU overload with four costly catch-up steps.
+ if particle_mode:
+  if not particle_model.healthy:return 0
+  if not arc_on and not pending_pulse and particle_model.peak_temp<25.0:return 0
+  var step:float=minf(maxf(dt,0.0),SIM_DT)
+  if step<=0.0:return 0
+  dropped_time+=maxf(0.0,dt-step)
+  tick(step);return 1
  var interval:float=SIM_DT if volume_mode else 1.0/30.0
  var moving:float=volume.moving if volume_mode else fluid.moving
  if not arc_on and not pending_pulse and moving<=.001:
@@ -1376,7 +1491,7 @@ func _process(dt:float):
  advance_clock(dt)
  # Submit the newest pending state whenever the previous job is done
  # and the cadence permits. A final frozen snapshot is always flushed.
- if async_enabled and volume_mode and volume.healthy and volume.has_dirty():
+ if not particle_mode and async_enabled and volume_mode and volume.healthy and volume.has_dirty():
   if volume.ticks>=next_mesh_tick or (not arc_on and volume.moving<=.001):
    if request_mesh():next_mesh_tick=volume.ticks+2
  elapsed+=dt;frames+=1
