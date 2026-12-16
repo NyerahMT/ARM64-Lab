@@ -8,7 +8,7 @@ const SOURCE:String="""#version 450
 layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=0,std430) readonly buffer InState { vec4 a[]; };
 layout(set=0,binding=1,std430) writeonly buffer OutState { vec4 b[]; };
-layout(push_constant,std430) uniform Params { int mode; int stir; int tick; int pad; } p;
+layout(push_constant,std430) uniform Params { int mode; int stir; int tick; int flags; } p;
 const int N=16;
 int idx(ivec2 x){ivec2 q=(x+ivec2(N))%N;return q.x+N*q.y;}
 vec4 read_at(ivec2 x){return a[idx(x)];}
@@ -24,10 +24,15 @@ void main(){
   float dye=c.z;
   if(p.stir!=0){
    vec2 center=vec2(7.5)+vec2(3.0*sin(float(p.tick)*.07),3.0*cos(float(p.tick)*.07));
+   if((p.flags & 1)!=0) center.x=7.5;
    vec2 delta=vec2(q)-center;
    float g=exp(-dot(delta,delta)*.10);
    v+=vec2(-delta.y,delta.x)*g*.025;
    dye=max(dye,g*.7);
+  }
+  if((p.flags & 2)!=0){
+   vec2 delta=vec2(q)-vec2(7.5,9.0);
+   dye=max(dye,exp(-dot(delta,delta)*.20)*.95);
   }
   b[i]=vec4(clamp(v,vec2(-.6),vec2(.6)),dye,0.0);
  }else if(p.mode==1){
@@ -149,12 +154,12 @@ func _ready():
  ready_gpu=true
  reset_state()
  print("GAME FLUID GPU PASS | fixture max error ",startup_error)
-func dispatch(stir:bool):
+func dispatch(stir:bool,flags:int=0):
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipeline)
  for k in range(JACOBI+3):
   var mode:int=0 if k==0 else (1 if k<=JACOBI else (2 if k==JACOBI+1 else 3))
-  var constants:PackedByteArray=PackedInt32Array([mode,1 if stir else 0,ticks,0]).to_byte_array()
+  var constants:PackedByteArray=PackedInt32Array([mode,1 if stir else 0,ticks,flags]).to_byte_array()
   rd.compute_list_set_push_constant(list,constants,constants.size())
   rd.compute_list_bind_uniform_set(list,sets[parity],0)
   rd.compute_list_dispatch(list,N/8,N/8,1)
@@ -174,10 +179,10 @@ func publish_texture():
  var img:Image=Image.create_from_data(N,N,false,Image.FORMAT_RF,dye.to_byte_array())
  if texture==null:texture=ImageTexture.create_from_image(img)
  else:texture.update(img)
-func advance(stir:bool):
+func advance(stir:bool,flags:int=0):
  if not ready_gpu:return
  var begin:int=Time.get_ticks_usec()
- dispatch(stir)
+ dispatch(stir,flags)
  if not valid(field):ready_gpu=false;message="Game fluid invalid field";return
  ticks+=1
  divergence=div_max(field)
