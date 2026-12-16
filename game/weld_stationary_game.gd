@@ -1017,7 +1017,11 @@ var production_touches:Dictionary={}
 var particle_mode:bool=false
 var particle_model=ParticleCFD.new()
 var particle_worker_model=ParticleCFD.new()
-var particle_thread:=Thread.new()
+var particle_task:int=-1
+var particle_result:Dictionary={}
+var particle_new_arc:bool=false
+var particle_preheat:float=.8
+var particle_wall_clock:float=0.0
 var particle_generation:int=0
 var particle_needs_reset:bool=false
 var particle_ready:bool=false
@@ -1258,7 +1262,7 @@ void fragment(){
  reference_body.visible=false;reference_mesh.visible=false
  var controls=HBoxContainer.new();layout.add_child(controls)
  mode_button=button(controls,"VOLUME",func():switch_mode())
- arc_button=button(controls,"ARC OFF",func():arc_on=not arc_on)
+ arc_button=button(controls,"ARC OFF",func():toggle_arc())
  travel_button=button(controls,"TRAVEL OFF",func():toggle_travel())
  speed_button=button(controls,"SPEED 2",func():travel_speed=1.0 if travel_speed>=4.0 else travel_speed*2.0)
  base_button=button(controls,"FEED ON",func():toggle_feed())
@@ -1324,6 +1328,10 @@ func parameter(parent:Control,name:String,lo:float,hi:float,increment:float,valu
  spin.custom_minimum_size.y=36;spin.value_changed.connect(change)
  return spin
 
+func toggle_arc():
+ arc_on=not arc_on
+ if particle_mode and arc_on:particle_new_arc=true
+
 func request_exit():
  if not production_mode:
   close_garage();arc_on=false;exit_requested.emit();return
@@ -1355,13 +1363,13 @@ func return_travel():
 
 # This worker owns all mutable CFD state. Scene nodes, UI and ArrayMesh
 # uploads remain on the main thread. At most one bounded job is in flight.
-func particle_job(model,gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool)->Dictionary:
+func particle_job(model,gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool,new_arc:bool,preheat:float):
  if reset:model.reset(true)
+ if new_arc:model.arc_elapsed=0.0
  if requested_x>=0.0:model.arc_x=requested_x
  var before:float=model.dropped_time
- if step>0.0:model.advance(step,amps,volts,feed,diameter,pulse)
+ if step>0.0:model.advance(step,amps,volts,feed,diameter,pulse,speed,preheat)
  var simulated:float=maxf(0.0,step-(model.dropped_time-before))
- model.arc_x=minf((ParticleCFD.NX-3)*ParticleCFD.DX,model.arc_x+speed*simulated)
  # Positions and section snapshot must refer to the same post-advection state.
  model.ensure_bins()
  var arrays:Array=[]
@@ -1370,14 +1378,18 @@ func particle_job(model,gen:int,reset:bool,step:float,amps:float,volts:float,fee
   var started:int=Time.get_ticks_usec()
   arrays=model.mesh_arrays()
   ms=(Time.get_ticks_usec()-started)*.001
- return {"generation":gen,"snapshot":model.presentation(),"simulated":simulated,"has_mesh":mesh_due or reset,"arrays":arrays,"mesh_ms":ms}
+ particle_result={"generation":gen,"snapshot":model.presentation(),"simulated":simulated,"has_mesh":mesh_due or reset,"arrays":arrays,"mesh_ms":ms}
 
 func collect_particle(block:bool=false,discard:bool=false):
- if not particle_thread.is_started():return
- if not block and particle_thread.is_alive():return
- var result:Variant=particle_thread.wait_to_finish()
+ if particle_task<0:return
+ if not block and not WorkerThreadPool.is_task_completed(particle_task):return
+ var error:int=WorkerThreadPool.wait_for_task_completion(particle_task)
+ particle_task=-1
+ var result:Dictionary=particle_result;particle_result={}
+ if error!=OK:
+  particle_worker_error=true;arc_on=false;return
  if discard:return
- if not result is Dictionary:
+ if result.is_empty():
   particle_worker_error=true;arc_on=false;return
  if not particle_mode or int(result["generation"])!=particle_generation:return
  particle_model=result["snapshot"]
@@ -1400,26 +1412,26 @@ func queue_particle_reset():
  particle_requested_x=4.5 if travel_mode or production_mode else ParticleCFD.NX*ParticleCFD.DX*.5
  particle_mesh.mesh=null
  particle_mesh_due=.10
- particle_sim_seconds=0.0;particle_realtime=0.0
+ particle_sim_seconds=0.0;particle_realtime=0.0;particle_wall_clock=0.0;particle_new_arc=false
 
 func schedule_particle(dt:float)->int:
  collect_particle()
- if particle_thread.is_started() or particle_worker_error:return 0
+ if particle_task>=0 or particle_worker_error:return 0
  if not particle_needs_reset and (not particle_ready or not particle_model.healthy):return 0
  if not particle_needs_reset and not arc_on and not pending_pulse and particle_model.peak_temp<25.0 and particle_requested_x<0.0:return 0
  var reset:bool=particle_needs_reset
  if reset:particle_worker_model=ParticleCFD.new()
- # No catch-up backlog: real simulation time is explicit in HUD.
- # Two millisecond physical steps retain the existing stability bound.
- # A job advances a complete frame interval with the same stable
- # physical substeps. The former 4 ms cap imposed a 24% speed ceiling.
- var step:float=0.0 if reset else minf(maxf(dt,0.0),SIM_DT)
+ # Persistent engine worker pool, bounded time debt, unchanged
+ # physical substep limits. No new OS thread per simulation batch.
+ var step:float=0.0 if reset else minf(maxf(particle_wall_clock,dt),SIM_DT*2.0)
  var run_mesh:bool=reset or particle_mesh_due>=.10
- var work:=particle_job.bind(particle_worker_model,particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh)
- var error:int=particle_thread.start(work)
- if error!=OK:
+ var work:=particle_job.bind(particle_worker_model,particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh,particle_new_arc,particle_preheat if production_mode else 0.0)
+ particle_result={}
+ particle_task=WorkerThreadPool.add_task(work,false,"Welding particle CFD")
+ if particle_task<0:
   particle_worker_error=true;arc_on=false;return 0
- particle_needs_reset=false;particle_requested_x=-1.0
+ particle_wall_clock=maxf(0.0,particle_wall_clock-step)
+ particle_needs_reset=false;particle_requested_x=-1.0;particle_new_arc=false
  if not reset:pending_pulse=false
  return 1
 
@@ -1677,7 +1689,7 @@ func refresh():
  if particle_panel.visible:particle_inspector.queue_redraw()
  mode_button.disabled=particle_mode;physics_button.disabled=particle_mode
  var ok:bool=(particle_ready and particle_model.healthy and not particle_worker_error) if particle_mode else (volume.healthy if volume_mode else fluid.healthy)
- arc_button.text=("STOP" if arc_on else "START") if production_mode else ("ARC ON" if arc_on else "ARC OFF")
+ arc_button.text=("STOP / PREHEAT" if particle_mode and particle_model.arc_elapsed<particle_preheat else "STOP") if production_mode and arc_on else ("START" if production_mode else ("ARC ON" if arc_on else "ARC OFF"))
  arc_button.disabled=not ok
  travel_button.text=("HOLD TRAVEL" if travel_mode else "RESUME TRAVEL") if production_mode else ("TRAVEL ON" if travel_mode else "TRAVEL OFF")
  travel_button.disabled=not volume_mode
@@ -1712,6 +1724,7 @@ func refresh():
 func advance_clock(dt:float)->int:
  if particle_mode:
   particle_mesh_due+=maxf(dt,0.0)
+  particle_wall_clock=minf(particle_wall_clock+maxf(dt,0.0),SIM_DT*2.0)
   return schedule_particle(dt)
  var interval:float=SIM_DT if volume_mode else 1.0/30.0
  var moving:float=volume.moving if volume_mode else fluid.moving
