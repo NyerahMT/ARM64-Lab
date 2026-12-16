@@ -257,6 +257,38 @@ func check_game_fluid():
   push_error("GAME FLUID DEVICE FAIL: shared relief runtime");get_tree().quit(1);return
  print("GAME RELIEF RUNTIME PASS | two passes | covered samples ",before," -> ",backend.game.surface.coverage())
  backend.free()
+ var puddle=preload("res://weld_stationary_game.gd").new()
+ add_child(puddle);puddle.set_process(false)
+ if not puddle.fluid.ready_gpu:
+  push_error("GAME FLUID DEVICE FAIL: stationary mode initialization");get_tree().quit(1);return
+ puddle.tick()
+ if puddle.peak!=0.0:
+  push_error("GAME FLUID DEVICE FAIL: idle surface");get_tree().quit(1);return
+ puddle.arc_on=true
+ for i in range(16):puddle.tick()
+ var shape:PackedFloat32Array=puddle.fluid.field.duplicate()
+ var initial_peak:float=puddle.peak
+ if initial_peak<=0.0:
+  push_error("GAME FLUID DEVICE FAIL: stationary input");get_tree().quit(1);return
+ puddle.pending_pulse=true;puddle.tick()
+ if puddle.peak<=initial_peak:
+  push_error("GAME FLUID DEVICE FAIL: game pulse");get_tree().quit(1);return
+ puddle.style=1;puddle.reset_state();puddle.arc_on=true
+ # Repeat the same number of steps including the idle tick for A/B.
+ puddle.arc_on=false;puddle.tick();puddle.arc_on=true
+ for i in range(16):puddle.tick()
+ if puddle.fluid.field==shape or puddle.peak<=0.0:
+  push_error("GAME FLUID DEVICE FAIL: alternative game pattern");get_tree().quit(1);return
+ puddle.matte=true;puddle.refresh()
+ await get_tree().process_frame
+ await RenderingServer.frame_post_draw
+ if puddle.surface_mat.get_shader_parameter("field")!=puddle.fluid.texture:
+  push_error("GAME FLUID DEVICE FAIL: stationary field binding");get_tree().quit(1);return
+ print("STATIONARY GAME PASS | input A/B and pulse | peak ",puddle.peak," | GPU ms ",puddle.fluid.cost_ms)
+ puddle.reset_state()
+ if puddle.peak!=0.0 or puddle.fluid.field!=puddle.fluid.zero_field():
+  push_error("GAME FLUID DEVICE FAIL: stationary reset");get_tree().quit(1);return
+ puddle.free()
  get_tree().quit()
 func pose_door(amount:float):
  door_track.pose(amount)
