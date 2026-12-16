@@ -287,6 +287,29 @@ func check_game_fluid():
  puddle.reset_state()
  if puddle.volume.fill!=initial or puddle.volume.ticks!=0:
   push_error("GAME FLUID DEVICE FAIL: stationary volume reset");get_tree().quit(1);return
+ puddle.toggle_travel()
+ puddle.reset_state()
+ puddle.arc_on=true
+ # Run the moving source without repeatedly rebuilding the mesh in this
+ # numerical fixture; the UI's tick path was already tested above.
+ var traveling_mass:float=puddle.volume.total
+ for i in range(290):
+  puddle.volume.advance(true,false,true)
+  puddle.volume.source_x=minf(puddle.volume.W-6,puddle.volume.source_x+.1)
+ puddle.arc_on=false
+ for i in range(160):puddle.volume.advance(false,false)
+ var covered:int=0
+ for x in range(5,puddle.volume.W-5):
+  var occupied:bool=false
+  for z in range(1,puddle.volume.D-1):
+   for y in range(4,puddle.volume.H-1):
+    if puddle.volume.fill[puddle.volume.at(x,y,z)]>=.5:occupied=true
+  if occupied:covered+=1
+ puddle.volume_mesh.mesh=puddle.volume.make_mesh()
+ if not puddle.volume.healthy or absf(puddle.volume.total-puddle.volume.expected)>.01 or puddle.volume.total<=traveling_mass or covered<28 or puddle.volume.moving!=0.0 or puddle.volume_mesh.mesh.get_surface_count()!=1:
+  push_error("GAME FLUID DEVICE FAIL: traveling volume continuity");get_tree().quit(1);return
+ print("STATIONARY TRAVEL PASS | covered columns ",covered," | mass ",puddle.volume.total," | mesh ms ",puddle.volume.mesh_ms)
+ puddle.toggle_travel()
  puddle.switch_mode()
  if not puddle.fluid.healthy or puddle.volume_mesh.visible or not puddle.reference_mesh.visible:
   push_error("GAME FLUID DEVICE FAIL: stationary reference mode");get_tree().quit(1);return
