@@ -162,17 +162,19 @@ class VolumeFluid:
   var last:int=mini(W-2,x+1)/CHUNK
   for c in range(first,last+1):dirty[c]=1
 
- func transfer(i:int,j:int,bias:float):
+ func transfer(i:int,j:int,bias:float,step_scale:float=1.0):
   var m:float=minf(mobile[i],mobile[j])
   if m<.001:return
-  var q:float=(.13*(fill[i]-fill[j])+bias)*m
+  var q:float=(.13*(fill[i]-fill[j])+bias)*m*step_scale
   q=clampf(q,-minf(fill[j],1.0-fill[i]),minf(fill[i],1.0-fill[j]))
   if q!=0.0:
    fill[i]-=q;fill[j]+=q
 
- func advance(active:bool,pulse:bool,feed:bool=false):
+ func advance(active:bool,pulse:bool,feed:bool=false,dt:float=.05):
   if not healthy:return
   var start:int=Time.get_ticks_usec()
+  var step_scale:float=clampf(dt/.05,0.0,1.0)
+  var response:float=1.0-pow(.75 if active else .94,step_scale)
   var lo:int=active_min
   var hi:int=active_max
   if active or pulse:
@@ -190,13 +192,13 @@ class VolumeFluid:
      var i:int=at(x,y,z)
      var dx:float=x-source_x
      var target:float=exp(-(dx*dx+dy*dy+dz*dz)*.15) if active else 0.0
-     mobile[i]=lerpf(mobile[i],target,.25 if active else .06)
+     mobile[i]=lerpf(mobile[i],target,response)
      if mobile[i]<.001:mobile[i]=0.0
      else:
       next_lo=mini(next_lo,x);next_hi=maxi(next_hi,x)
      moving=maxf(moving,mobile[i]);visited+=1
      if (pulse or feed) and y>=4 and y<=6 and absf(dx)<4.0:
-      var rate:float=.32 if pulse else .085
+      var rate:float=(.32 if pulse else 0.0)+(.085*step_scale if feed else 0.0)
       var add:float=minf(1.0-fill[i],rate*exp(-(dx*dx+(dy-2.0)*(dy-2.0)+(dz-1.0)*(dz-1.0))*.7))
       if add>0.0:
        fill[i]+=add;expected+=add
@@ -208,9 +210,9 @@ class VolumeFluid:
      var z:int=zz if ticks%2==0 else D-1-zz
      var i:int=at(x,y,z)
      if mobile[i]<.001:continue
-     if x<hi:transfer(i,i+1,0.0)
-     if y<H-2:transfer(i,i+W,-.08)
-     if z<D-2:transfer(i,i+W*H,0.0)
+     if x<hi:transfer(i,i+1,0.0,step_scale)
+     if y<H-2:transfer(i,i+W,-.08,step_scale)
+     if z<D-2:transfer(i,i+W*H,0.0,step_scale)
   # Every changed sample is inside the previous/new mobile bounds or
   # the independent filler source. Mark each column once, not each face.
   var changed_lo:int=mini(active_min,next_lo)
@@ -369,6 +371,14 @@ var travel_button:Button
 var speed_button:Button
 var marker:MeshInstance3D
 var next_mesh_tick:int=0
+const SIM_DT:float=1.0/60.0
+const MESH_DT:float=1.0/30.0
+const MAX_STEPS:int=4
+var dropped_time:float=0.0
+var simulation_hz:float=0.0
+var mesh_hz:float=0.0
+var rate_steps:int=0
+var rate_meshes:int=0
 var volume_mesh:MeshInstance3D
 var chunk_nodes:Array[MeshInstance3D]=[]
 var async_enabled:bool=true
@@ -535,7 +545,7 @@ func collect_mesh(block:bool=false,discard:bool=false)->bool:
  var start:int=Time.get_ticks_usec()
  install_chunks(volume.apply_batch(batch))
  mesh_upload_ms=(Time.get_ticks_usec()-start)*.001
- mesh_applied_tick=mesh_job_tick;mesh_revision+=1;mesh_jobs+=1
+ mesh_applied_tick=mesh_job_tick;mesh_revision+=1;mesh_jobs+=1;rate_meshes+=1
  return true
 
 func rebuild_chunks(force:bool=false):
@@ -559,26 +569,28 @@ func toggle_travel():
  if travel_mode:volume.source_x=5.0
  else:volume.source_x=(VolumeFluid.W-1)*.5
 func reset_state():
- arc_on=false;pending_pulse=false;clock=0.0;next_mesh_tick=0
+ arc_on=false;pending_pulse=false;clock=0.0;next_mesh_tick=0;dropped_time=0.0;rate_steps=0;rate_meshes=0
  if volume_mode:
   collect_mesh(true,true)
   volume.reset_state();mesh_applied_tick=0;mesh_job_tick=0
   if travel_mode:volume.source_x=5.0
   rebuild_chunks(true)
  else:fluid.reset_state()
-func tick():
+func tick(dt:float=.05):
  if volume_mode:
   var was_moving:bool=volume.moving>.001
-  volume.advance(arc_on,pending_pulse,arc_on and travel_mode and feed_on)
+  var before_tick:int=volume.ticks
+  volume.advance(arc_on,pending_pulse,arc_on and travel_mode and feed_on,dt)
+  rate_steps+=volume.ticks-before_tick
   if travel_mode and arc_on:
-   volume.source_x=minf(VolumeFluid.W-6,volume.source_x+travel_speed/20.0)
+   volume.source_x=minf(VolumeFluid.W-6,volume.source_x+travel_speed*dt)
    if volume.source_x>=VolumeFluid.W-6:arc_on=false
   if volume.healthy and (volume.ticks>=next_mesh_tick or (was_moving and volume.moving<=.001) or pending_pulse):
    if not async_enabled:
     rebuild_chunks()
-    next_mesh_tick=volume.ticks+4
+    next_mesh_tick=volume.ticks+maxi(1,ceili(MESH_DT/dt-.00001))
    elif request_mesh():
-    next_mesh_tick=volume.ticks+4
+    next_mesh_tick=volume.ticks+maxi(1,ceili(MESH_DT/dt-.00001))
  else:fluid.advance(arc_on,pending_pulse)
  pending_pulse=false
 func update_camera():
@@ -615,21 +627,39 @@ func refresh():
  filler_button.disabled=not arc_on or not ok
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
  if volume_mode:
-  status.text=("%.1f FPS | volume %.2f ms | mesh %.2f ms | submit %.2f | upload %.2f | chunks %d/%d | lag %d | err %.5f"%[fps,volume.cost_ms,volume.mesh_ms,mesh_submit_ms,mesh_upload_ms,volume.rebuilt,VolumeFluid.CHUNKS,maxi(0,volume.ticks-mesh_applied_tick),absf(volume.total-volume.expected)]) if ok else "Volume conservation check failed"
+  status.text=("%.0f FPS | sim %.0f Hz %.2f ms | mesh %.0f Hz %.2f ms | upload %.2f | lag %.0f ms | drop %.2f s | err %.5f"%[fps,simulation_hz,volume.cost_ms,mesh_hz,volume.mesh_ms,mesh_upload_ms,maxi(0,volume.ticks-mesh_applied_tick)*SIM_DT*1000.0,dropped_time,absf(volume.total-volume.expected)]) if ok else "Volume conservation check failed"
   return
  status.text=("%.1f FPS | surface %.2f ms | steps %d | volume error %.5f | added %.3f"%[fps,fluid.cost_ms,fluid.ticks,absf(fluid.total-fluid.expected),fluid.expected-SurfaceFluid.REST*SurfaceFluid.N*SurfaceFluid.N]) if fluid.healthy else "Surface conservation check failed"
+# Fixed-time accumulator: preserve travel/feed time under ordinary frame
+# jitter, bound catch-up work under stalls and report discarded time.
+func advance_clock(dt:float)->int:
+ var interval:float=SIM_DT if volume_mode else 1.0/30.0
+ var moving:float=volume.moving if volume_mode else fluid.moving
+ if not arc_on and not pending_pulse and moving<=.001:
+  clock=0.0;return 0
+ clock+=maxf(dt,0.0)
+ var limit:float=interval*MAX_STEPS
+ if clock>limit:
+  dropped_time+=clock-limit;clock=limit
+ var steps:int=0
+ while clock+1e-8>=interval and steps<MAX_STEPS:
+  clock=maxf(0.0,clock-interval)
+  moving=volume.moving if volume_mode else fluid.moving
+  if not arc_on and not pending_pulse and moving<=.001:
+   clock=0.0;break
+  tick(interval);steps+=1
+ return steps
+
 func _process(dt:float):
  collect_mesh()
- # Flush the last dirty snapshot even if the simulation has frozen.
- if async_enabled and volume_mode and volume.healthy and not arc_on and volume.moving<=.001 and volume.has_dirty():
-  request_mesh()
- clock+=dt
- var interval:float=1.0/20.0 if volume_mode else 1.0/30.0
- if clock>=interval:
-  clock=fmod(clock,interval)
-  var moving:float=volume.moving if volume_mode else fluid.moving
-  if arc_on or pending_pulse or moving>.001:tick()
+ advance_clock(dt)
+ # Submit the newest pending state whenever the previous job is done
+ # and the cadence permits. A final frozen snapshot is always flushed.
+ if async_enabled and volume_mode and volume.healthy and volume.has_dirty():
+  if volume.ticks>=next_mesh_tick or (not arc_on and volume.moving<=.001):
+   if request_mesh():next_mesh_tick=volume.ticks+2
  elapsed+=dt;frames+=1
  if elapsed>=.5:
-  fps=frames/elapsed;elapsed=0.0;frames=0
+  fps=frames/elapsed;simulation_hz=rate_steps/elapsed;mesh_hz=rate_meshes/elapsed
+  elapsed=0.0;frames=0;rate_steps=0;rate_meshes=0
  refresh()
