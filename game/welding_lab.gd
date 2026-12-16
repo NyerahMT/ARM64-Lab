@@ -620,6 +620,23 @@ func check_game_fluid():
  station.schedule_particle(0.0);station.collect_particle(true)
  if not station.particle_mode or not station.particle_ready or not station.particle_model.healthy or station.particle_mesh.mesh==null or station.particle_model.p.is_empty() or station.particle_button.visible:
   push_error("GAME FLUID DEVICE FAIL: production groove route");get_tree().quit(1);return
+ # Verify repeated dispatches through the exact persistent production
+ # worker, including owner-thread reset and orderly teardown.
+ station.arc_on=true;station.particle_new_arc=true
+ for i in range(6):
+  station.schedule_particle(1.0/60.0)
+  station.collect_particle(true)
+  if station.particle_model.gpu_steps<=0 or not station.particle_model.gpu_error.is_empty() or not station.particle_model.healthy:
+   push_error("GAME FLUID DEVICE FAIL: production worker GPU "+station.particle_model.gpu_error);get_tree().quit(1);return
+ print("PRODUCTION GPU WORKER PASS | repeated live jobs | accepted substeps ",station.particle_model.gpu_steps)
+ station.arc_on=false
+ station.reset_state()
+ station.schedule_particle(0.0);station.collect_particle(true)
+ station.arc_on=true
+ station.schedule_particle(1.0/60.0);station.collect_particle(true)
+ if station.particle_model.gpu_steps<=0 or not station.particle_model.gpu_error.is_empty():
+  push_error("GAME FLUID DEVICE FAIL: production GPU reset");get_tree().quit(1);return
+ station.arc_on=false
  station.close_garage();menu.return_home()
  if menu.mode!="HOME" or not menu.home.visible or not old_tile.visible or arc.visible:
   push_error("GAME FLUID DEVICE FAIL: production return home");get_tree().quit(1);return
