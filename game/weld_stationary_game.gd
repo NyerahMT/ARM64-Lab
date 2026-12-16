@@ -72,7 +72,7 @@ func _ready():
  if hdr!=null:
   var panorama=PanoramaSkyMaterial.new();panorama.panorama=hdr
   var sky=Sky.new();sky.sky_material=panorama;env.sky=sky
-  env.reflected_light_source=Environment.REFLECTED_SOURCE_SKY
+  env.background_mode=Environment.BG_SKY
  scene.add_child(world)
  var light=DirectionalLight3D.new();light.rotation_degrees=Vector3(-47,-30,0);light.light_energy=1.1;scene.add_child(light)
  var fill=DirectionalLight3D.new();fill.rotation_degrees=Vector3(-30,138,0);fill.light_energy=.8;scene.add_child(fill)
