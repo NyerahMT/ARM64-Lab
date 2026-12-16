@@ -1,0 +1,393 @@
+extends RefCounted
+# CPU reference for a particle / finite-volume welding solver.
+# Positions mm, velocity mm/s, particle volume mm^3, enthalpy J/mm^3.
+# Nonperiodic domain. Particles are the authoritative metal; the temporary
+# grid handles thermal exchange and incompressible liquid pressure.
+# First-order PIC/FLIP reference, not a calibrated GTAW model or GPU port.
+const DX:float=.75
+const NX:int=36
+const NY:int=18
+const NZ:int=20
+const N:int=NX*NY*NZ
+const CELL_VOL:float=DX*DX*DX
+const RHO:float=7000.0
+const CAP:float=.0171/3.375
+const LATENT:float=6.8/3.375
+const AMBIENT:float=20.0
+const SOLIDUS:float=1370.0
+const LIQUIDUS:float=1450.0
+const HS:float=CAP*(SOLIDUS-AMBIENT)
+const HL:float=CAP*(LIQUIDUS-AMBIENT)+LATENT
+const K:float=.025 # W/(mm K), nominal constant stainless conductivity
+const GAMMA:float=1.5
+const G:float=9806.65
+const DT_MAX:float=.002
+const DIRS:Array[Vector3i]=[Vector3i(1,0,0),Vector3i(-1,0,0),Vector3i(0,1,0),Vector3i(0,-1,0),Vector3i(0,0,1),Vector3i(0,0,-1)]
+var p:=PackedVector3Array()
+var v:=PackedVector3Array()
+var origin:=PackedVector3Array()
+var vol:=PackedFloat64Array()
+var h:=PackedFloat64Array()
+var filler:=PackedByteArray()
+var ever_molten:=PackedByteArray()
+var bins:Dictionary={}
+var liquid:Dictionary={}
+var solid:Dictionary={}
+var weights:Dictionary={}
+var old_velocity:Dictionary={}
+var velocity:Dictionary={}
+var pressure:Dictionary={}
+var face_velocity:Dictionary={}
+var density:Dictionary={}
+var normals:Dictionary={}
+var external:Dictionary={}
+var cell_heat:Dictionary={}
+var cell_temp:Dictionary={}
+var surface:Dictionary={}
+var initial_volume:float=0.0
+var added_volume:float=0.0
+var supplied_j:float=0.0
+var lost_j:float=0.0
+var energy_error:float=0.0
+var mass_error:float=0.0
+var peak_temp:float=AMBIENT
+var liquid_count:int=0
+var divergence:float=0.0
+var max_velocity:float=0.0
+var cost_ms:float=0.0
+var ticks:int=0
+var healthy:bool=true
+var groove:bool=true
+var root_gap:float=1.0
+var land:float=.75
+var bevel_deg:float=30.0
+var plate_bottom:float=2.25
+var plate_top:float=6.75
+var rod_pending:float=0.0
+var arc_x:float=4.5
+var arc_z:float=NZ*DX*.5
+var dropped_time:float=0.0
+
+func idx(c:Vector3i)->int:
+ return c.x+NX*(c.y+NY*c.z)
+func coord(i:int)->Vector3i:
+ @warning_ignore("integer_division")
+ return Vector3i(i%NX,(i/NX)%NY,i/(NX*NY))
+func inside(c:Vector3i)->bool:
+ return c.x>=0 and c.x<NX and c.y>=0 and c.y<NY and c.z>=0 and c.z<NZ
+func cell(q:Vector3)->Vector3i:
+ return Vector3i(floori(q.x/DX),floori(q.y/DX),floori(q.z/DX))
+func neighbor(i:int,d:Vector3i)->int:
+ var c:Vector3i=coord(i)+d
+ return idx(c) if inside(c) else -1
+func temperature(e:float)->float:
+ if e<HS:return AMBIENT+e/CAP
+ if e<HL:return lerpf(SOLIDUS,LIQUIDUS,(e-HS)/(HL-HS))
+ return LIQUIDUS+(e-HL)/CAP
+func phase(e:float)->float:
+ return clampf((e-HS)/(HL-HS),0.0,1.0)
+func append_point(q:Vector3,volume:float,e:float,rod:bool):
+ p.append(q);origin.append(q);v.append(Vector3.ZERO);vol.append(volume);h.append(e)
+ filler.append(1 if rod else 0);ever_molten.append(1 if e>HS else 0)
+func in_stock(q:Vector3)->bool:
+ if q.y<plate_bottom or q.y>=plate_top:return false
+ if not groove:return true
+ var half_open:float=root_gap*.5+maxf(0.0,q.y-plate_bottom-land)*tan(deg_to_rad(bevel_deg))
+ return absf(q.z-arc_z)>=half_open
+
+func reset(use_groove:bool=true):
+ groove=use_groove
+ p.clear();origin.clear();v.clear();vol.clear();h.clear();filler.clear();ever_molten.clear()
+ initial_volume=0.0;added_volume=0.0;supplied_j=0.0;lost_j=0.0;rod_pending=0.0
+ energy_error=0.0;mass_error=0.0;peak_temp=AMBIENT;liquid_count=0;divergence=0.0
+ max_velocity=0.0;ticks=0;healthy=true;arc_x=4.5;cost_ms=0.0;dropped_time=0.0
+ # Integrate partial bevel cells by quadrature, never fill the cut with
+ # cold stock. Boundary packets carry fractional physical volume.
+ for z in range(1,NZ-1):
+  for y in range(1,NY-1):
+   for x in range(1,NX-1):
+    var center:Vector3=(Vector3(x,y,z)+Vector3.ONE*.5)*DX
+    if center.y<plate_bottom-DX or center.y>plate_top+DX:continue
+    var samples:int=0
+    var centroid:=Vector3.ZERO
+    for sy in range(4):
+     for sz in range(4):
+      var q:Vector3=center+Vector3(0.0,(float(sy)+.5-2.0)*DX/4.0,(float(sz)+.5-2.0)*DX/4.0)
+      if in_stock(q):samples+=1;centroid+=q
+    if samples>0:
+     var volume:float=CELL_VOL*float(samples)/16.0
+     append_point(centroid/float(samples),volume,0.0,false)
+     initial_volume+=volume
+ rebuild_bins()
+
+func rebuild_bins():
+ bins.clear();density.clear();cell_heat.clear();cell_temp.clear();surface.clear()
+ for j in range(p.size()):
+  var c:Vector3i=cell(p[j])
+  if not inside(c):healthy=false;continue
+  var i:int=idx(c)
+  if not bins.has(i):bins[i]=[]
+  bins[i].append(j)
+  density[i]=float(density.get(i,0.0))+vol[j]
+  cell_heat[i]=float(cell_heat.get(i,0.0))+vol[j]*h[j]
+  var col:int=c.x+NX*c.z
+  if not surface.has(col) or c.y>coord(int(surface[col])).y:surface[col]=i
+ for i in bins:
+  cell_temp[i]=temperature(float(cell_heat[i])/maxf(float(density[i]),1e-12))
+
+func heat_step(dt:float,power:float):
+ var delta:Dictionary={}
+ var exposure:Dictionary={}
+ var weight_sum:float=0.0
+ for col in surface:
+  var i:int=surface[col]
+  var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
+  var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
+  if power>0.0 and r2<64.0:
+   var w:float=exp(-r2/(2.0*2.1*2.1))
+   exposure[i]=w;weight_sum+=w
+ var input:float=power*dt if weight_sum>0.0 else 0.0
+ supplied_j+=input
+ for i in bins:
+  var t:float=cell_temp[i]
+  var exposed:int=0
+  for axis in range(6):
+   var j:int=neighbor(i,DIRS[axis])
+   if not bins.has(j):exposed+=1;continue
+   if axis%2!=0:continue
+   var contact:float=minf(1.0,minf(float(density[i]),float(density[j]))/CELL_VOL)
+   var q:float=K*DX*contact*(float(cell_temp[j])-t)*dt
+   delta[i]=float(delta.get(i,0.0))+q
+   delta[j]=float(delta.get(j,0.0))-q
+  var tk:float=t+273.15
+  var loss:float=(.35*5.670374419e-8*(pow(tk,4.0)-pow(AMBIENT+273.15,4.0))+15.0*(t-AMBIENT))*DX*DX*1e-6*exposed*dt
+  loss=minf(maxf(loss,0.0),maxf(0.0,float(cell_heat[i])+float(delta.get(i,0.0))))
+  lost_j+=loss
+  delta[i]=float(delta.get(i,0.0))-loss+input*float(exposure.get(i,0.0))/maxf(weight_sum,1e-12)
+ # All particles in one control volume equilibrate to its conservative
+ # average. Particle enthalpy subsequently travels with moving metal.
+ peak_temp=AMBIENT
+ for i in bins:
+  var e:float=(float(cell_heat[i])+float(delta.get(i,0.0)))/float(density[i])
+  if e<-.000001 or not is_finite(e):healthy=false
+  e=maxf(0.0,e)
+  for j in bins[i]:
+   h[j]=e
+   if e>HS:ever_molten[j]=1
+   peak_temp=maxf(peak_temp,temperature(e))
+
+func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
+ rod_pending+=PI*pow(diameter_mm*.5,2.0)*(rod_ipm*25.4/60.0*dt+(2.0 if pulse else 0.0))
+ if rod_pending<CELL_VOL*.125:return
+ # Contact-limited capture: search actual liquid near the rod tip.
+ # Incoming cold metal shares the receiving bin enthalpy; no free heat.
+ var best:int=-1
+ var distance:float=3.0*3.0
+ for i in bins:
+  var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
+  var col:int=coord(i).x+NX*coord(i).z
+  if int(surface.get(col,-1))!=i:continue
+  var j:int=bins[i][0]
+  if phase(h[j])<.15:continue
+  var dist:float=Vector2(q.x-arc_x+.9,q.z-arc_z).length_squared()
+  if dist<distance:distance=dist;best=i
+ if best<0:return
+ var amount:float=minf(rod_pending,CELL_VOL*.5)
+ var mass:float=density[best]
+ var e:float=h[bins[best][0]]
+ var mixed:float=e*mass/(mass+amount)
+ if mixed<HS:return
+ for j in bins[best]:h[j]=mixed
+ var q:Vector3=(Vector3(coord(best))+Vector3(.5,.88,.5))*DX
+ append_point(q,amount,mixed,true)
+ rod_pending-=amount;added_volume+=amount
+
+func fraction(i:int)->float:
+ return clampf(float(density.get(i,0.0))/CELL_VOL,0.0,1.0)
+func normal_at(i:int)->Vector3:
+ if i<0:return Vector3.ZERO
+ var grad:=Vector3(fraction(neighbor(i,DIRS[0]))-fraction(neighbor(i,DIRS[1])),fraction(neighbor(i,DIRS[2]))-fraction(neighbor(i,DIRS[3])),fraction(neighbor(i,DIRS[4]))-fraction(neighbor(i,DIRS[5])))
+ return -grad.normalized()
+func is_wall(i:int)->bool:
+ return i<0 or solid.has(i)
+
+func classify():
+ liquid.clear();solid.clear();old_velocity.clear();velocity.clear();weights.clear()
+ for i in bins:
+  var mv:float=0.0
+  var sv:float=0.0
+  var momentum:=Vector3.ZERO
+  for j in bins[i]:
+   var f:float=phase(h[j])
+   if f>=.05:
+    mv+=vol[j];momentum+=v[j]*vol[j]
+   else:sv+=vol[j];v[j]=Vector3.ZERO
+  # Resolved frozen material is an impermeable obstacle; cells with
+  # both phases use a mushy mobility approximation at this resolution.
+  if sv>=CELL_VOL*.5 and mv<sv:solid[i]=true
+  elif mv>1e-9:
+   liquid[i]=true;old_velocity[i]=momentum/mv;weights[i]=mv
+ liquid_count=liquid.size()
+
+func face_key(i:int,axis:int)->int:
+ return i*6+axis
+func axis_value(q:Vector3,axis:int)->float:
+ return q[axis/2]
+func pressure_step(dt:float,amps:float):
+ face_velocity.clear();pressure.clear();external.clear()
+ if liquid.is_empty():return
+ var alpha:float=dt*1e6/(RHO*DX)
+ for i in liquid:
+  var u:Vector3=old_velocity[i]
+  # Gravity and nominal phase-dependent mushy resistance.
+  var f:float=phase(h[bins[i][0]])
+  var drag:float=1e4*(1.0-f)*(1.0-f)/(f*f*f+.001)/RHO
+  velocity[i]=(u+Vector3.DOWN*G*dt)/(1.0+drag*dt)
+  pressure[i]=0.0
+ for i in liquid:
+  var u:Vector3=velocity[i]
+  var norm:Vector3=normal_at(i)
+  var curvature:float=0.0
+  for axis in range(6):
+   var j:int=neighbor(i,DIRS[axis])
+   curvature+=normal_at(j).dot(Vector3(DIRS[axis]))
+  curvature=clampf(curvature/(2.0*DX*.001),-2.0/(DX*.001),2.0/(DX*.001))
+  var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
+  var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
+  var arc:float=1.25663706212e-6*amps*amps/(8.0*PI*PI*.0014*.0014)*exp(-r2/(2.0*1.4*1.4))
+  for axis in range(6):
+   var j:int=neighbor(i,DIRS[axis])
+   var direction:Vector3=Vector3(DIRS[axis])
+   var key:int=face_key(i,axis)
+   var speed:float=0.0
+   if not is_wall(j):
+    speed=u.dot(direction)
+    if liquid.has(j):speed=.5*(u+Vector3(velocity[j])).dot(direction)
+    else:external[key]=GAMMA*curvature+(arc*maxf(norm.y,0.0) if axis==2 else 0.0)
+   face_velocity[key]=speed
+ # Jacobi projection on oriented faces: air is a pressure boundary,
+ # frozen metal and domain boundaries have zero normal velocity.
+ for iteration in range(24):
+  var next:Dictionary={}
+  for i in liquid:
+   var sum:float=0.0;var count:int=0;var div:float=0.0
+   for axis in range(6):
+    var j:int=neighbor(i,DIRS[axis])
+    if is_wall(j):continue
+    var key:int=face_key(i,axis)
+    div+=float(face_velocity[key])
+    sum+=float(pressure[j]) if liquid.has(j) else float(external.get(key,0.0))
+    count+=1
+   next[i]=(sum-div/alpha)/float(count) if count>0 else 0.0
+  pressure=next
+ divergence=0.0
+ for i in liquid:
+  var corrected:=Vector3.ZERO
+  var div:float=0.0
+  for axis in range(6):
+   var j:int=neighbor(i,DIRS[axis])
+   var key:int=face_key(i,axis)
+   var speed:float=0.0
+   if not is_wall(j):
+    var pj:float=float(pressure[j]) if liquid.has(j) else float(external.get(key,0.0))
+    speed=float(face_velocity[key])-alpha*(pj-float(pressure[i]))
+   div+=speed;corrected+=Vector3(DIRS[axis])*speed*.5
+  velocity[i]=corrected
+  divergence=maxf(divergence,absf(div)/DX)
+
+func sample(q:Vector3,field:Dictionary,fallback:Vector3)->Vector3:
+ var pos:Vector3=q/DX-Vector3.ONE*.5
+ var base:=Vector3i(floori(pos.x),floori(pos.y),floori(pos.z))
+ var f:Vector3=pos-Vector3(base)
+ var value:=Vector3.ZERO
+ var weight:float=0.0
+ for z in range(2):
+  for y in range(2):
+   for x in range(2):
+    var c:Vector3i=base+Vector3i(x,y,z)
+    if not inside(c):continue
+    var i:int=idx(c)
+    if not field.has(i):continue
+    var w:float=(f.x if x==1 else 1.0-f.x)*(f.y if y==1 else 1.0-f.y)*(f.z if z==1 else 1.0-f.z)
+    value+=Vector3(field[i])*w;weight+=w
+ return value/weight if weight>1e-8 else fallback
+
+func advect(dt:float):
+ max_velocity=0.0
+ for j in range(p.size()):
+  if phase(h[j])<.05:v[j]=Vector3.ZERO;continue
+  var here:int=idx(cell(p[j]))
+  if not liquid.has(here):v[j]=Vector3.ZERO;continue
+  var pic:Vector3=sample(p[j],velocity,Vector3.ZERO)
+  var old:Vector3=sample(p[j],old_velocity,Vector3.ZERO)
+  var flip:Vector3=v[j]+pic-old
+  var speed:Vector3=pic.lerp(flip,.75)
+  # CFL bound for the reference; excess velocity is reported by the
+  # caller through the adaptive time step, not silently integrated.
+  max_velocity=maxf(max_velocity,speed.length())
+  var next:Vector3=p[j]+speed*dt
+  for axis in range(3):
+   var candidate:Vector3=p[j]
+   candidate[axis]=next[axis]
+   var c:Vector3i=cell(candidate)
+   if not inside(c) or solid.has(idx(c)):
+    speed[axis]=0.0
+   else:p[j][axis]=candidate[axis]
+  v[j]=speed
+
+func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool):
+ if not healthy:return
+ var start:int=Time.get_ticks_usec()
+ var left:float=dt
+ var steps:int=0
+ while left>1e-8 and steps<24:
+  var sub:float=minf(left,minf(DT_MAX,.35*DX/maxf(max_velocity,1.0)))
+  rebuild_bins()
+  heat_step(sub,.60*amps*volts)
+  if rod_ipm>0.0 or pulse:
+   inject_rod(sub,rod_ipm,diameter_mm,pulse and steps==0)
+   rebuild_bins()
+  classify()
+  pressure_step(sub,amps)
+  advect(sub)
+  left-=sub;steps+=1
+ dropped_time+=maxf(left,0.0)
+ ticks+=1
+ var total:float=0.0;var energy:float=0.0
+ for j in range(p.size()):
+  total+=vol[j];energy+=vol[j]*h[j]
+  if not p[j].is_finite() or not v[j].is_finite():healthy=false
+ mass_error=absf(total-initial_volume-added_volume)
+ energy_error=absf(energy-(supplied_j-lost_j))
+ if mass_error>1e-5 or energy_error>.02:healthy=false
+ cost_ms=(Time.get_ticks_usec()-start)*.001
+
+func height_at(x:float,z:float)->float:
+ var top:float=plate_bottom
+ var cx:int=clampi(floori(x/DX),0,NX-1)
+ var cz:int=clampi(floori(z/DX),0,NZ-1)
+ var col:int=cx+NX*cz
+ if surface.has(col):
+  var i:int=surface[col]
+  for j in bins[i]:top=maxf(top,p[j].y+pow(vol[j],1.0/3.0)*.5)
+ return top
+
+static func validate_cpu()->bool:
+ var s:=new()
+ s.reset(true)
+ var n:int=s.p.size()
+ if n<=0 or s.initial_volume<=0.0:return false
+ # The actual cut must be empty at the root and open more at the top.
+ if s.in_stock(Vector3(5.0,s.plate_bottom+.1,s.arc_z)):return false
+ if s.in_stock(Vector3(5.0,s.plate_top-.1,s.arc_z+1.0)):return false
+ if not s.in_stock(Vector3(5.0,s.plate_bottom+.1,s.arc_z+1.0)):return false
+ # An isolated liquid point in open space must move vertically under
+ # gravity with no column or prescribed surface shape constraining it.
+ s.p.clear();s.v.clear();s.origin.clear();s.vol.clear();s.h.clear();s.filler.clear();s.ever_molten.clear()
+ s.append_point(Vector3(6.0,9.0,6.0),CELL_VOL,HL,false)
+ s.initial_volume=CELL_VOL;s.supplied_j=CELL_VOL*HL
+ var old_y:float=s.p[0].y
+ s.advance(.004,0.0,0.0,0.0,.889,false)
+ if not s.healthy or s.p[0].y>=old_y or absf(s.mass_error)>1e-5:return false
+ print("PARTICLE CFD PASS | beveled stock points ",n," | free liquid fall mm ",old_y-s.p[0].y," | energy error ",s.energy_error)
+ return true
