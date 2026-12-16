@@ -566,7 +566,7 @@ func advect(dt:float):
    var candidate:Vector3=p[j]
    candidate[axis]=next[axis]
    var c:Vector3i=cell(candidate)
-   if not inside(c) or is_wall(idx(c)) and bins.has(idx(c)):
+   if not inside(c) or is_wall(idx(c)):
     speed[axis]=0.0
    else:p[j]=candidate
   v[j]=speed
@@ -623,7 +623,36 @@ func height_at(x:float,z:float)->float:
   for j in bins[i]:top=maxf(top,p[j].y+pow(vol[j],1.0/3.0)*.5)
  return top
 
+static func validate_sparse()->bool:
+ var s:=new()
+ # Two neighboring material packets: exact finite-volume exchange
+ # must cross the activation boundary into initially ambient stock.
+ var hot_e:float=CAP*(1300.0-AMBIENT)
+ s.append_point(Vector3(6.375,6.375,6.375),CELL_VOL,hot_e,false)
+ s.append_point(Vector3(7.125,6.375,6.375),CELL_VOL,0.0,false)
+ s.initial_volume=2.0*CELL_VOL;s.supplied_j=CELL_VOL*hot_e
+ s.rebuild_bins()
+ var hot:int=s.point_cell[0];var cold:int=s.point_cell[1]
+ if s.near_hot.size()!=1 or not s.near_hot.has(hot):return false
+ var dt:float=.0001
+ var expected:float=K*DX*(1300.0-AMBIENT)*dt
+ s.heat_step(dt,0.0)
+ if absf(s.h[1]*CELL_VOL-expected)>1e-9:return false
+ if absf((s.h[0]+s.h[1])*CELL_VOL-(s.supplied_j-s.lost_j))>1e-9:return false
+ s.update_thermal_cache(hot,1150.0)
+ if not s.near_hot.has(hot):return false
+ s.update_thermal_cache(hot,1099.0)
+ if s.near_hot.has(hot):return false
+ # Relocating a single point must not reconstruct stationary material.
+ s.p[0]+=Vector3(0,DX,0)
+ s.relocate(PackedInt32Array([0]))
+ if s.bins.has(hot) or s.point_cell[1]!=cold or s.relocated_points!=1:return false
+ if absf(float(s.density[s.point_cell[0]])+float(s.density[cold])-2.0*CELL_VOL)>1e-10:return false
+ print("SPARSE ACTIVATION PASS | exact conductive exchange J ",expected," | hysteresis and incremental relocation")
+ return true
+
 static func validate_cpu()->bool:
+ if not validate_sparse():return false
  var s:=new()
  s.reset(true)
  var n:int=s.p.size()
