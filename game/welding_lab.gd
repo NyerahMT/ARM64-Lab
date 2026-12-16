@@ -2,7 +2,8 @@ extends Node3D
 const U=preload("res://units.gd")
 const Door=preload("res://sectional_door.gd")
 const Solver=preload("res://weld_solver.gd")
-const HMI=preload("res://weld_hmi.gd")
+const HMI=preload("res://weld_hmi.gd") # historical controller regression only
+const MainMenu=preload("res://weld_main_menu.gd")
 var operator_ui:Control
 const Surface=preload("res://weld_surface.gdshader")
 const Ceramic=preload("res://weld_ceramic.gdshader")
@@ -597,6 +598,31 @@ func check_game_fluid():
   push_error("GAME FLUID DEVICE FAIL: garage restore");get_tree().quit(1);return
  integrated.free()
  print("THERMAL GARAGE PASS | physical torch travel, arc gap, isolated material and restored legacy surface")
+ # Exercise the actual shipping navigation and both workpiece routes.
+ # The historical HMI remains a command-line fixture, not the main menu.
+ var menu=MainMenu.new();add_child(menu);menu.initialize(self,true)
+ menu.current.value=135.0;menu.voltage.value=11.5;menu.travel.value=5.0;menu.feed.value=24.0
+ menu.open_weld()
+ var station=menu.station
+ station.set_process(false);station.async_enabled=false
+ if menu.mode!="WELD" or not station.production_mode or station.particle_mode or station.mode_button.visible or station.physics_button.visible or station.particle_button.visible or station.volume.amps!=135.0 or station.volume.volts!=11.5 or station.volume.rod_ipm!=24.0:
+  push_error("GAME FLUID DEVICE FAIL: production plate route or setpoints");get_tree().quit(1);return
+ station.arc_on=true
+ station.toggle_travel()
+ if station.travel_mode or not station.arc_on:
+  push_error("GAME FLUID DEVICE FAIL: production hold must preserve arc");get_tree().quit(1);return
+ station.arc_on=false
+ station.close_garage();menu.return_home()
+ menu.select_joint(true);menu.open_weld()
+ station=menu.station;station.set_process(false)
+ station.schedule_particle(0.0);station.collect_particle(true)
+ if not station.particle_mode or not station.particle_ready or not station.particle_model.healthy or station.particle_mesh.mesh==null or station.particle_model.p.is_empty() or station.particle_button.visible:
+  push_error("GAME FLUID DEVICE FAIL: production groove route");get_tree().quit(1);return
+ station.close_garage();menu.return_home()
+ if menu.mode!="HOME" or not menu.home.visible or not old_tile.visible or arc.visible:
+  push_error("GAME FLUID DEVICE FAIL: production return home");get_tree().quit(1);return
+ menu.free()
+ print("PRODUCTION WELD PASS | single menu, supported setpoints, flat and groove workpieces, hold and return home")
  get_tree().quit()
 func pose_door(amount:float):
  door_track.pose(amount)
@@ -1104,10 +1130,12 @@ func audio_loop(file:String)->AudioStreamPlayer:
  return player
 func update_audio(dt:float):
  if not is_instance_valid(arc_audio) or not is_instance_valid(gas_audio):return
- if solver.heat_on:postflow=2.5
+ var running:bool=solver.heat_on and not paused
+ if is_instance_valid(operator_ui) and operator_ui is MainMenu:running=operator_ui.arc_active()
+ if running:postflow=2.5
  else:postflow=maxf(0.0,postflow-dt)
- var arc_on=solver.heat_on and not paused and not audio_muted
- var gas_on=(solver.heat_on or postflow>0) and not paused and not audio_muted
+ var arc_on=running and not audio_muted
+ var gas_on=(running or postflow>0.0) and not audio_muted
  arc_audio.volume_db=move_toward(arc_audio.volume_db,-12.0 if arc_on else -80.0,dt*110.0)
  gas_audio.volume_db=move_toward(gas_audio.volume_db,-20.0 if gas_on else -80.0,dt*70.0)
 func update_visuals(upload:bool=true):
@@ -1308,7 +1336,7 @@ func make_hud():
  if visual:
   make_legacy_hud();return
  var layer=CanvasLayer.new();add_child(layer)
- operator_ui=HMI.new();layer.add_child(operator_ui);operator_ui.initialize(self)
+ operator_ui=MainMenu.new();layer.add_child(operator_ui);operator_ui.initialize(self)
 func make_legacy_hud():
  var layer=CanvasLayer.new();add_child(layer)
  var root=Control.new();layer.add_child(root);root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);root.mouse_filter=Control.MOUSE_FILTER_IGNORE
@@ -1387,8 +1415,12 @@ func make_legacy_hud():
  label(stack,"Drag: orbit  ·  Pinch: zoom  ·  Two fingers: pan",12,Color("#bfc9c6"))
 func _process(dt:float):
  if smoke or visual or field==null:return
- # Experimental gameplay owns its state and does not tick the legacy engine.
- if is_instance_valid(operator_ui) and operator_ui.mode=="EXPERIMENTAL_GAME":return
+ # Production station owns the workpiece, torch pose and simulation.
+ # Never advance or render the obsolete solver underneath it.
+ if is_instance_valid(operator_ui) and operator_ui is MainMenu:
+  update_audio(dt)
+  if operator_ui.mode=="HOME" and state_dirty:update_visuals()
+  return
  var begin:int=Time.get_ticks_usec() if perf_enabled else 0
  update_audio(dt)
  if is_instance_valid(operator_ui) and operator_ui.mode!="LIVE":
