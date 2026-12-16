@@ -102,6 +102,36 @@ class VolumeFluid:
  const CHUNKS:int=7
  const ISO:float=.5
  const CELL:float=.08
+ # Physical scale of the experimental bead-on-plate mode. Rendering uses
+ # CELL scene units; material calculations use MM_PER_CELL millimeters.
+ const MM_PER_CELL:float=1.5
+ const HEAT_CAPACITY:float=.0171
+ const SOLIDUS:float=1370.0
+ const LIQUIDUS:float=1450.0
+ const LATENT:float=6.8
+ const AMBIENT:float=20.0
+ const MELT_START:float=(SOLIDUS-AMBIENT)*HEAT_CAPACITY
+ const MELT_END:float=(LIQUIDUS-AMBIENT)*HEAT_CAPACITY+LATENT
+ var thermal_mode:bool=false
+ var amps:float=120.0
+ var volts:float=10.0
+ var rod_ipm:float=30.0
+ var rod_in:float=.035
+ var energy:=PackedFloat32Array()
+ var energy_next:=PackedFloat32Array()
+ var phase:=PackedFloat32Array()
+ var column_height:=PackedFloat32Array()
+ var head:=PackedFloat32Array()
+ var flow_x:=PackedFloat32Array()
+ var flow_z:=PackedFloat32Array()
+ var heat_weight:=PackedFloat32Array()
+ var peak_temp:float=AMBIENT
+ var liquid_columns:int=0
+ var input_j:float=0.0
+ var loss_j:float=0.0
+ var thermal_total:float=0.0
+ var feed_requested:float=0.0
+ var feed_rejected:float=0.0
  const CORNERS:Array[Vector3i]=[Vector3i(0,0,0),Vector3i(1,0,0),Vector3i(1,1,0),Vector3i(0,1,0),Vector3i(0,0,1),Vector3i(1,0,1),Vector3i(1,1,1),Vector3i(0,1,1)]
  const EDGES:Array[Vector2i]=[Vector2i(0,1),Vector2i(1,2),Vector2i(2,3),Vector2i(3,0),Vector2i(4,5),Vector2i(5,6),Vector2i(6,7),Vector2i(7,4),Vector2i(0,4),Vector2i(1,5),Vector2i(2,6),Vector2i(3,7)]
  var fill:=PackedFloat32Array()
@@ -153,6 +183,17 @@ class VolumeFluid:
   dirty_samples.resize(W);dirty_samples.fill(0)
   chunk_meshes.resize(CHUNKS);chunk_counts.resize(CHUNKS);chunk_counts.fill(0)
   rebuilt=0;mesh_cells=0;last_mesh_cells=0;total_triangles=0
+  energy.resize(W*D);energy.fill(0.0)
+  energy_next.resize(W*D);energy_next.fill(0.0)
+  phase.resize(W*D);phase.fill(0.0)
+  column_height.resize(W*D);column_height.fill(0.0)
+  head.resize(W*D);head.fill(0.0)
+  flow_x.resize(W*D);flow_x.fill(0.0)
+  flow_z.resize(W*D);flow_z.fill(0.0)
+  heat_weight.resize(W*D);heat_weight.fill(0.0)
+  for z in range(1,D-1):
+   for x in range(1,W-1):column_height[x+W*z]=3.0
+  peak_temp=AMBIENT;liquid_columns=0;input_j=0.0;loss_j=0.0;thermal_total=0.0;feed_requested=0.0;feed_rejected=0.0
 
  func mark_sample(x:int):
   # A quad owned at x uses lattice samples from x-1 through x+1.
@@ -170,8 +211,130 @@ class VolumeFluid:
   if q!=0.0:
    fill[i]-=q;fill[j]+=q
 
+ # Effective single-layer enthalpy model coupled to a volumetric
+ # occupancy grid. Surface-column momentum is a reduced-order game
+ # approximation, not a full 3-D pressure projection or validated GTAW CFD.
+ func temperature(e:float)->float:
+  if e<MELT_START:return AMBIENT+e/HEAT_CAPACITY
+  if e<MELT_END:return lerpf(SOLIDUS,LIQUIDUS,(e-MELT_START)/(MELT_END-MELT_START))
+  return LIQUIDUS+(e-MELT_END)/HEAT_CAPACITY
+
+ func write_column(c:int):
+  var x:int=c%W
+  @warning_ignore("integer_division")
+  var z:int=c/W
+  for y in range(1,H-1):
+   var i:int=at(x,y,z)
+   var v:float=clampf(column_height[c]-float(y-1),0.0,1.0)
+   var m:float=phase[c] if absf(float(y)-column_height[c])<=2.0 else 0.0
+   if fill[i]!=v or mobile[i]!=m:dirty_samples[x]=1
+   fill[i]=v;mobile[i]=m
+
+ func thermal_face(a:int,b:int,previous:float,dt:float)->float:
+  var mobility:float=minf(phase[a],phase[b])
+  if mobility<.001:return 0.0
+  var velocity:float=(previous+(head[a]-head[b])*18.0*dt)*exp(-7.0*dt)
+  var q:float=velocity*dt*mobility
+  # Preserve a solid support layer in this flat-plate prototype.
+  q=clampf(q,-minf(maxf(0.0,column_height[b]-2.0),float(H-2)-column_height[a]),minf(maxf(0.0,column_height[a]-2.0),float(H-2)-column_height[b]))
+  column_height[a]-=q;column_height[b]+=q
+  return velocity if absf(q)>1e-8 else 0.0
+
+ func advance_thermal(active:bool,pulse:bool,feed:bool,dt:float):
+  var start:int=Time.get_ticks_usec()
+  var weight_sum:float=0.0
+  var feed_sum:float=0.0
+  var center_z:float=(D-1)*.5
+  var power:float=.60*amps*volts if active else 0.0
+  var sigma:float=1.4
+  for z in range(1,D-1):
+   for x in range(1,W-1):
+    var c:int=x+W*z
+    var dx:float=x-source_x
+    var dz:float=z-center_z
+    var w:float=exp(-(dx*dx+dz*dz)/(2.0*sigma*sigma)) if active and absf(dx)<6.0 and absf(dz)<6.0 else 0.0
+    heat_weight[c]=w;weight_sum+=w
+  var supplied:float=power*dt
+  input_j+=supplied
+  peak_temp=AMBIENT;liquid_columns=0;thermal_total=0.0;moving=0.0;visited=0
+  for z in range(1,D-1):
+   for x in range(1,W-1):
+    var c:int=x+W*z
+    var e:float=energy[c]
+    # No-flux lateral boundaries, explicit stable conduction and
+    # effective sink to the unsolved colder thickness and surroundings.
+    var lap:float=0.0
+    if x>1:lap+=energy[c-1]-e
+    if x<W-2:lap+=energy[c+1]-e
+    if z>1:lap+=energy[c-W]-e
+    if z<D-2:lap+=energy[c+W]-e
+    var lost:float=e*.55*dt
+    var gained:float=supplied*heat_weight[c]/maxf(weight_sum,1e-9)
+    var next:float=maxf(0.0,e+1.6*lap*dt-lost+gained)
+    if next<.0001:lost+=next;next=0.0
+    energy_next[c]=next;loss_j+=lost;thermal_total+=next
+    var p:float=clampf((next-MELT_START)/(MELT_END-MELT_START),0.0,1.0)
+    phase[c]=p
+    if p>.001:liquid_columns+=1
+    peak_temp=maxf(peak_temp,temperature(next))
+    moving=maxf(moving,p)
+    visited+=1
+  var swap:PackedFloat32Array=energy;energy=energy_next;energy_next=swap
+  # Physical rod volume enters only where the receiving pool is molten.
+  # Unaccepted rod volume is recorded, never silently deposited cold.
+  var rod_area:float=PI*pow(rod_in*25.4*.5,2.0)
+  var incoming:float=rod_area*(rod_ipm*25.4/60.0*dt if feed and active else 0.0)/pow(MM_PER_CELL,3.0)
+  if pulse and active:incoming+=rod_area*2.0/pow(MM_PER_CELL,3.0)
+  feed_requested+=incoming
+  if incoming>0.0:
+   for z in range(1,D-1):
+    for x in range(1,W-1):
+     var c:int=x+W*z
+     var dx:float=x-source_x+.65
+     var dz:float=z-center_z
+     var w:float=exp(-(dx*dx+dz*dz)*.9)*phase[c] if absf(dx)<3.0 and absf(dz)<3.0 else 0.0
+     heat_weight[c]=w;feed_sum+=w
+   var accepted:float=0.0
+   if feed_sum>.01:
+    for z in range(1,D-1):
+     for x in range(1,W-1):
+      var c:int=x+W*z
+      var add:float=minf(float(H-2)-column_height[c],incoming*heat_weight[c]/feed_sum)
+      column_height[c]+=add;accepted+=add
+   expected+=accepted;feed_rejected+=incoming-accepted
+  # A curvature-sensitive surface head and damped face momentum replace
+  # direct occupancy diffusion. All exchanges use equal/opposite volume.
+  for z in range(1,D-1):
+   for x in range(1,W-1):
+    var c:int=x+W*z
+    var h:float=column_height[c]
+    var lap:float=column_height[c-1]+column_height[c+1]+column_height[c-W]+column_height[c+W]-4.0*h
+    head[c]=h-.65*lap
+  for zz in range(1,D-1):
+   for xx in range(1,W-1):
+    var x:int=xx if ticks%2==0 else W-1-xx
+    var z:int=zz if ticks%2==0 else D-1-zz
+    var c:int=x+W*z
+    if x<W-2:flow_x[c]=thermal_face(c,c+1,flow_x[c],dt)
+    if z<D-2:flow_z[c]=thermal_face(c,c+W,flow_z[c],dt)
+  total=0.0
+  for z in range(1,D-1):
+   for x in range(1,W-1):
+    var c:int=x+W*z
+    if not is_finite(column_height[c]) or column_height[c]<1.99999 or column_height[c]>H-2+.00001:
+     healthy=false;return
+    write_column(c)
+    for y in range(1,H-1):total+=fill[at(x,y,z)]
+  if absf(total-expected)>.01 or absf(thermal_total-(input_j-loss_j))>.1:
+   healthy=false;return
+  # Continue conduction and cooldown after the last liquid disappears.
+  moving=maxf(moving,.002 if peak_temp>25.0 else 0.0)
+  ticks+=1;cost_ms=(Time.get_ticks_usec()-start)*.001
+
  func advance(active:bool,pulse:bool,feed:bool=false,dt:float=.05):
   if not healthy:return
+  if thermal_mode:
+   advance_thermal(active,pulse,feed,dt);return
   var start:int=Time.get_ticks_usec()
   var step_scale:float=clampf(dt/.05,0.0,1.0)
   var response:float=1.0-pow(.75 if active else .94,step_scale)
@@ -369,6 +532,10 @@ var travel_speed:float=2.0
 var feed_on:bool=true
 var travel_button:Button
 var speed_button:Button
+var physics_button:Button
+var amps_button:Button
+var volts_button:Button
+var rod_button:Button
 var marker:MeshInstance3D
 var next_mesh_tick:int=0
 const SIM_DT:float=1.0/60.0
@@ -479,7 +646,7 @@ func _ready():
  fluid=SurfaceFluid.new();fluid.reset_state()
  surface_mat.set_shader_parameter("field",fluid.texture)
  surface_mat.set_shader_parameter("enabled",true)
- volume=VolumeFluid.new();volume.reset_state()
+ volume=VolumeFluid.new();volume.thermal_mode=true;volume.reset_state()
  volume_mesh=MeshInstance3D.new();scene.add_child(volume_mesh)
  volume_mat=ShaderMaterial.new()
  var volume_shader:=Shader.new()
@@ -511,6 +678,11 @@ void fragment(){
  filler_button=button(controls,"FILLER",func():pending_pulse=true)
  matte_button=button(controls,"MATTE OFF",func():matte=not matte)
  button(controls,"RESET",func():reset_state())
+ var settings=HBoxContainer.new();layout.add_child(settings)
+ physics_button=button(settings,"THERMAL",func():volume.thermal_mode=not volume.thermal_mode;reset_state())
+ amps_button=button(settings,"120 A",func():volume.amps=60.0 if volume.amps>=180.0 else volume.amps+30.0)
+ volts_button=button(settings,"10 V",func():volume.volts=8.0 if volume.volts>=14.0 else volume.volts+2.0)
+ rod_button=button(settings,"ROD 30 IPM",func():volume.rod_ipm=10.0 if volume.rod_ipm>=50.0 else volume.rod_ipm+10.0)
  status=Label.new();layout.add_child(status);refresh()
 func button(parent:Control,label:String,action:Callable)->Button:
  var b=Button.new();b.text=label;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.custom_minimum_size.y=36;parent.add_child(b);b.pressed.connect(action);return b
@@ -619,7 +791,13 @@ func refresh():
  arc_button.disabled=not ok
  travel_button.text="TRAVEL ON" if travel_mode else "TRAVEL OFF"
  travel_button.disabled=not volume_mode
- speed_button.text="SPD %.0f"%travel_speed
+ speed_button.text=("%.1f IPM"%(travel_speed*VolumeFluid.MM_PER_CELL*60.0/25.4)) if volume.thermal_mode and volume_mode else ("SPD %.0f"%travel_speed)
+ physics_button.text="THERMAL" if volume.thermal_mode else "LEGACY"
+ physics_button.disabled=not volume_mode
+ amps_button.text="%.0f A"%volume.amps;volts_button.text="%.0f V"%volume.volts
+ rod_button.text=".035 ROD %.0f IPM"%volume.rod_ipm
+ amps_button.disabled=not volume_mode or not volume.thermal_mode
+ volts_button.disabled=amps_button.disabled;rod_button.disabled=amps_button.disabled
  speed_button.disabled=not volume_mode or not travel_mode
  base_button.text=("FEED ON" if feed_on else "FEED OFF") if volume_mode else ("FINISH A" if style==0 else "FINISH B")
  marker.visible=volume_mode and travel_mode
@@ -627,6 +805,9 @@ func refresh():
  filler_button.disabled=not arc_on or not ok
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
  if volume_mode:
+  if volume.thermal_mode:
+   status.text=("%.0f FPS | sim %.0f Hz %.2f ms | mesh %.0f Hz | %.0f C | liquid %d | add %.2f | err %.5f"%[fps,simulation_hz,volume.cost_ms,mesh_hz,volume.peak_temp,volume.liquid_columns,volume.expected-volume.initial,absf(volume.total-volume.expected)]) if ok else "Thermal conservation check failed"
+   return
   status.text=("%.0f FPS | sim %.0f Hz %.2f ms | mesh %.0f Hz %.2f ms | upload %.2f | lag %.0f ms | drop %.2f s | err %.5f"%[fps,simulation_hz,volume.cost_ms,mesh_hz,volume.mesh_ms,mesh_upload_ms,maxi(0,volume.ticks-mesh_applied_tick)*SIM_DT*1000.0,dropped_time,absf(volume.total-volume.expected)]) if ok else "Volume conservation check failed"
   return
  status.text=("%.1f FPS | surface %.2f ms | steps %d | volume error %.5f | added %.3f"%[fps,fluid.cost_ms,fluid.ticks,absf(fluid.total-fluid.expected),fluid.expected-SurfaceFluid.REST*SurfaceFluid.N*SurfaceFluid.N]) if fluid.healthy else "Surface conservation check failed"
