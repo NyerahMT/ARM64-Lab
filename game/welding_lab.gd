@@ -432,6 +432,7 @@ func check_game_fluid():
  var ca:int=20+v.TW*16
  var cb:int=ca+1
  v.phase[ca]=1.0;v.phase[cb]=1.0
+ v.molten_depth[ca]=1.0;v.molten_depth[cb]=1.0
  var q0:float=v.thermal_face(ca,cb,0.0,1.0/60.0)
  v.surface_gamma[ca]=1.4;v.surface_gamma[cb]=1.6
  var q1:float=v.thermal_face(ca,cb,0.0,1.0/60.0)
@@ -451,13 +452,24 @@ func check_game_fluid():
  puddle.reset_state();v.amps=120.0;v.volts=10.0
  var max_liquid:int=0
  var max_temp:float=20.0
+ var max_resolved_depth:float=0.0
+ var max_subsurface:float=0.0
  for i in range(870):
   v.advance(true,false,true,1.0/60.0)
   v.source_x=minf(v.W-6,v.source_x+2.0/60.0)
   max_liquid=maxi(max_liquid,v.liquid_columns);max_temp=maxf(max_temp,v.peak_temp)
+  max_resolved_depth=maxf(max_resolved_depth,v.max_molten_mm)
+  if i%60==0:
+   for c in range(v.PLANE):max_subsurface=maxf(max_subsurface,v.depth_energy[c+v.PLANE])
  if not v.healthy or max_liquid<=0 or v.total<=cold_initial+1.0 or absf(v.input_j-10440.0)>.1:
   push_error("GAME FLUID DEVICE FAIL: heated travel or power accounting");get_tree().quit(1);return
+ if max_resolved_depth<=v.LAYER_MM or max_subsurface<=v.MELT_START or v.peak_fusion_mm>v.DEPTH_LAYERS*v.LAYER_MM:
+  push_error("GAME FLUID DEVICE FAIL: depth-resolved fusion | depth %.4f | below surface %.4f"%[max_resolved_depth,max_subsurface]);get_tree().quit(1);return
+ var recorded_fusion:float=v.peak_fusion_mm
  for i in range(1200):v.advance(false,false,false,1.0/60.0)
+ if v.max_molten_mm>.001 or v.peak_fusion_mm<recorded_fusion:
+  push_error("GAME FLUID DEVICE FAIL: fusion history or depth freeze");get_tree().quit(1);return
+ print("VOLUMETRIC FUSION PASS | layers ",v.DEPTH_LAYERS," | max molten mm ",max_resolved_depth," | frozen fusion mm ",v.peak_fusion_mm," | subsurface enthalpy ",max_subsurface)
  var thermal_frozen:PackedFloat32Array=v.column_height.duplicate()
  for i in range(30):v.advance(false,false,false,1.0/60.0)
  puddle.rebuild_chunks()
