@@ -1,4 +1,5 @@
 extends Control
+# Device checkpoint: stationary volume and height comparison modes.
 # Conservative free-surface game fluid. All quantities are game units.
 # Height is the actual visible surface, not passive dye. This is not a
 # calibrated process model, a 3-D volume solver, or a metallurgy model.
