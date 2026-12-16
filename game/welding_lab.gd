@@ -437,7 +437,7 @@ func check_game_fluid():
  var thermal_frozen:PackedFloat32Array=v.column_height.duplicate()
  for i in range(30):v.advance(false,false,false,1.0/60.0)
  puddle.rebuild_chunks()
- if not v.healthy or v.liquid_columns!=0 or v.column_height!=thermal_frozen or absf(v.total-v.expected)>.01 or not check_chunk_mesh(puddle):
+ if not v.healthy or v.liquid_columns!=0 or is_finite(v.front_edge((v.D-1)*.5)) or v.column_height!=thermal_frozen or absf(v.total-v.expected)>.01 or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: thermal freeze or mesh equivalence");get_tree().quit(1);return
  print("THERMAL WELD PASS | peak C ",max_temp," | liquid columns ",max_liquid," | added cells ",v.total-cold_initial," | rejected ",v.feed_rejected," | energy error ",absf(v.thermal_total-(v.input_j-v.loss_j)))
  # Test a small height change spanning a chunk boundary. Surface indices
@@ -470,10 +470,25 @@ func check_game_fluid():
  var previous_center:float=0.0
  var max_jump:float=0.0
  var sample_count_slow:int=0
+ var front_count:int=0
+ var previous_front:float=0.0
+ var first_front:float=0.0
+ var last_front:float=0.0
+ var max_front_jump:float=0.0
+ var moving_front_samples:int=0
+ var travel_cells_per_second:float=3.5*25.4/(60.0*v.MM_PER_CELL)
  for i in range(480):
   v.advance(true,false,true,1.0/60.0)
-  v.source_x+=1.0/60.0
+  v.source_x+=travel_cells_per_second/60.0
   if i<240:continue
+  var edge:float=v.front_edge((v.D-1)*.5)
+  if is_finite(edge):
+   if front_count==0:first_front=edge
+   else:
+    var step_size:float=absf(edge-previous_front)
+    max_front_jump=maxf(max_front_jump,step_size)
+    if step_size>.001:moving_front_samples+=1
+   previous_front=edge;last_front=edge;front_count+=1
   var weighted:float=0.0
   var weight:float=0.0
   for z in range(1,v.TD-1):
@@ -487,6 +502,9 @@ func check_game_fluid():
  if not v.healthy or sample_count_slow<200 or max_jump>.10 or v.total<=v.initial:
   push_error("GAME FLUID DEVICE FAIL: slow thermal travel continuity");get_tree().quit(1);return
  print("SLOW THERMAL TRAVEL PASS | refined ",v.TW,"x",v.TD," | phase centroid max step ",max_jump," | samples ",sample_count_slow)
+ if front_count<200 or moving_front_samples<180 or max_front_jump>.10 or last_front-first_front<2.0:
+  push_error("GAME FLUID DEVICE FAIL: implicit front continuity | count=%d moved=%d jump=%.5f travel=%.5f"%[front_count,moving_front_samples,max_front_jump,last_front-first_front]);get_tree().quit(1);return
+ print("IMPLICIT FRONT PASS | 3.5 IPM | max step mm ",max_front_jump*v.MM_PER_CELL," | moving samples ",moving_front_samples," | travel mm ",(last_front-first_front)*v.MM_PER_CELL)
  v.thermal_mode=false;puddle.reset_state()
  puddle.toggle_travel()
  puddle.switch_mode()
