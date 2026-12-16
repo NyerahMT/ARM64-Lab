@@ -124,6 +124,11 @@ class VolumeFluid:
  var energy:=PackedFloat32Array()
  var energy_next:=PackedFloat32Array()
  var phase:=PackedFloat32Array()
+ # Signed distance proxy in coarse-cell units: positive inside molten
+ # material. The zero contour is independent of the surface mesh.
+ var front_phi:=PackedFloat32Array()
+ var front_next:=PackedFloat32Array()
+ var front_source_x:float=0.0
  var column_height:=PackedFloat32Array()
  var head:=PackedFloat32Array()
  var flow_x:=PackedFloat32Array()
@@ -190,6 +195,9 @@ class VolumeFluid:
   energy.resize(TW*TD);energy.fill(0.0)
   energy_next.resize(TW*TD);energy_next.fill(0.0)
   phase.resize(TW*TD);phase.fill(0.0)
+  front_phi.resize(TW*TD);front_phi.fill(-2.0)
+  front_next.resize(TW*TD);front_next.fill(-2.0)
+  front_source_x=source_x
   column_height.resize(TW*TD);column_height.fill(0.0)
   head.resize(TW*TD);head.fill(0.0)
   flow_x.resize(TW*TD);flow_x.fill(0.0)
@@ -244,6 +252,58 @@ class VolumeFluid:
   if absf(q)>1e-8:write_column(a);write_column(b)
   column_height[a]-=q;column_height[b]+=q
   return velocity if absf(q)>1e-8 else 0.0
+
+ # Bilinear backtrace of the previous implicit field. This predictor
+ # is corrected against the enthalpy solution, not used to move mass.
+ func front_backtrace(x:float,z:float)->float:
+  x=clampf(x,1.0,float(TW-2));z=clampf(z,1.0,float(TD-2))
+  var ix:int=floori(x);var iz:int=floori(z)
+  var jx:int=mini(ix+1,TW-2);var jz:int=mini(iz+1,TD-2)
+  return lerpf(lerpf(front_phi[ix+TW*iz],front_phi[jx+TW*iz],x-ix),lerpf(front_phi[ix+TW*jz],front_phi[jx+TW*jz],x-ix),z-iz)
+
+ func advance_front(active:bool,dt:float):
+  var drift:float=clampf(source_x-front_source_x,-.25,.25) if active and ticks>0 else 0.0
+  front_source_x=source_x
+  for z in range(1,TD-1):
+   for x in range(1,TW-1):
+    var c:int=x+TW*z
+    var e:float=energy[c]
+    if e<MELT_START-8.0 and front_phi[c]<-.5:
+     front_next[c]=-2.0;continue
+    # Reinitialize in a narrow band using the local enthalpy gradient.
+    # Away from the band the sign is sufficient. Thermal accounting
+    # and phase-dependent feed/flux continue to use the original field.
+    var gx:float=(energy[c+1]-energy[c-1])*.5*REFINE
+    var gz:float=(energy[c+TW]-energy[c-TW])*.5*REFINE
+    var gradient:float=maxf(sqrt(gx*gx+gz*gz),1.0)
+    var target:float=clampf((e-MELT_START)/gradient,-2.0,2.0)
+    var vx:float=clampf(.5*(flow_x[c]+flow_x[c-1])*phase[c],-2.0,2.0)
+    var vz:float=clampf(.5*(flow_z[c]+flow_z[c-TW])*phase[c],-2.0,2.0)
+    var predicted:float=front_backtrace(x-(drift+vx*dt)*REFINE,z-vz*dt*REFINE)
+    # Bound the predictor to 0.08 coarse cells (0.12 mm) of the
+    # thermally reconstructed interface; never maintain a cold pool.
+    front_next[c]=clampf(lerpf(predicted,target,.70),target-.08,target+.08) if absf(target)<1.5 else target
+  var previous:PackedFloat32Array=front_phi;front_phi=front_next;front_next=previous
+  if liquid_columns==0:front_phi.fill(-2.0)
+
+ # CPU equivalent of the fragment shader's continuous cubic contour.
+ func front_distance(x:float,z:float)->float:
+  return column_sample(front_phi,x,z)
+
+ func front_edge(z:float)->float:
+  var hi:float=fine_coord(TW-2)
+  var high_value:float=front_distance(hi,z)
+  if high_value>=0.0:return hi
+  for x in range(TW-3,0,-1):
+   var lo:float=fine_coord(x)
+   if front_distance(lo,z)>=0.0:
+    for iteration in range(12):
+     var mid:float=(lo+hi)*.5
+     if front_distance(mid,z)>=0.0:lo=mid
+     else:hi=mid
+    return (lo+hi)*.5
+   hi=lo
+  return -INF
 
  func advance_thermal(active:bool,pulse:bool,feed:bool,dt:float):
   var start:int=Time.get_ticks_usec()
@@ -333,6 +393,7 @@ class VolumeFluid:
     total+=column_height[c]*AREA_SCALE
   if absf(total-expected)>.01 or absf(thermal_total-(input_j-loss_j))>.1:
    healthy=false;return
+  advance_front(active,dt)
   # Continue conduction and cooldown after the last liquid disappears.
   moving=maxf(moving,.002 if peak_temp>25.0 else 0.0)
   ticks+=1;cost_ms=(Time.get_ticks_usec()-start)*.001
@@ -673,6 +734,8 @@ var reference_mesh:MeshInstance3D
 var reference_body:MeshInstance3D
 var mode_button:Button
 var volume_mat:ShaderMaterial
+var front_texture:ImageTexture
+var front_texture_tick:int=-1
 var surface_mat:ShaderMaterial
 var camera:Camera3D
 var view:Control
@@ -786,14 +849,51 @@ func _ready():
  var volume_shader:=Shader.new()
  volume_shader.code="""shader_type spatial;
 uniform bool matte=false;
+uniform bool thermal_front=false;
+uniform sampler2D front_field : filter_nearest, repeat_disable;
+uniform vec2 front_size=vec2(78.0,34.0);
+varying vec2 front_coord;
+void vertex(){
+ front_coord=VERTEX.xz/0.08+vec2(19.5,8.5);
+}
+float cubic(float a,float b,float c,float d,float t){
+ float delta=c-b;
+ float left=b-a;
+ float right=d-c;
+ float m0=left*delta>0.0?2.0*left*delta/(left+delta):0.0;
+ float m1=right*delta>0.0?2.0*right*delta/(right+delta):0.0;
+ float t2=t*t;
+ float t3=t2*t;
+ return (2.0*t3-3.0*t2+1.0)*b+(t3-2.0*t2+t)*m0+(-2.0*t3+3.0*t2)*c+(t3-t2)*m1;
+}
+float phi_tex(vec2 p){
+ return textureLod(front_field,(clamp(p,vec2(1.0),front_size-2.0)+0.5)/front_size,0.0).r;
+}
+float phi_row(vec2 p,float t){
+ return cubic(phi_tex(p-vec2(1.0,0.0)),phi_tex(p),phi_tex(p+vec2(1.0,0.0)),phi_tex(p+vec2(2.0,0.0)),t);
+}
+float front_distance(vec2 q){
+ vec2 p=clamp((q-0.5)*2.0+0.5,vec2(1.0),front_size-2.0);
+ vec2 base=floor(p);
+ vec2 f=fract(p);
+ return cubic(phi_row(base-vec2(0.0,1.0),f.x),phi_row(base,f.x),phi_row(base+vec2(0.0,1.0),f.x),phi_row(base+vec2(0.0,2.0),f.x),f.y);
+}
 void fragment(){
  float live=smoothstep(.01,.45,COLOR.r);
+ if(thermal_front){
+  // The molten boundary is a continuous zero contour evaluated at
+  // each fragment, not a threshold of the mesh's vertex colors.
+  float distance=front_distance(front_coord);
+  float aa=clamp(fwidth(distance),0.035,0.12);
+  live=smoothstep(-aa,aa,distance);
+ }
  ALBEDO=mix(vec3(.27,.30,.33),vec3(.54,.57,.60),live);
  METALLIC=matte?0.0:mix(.70,.94,live);
  ROUGHNESS=matte?.85:mix(.43,.14,live);
 }
 """
  volume_mat.shader=volume_shader;volume_mesh.material_override=volume_mat
+ volume_mat.set_shader_parameter("front_size",Vector2(VolumeFluid.TW,VolumeFluid.TD))
  for c in range(VolumeFluid.CHUNKS):
   var node:=MeshInstance3D.new();node.material_override=volume_mat
   volume_mesh.add_child(node);chunk_nodes.append(node)
@@ -901,6 +1001,7 @@ func reset_state():
  if volume_mode:
   collect_mesh(true,true)
   volume.reset_state();mesh_applied_tick=0;mesh_job_tick=0
+  front_texture_tick=-1
   if travel_mode:volume.source_x=5.0
   rebuild_chunks(true)
  else:fluid.reset_state()
@@ -977,8 +1078,22 @@ func update_garage_pose():
  garage.update_camera(p)
  if is_instance_valid(gap_button):gap_button.text="GAP %.1f mm"%garage_gap_mm
 
+# Publish on the render thread. A compact scalar texture allows the
+# optical front to update independently of the asynchronous mesh.
+func publish_front():
+ volume_mat.set_shader_parameter("thermal_front",volume.thermal_mode)
+ if not volume.thermal_mode:return
+ if front_texture!=null and front_texture_tick==volume.ticks:return
+ var img:=Image.create_from_data(VolumeFluid.TW,VolumeFluid.TD,false,Image.FORMAT_RF,volume.front_phi.to_byte_array())
+ if front_texture==null:
+  front_texture=ImageTexture.create_from_image(img)
+  volume_mat.set_shader_parameter("front_field",front_texture)
+ else:front_texture.update(img)
+ front_texture_tick=volume.ticks
+
 func refresh():
  update_garage_pose()
+ publish_front()
  surface_mat.set_shader_parameter("active",arc_on)
  surface_mat.set_shader_parameter("enabled",fluid.healthy)
  surface_mat.set_shader_parameter("style",style)
