@@ -98,6 +98,8 @@ class VolumeFluid:
  const H:int=12
  const D:int=18
  const COUNT:int=W*H*D
+ const CHUNK:int=6
+ const CHUNKS:int=7
  const ISO:float=.5
  const CELL:float=.08
  const CORNERS:Array[Vector3i]=[Vector3i(0,0,0),Vector3i(1,0,0),Vector3i(1,1,0),Vector3i(0,1,0),Vector3i(0,0,1),Vector3i(1,0,1),Vector3i(1,1,1),Vector3i(0,1,1)]
@@ -107,6 +109,13 @@ class VolumeFluid:
  var active_max:int=-1
  var source_x:float=(W-1)*.5
  var visited:int=0
+ var dirty:=PackedByteArray()
+ var chunk_meshes:Array[ArrayMesh]=[]
+ var chunk_counts:=PackedInt32Array()
+ var rebuilt:int=0
+ var mesh_cells:int=0
+ var last_mesh_cells:int=0
+ var total_triangles:int=0
  var mixed:=PackedInt32Array()
  var values:=PackedFloat32Array()
  var offsets:PackedInt32Array=PackedInt32Array([0,1,1+W,W,W*H,1+W*H,1+W+W*H,W+W*H])
@@ -139,13 +148,27 @@ class VolumeFluid:
      fill[at(x,y,z)]=1.0;total+=1.0
   initial=total;expected=total;moving=0.0;ticks=0;healthy=true;cost_ms=0.0
   active_min=W;active_max=-1;source_x=(W-1)*.5;visited=0;values.resize(8)
+  dirty.resize(CHUNKS);dirty.fill(1)
+  chunk_meshes.resize(CHUNKS);chunk_counts.resize(CHUNKS);chunk_counts.fill(0)
+  rebuilt=0;mesh_cells=0;last_mesh_cells=0;total_triangles=0
+
+ func mark_sample(x:int):
+  # A quad owned at x uses lattice samples from x-1 through x+1.
+  @warning_ignore("integer_division")
+  var first:int=maxi(0,x-1)/CHUNK
+  @warning_ignore("integer_division")
+  var last:int=mini(W-2,x+1)/CHUNK
+  for c in range(first,last+1):dirty[c]=1
 
  func transfer(i:int,j:int,bias:float):
   var m:float=minf(mobile[i],mobile[j])
   if m<.001:return
   var q:float=(.13*(fill[i]-fill[j])+bias)*m
   q=clampf(q,-minf(fill[j],1.0-fill[i]),minf(fill[i],1.0-fill[j]))
-  fill[i]-=q;fill[j]+=q
+  if q!=0.0:
+   fill[i]-=q;fill[j]+=q
+   mark_sample(i%W)
+   if i%W!=j%W:mark_sample(j%W)
 
  func advance(active:bool,pulse:bool,feed:bool=false):
   if not healthy:return
@@ -167,15 +190,18 @@ class VolumeFluid:
      var i:int=at(x,y,z)
      var dx:float=x-source_x
      var target:float=exp(-(dx*dx+dy*dy+dz*dz)*.15) if active else 0.0
+     var old_mobile:float=mobile[i]
      mobile[i]=lerpf(mobile[i],target,.25 if active else .06)
      if mobile[i]<.001:mobile[i]=0.0
      else:
       next_lo=mini(next_lo,x);next_hi=maxi(next_hi,x)
+     if mobile[i]!=old_mobile:mark_sample(x)
      moving=maxf(moving,mobile[i]);visited+=1
      if (pulse or feed) and y>=4 and y<=6 and absf(dx)<4.0:
       var rate:float=.32 if pulse else .085
       var add:float=minf(1.0-fill[i],rate*exp(-(dx*dx+(dy-2.0)*(dy-2.0)+(dz-1.0)*(dz-1.0))*.7))
-      fill[i]+=add;expected+=add
+      if add>0.0:
+       fill[i]+=add;expected+=add;mark_sample(x)
   for zz in range(1,D-1):
    for yy in range(1,H-1):
     for xx in range(lo,hi+1):
@@ -209,13 +235,15 @@ class VolumeFluid:
   else:
    triangles.append_array(PackedInt32Array([a,b,c,a,c,d]))
 
- func make_mesh()->ArrayMesh:
+ func make_mesh(owner_lo:int=0,owner_hi:int=W-2)->ArrayMesh:
   var start:int=Time.get_ticks_usec()
+  var sample_lo:int=maxi(0,owner_lo-1)
+  mesh_cells=(owner_hi-sample_lo+1)*(H-1)*(D-1)
   ids.fill(-1);vertices.clear();normals.clear();colors.clear();triangles.clear();mixed.clear()
   # Surface nets: one averaged edge-crossing vertex per mixed cube.
   for z in range(D-1):
    for y in range(H-1):
-    for x in range(W-1):
+    for x in range(sample_lo,owner_hi+1):
      var base:int=at(x,y,z)
      var mask:int=0
      for k in range(8):
@@ -248,6 +276,7 @@ class VolumeFluid:
    @warning_ignore("integer_division")
    var y:int=(i/W)%H
    var x:int=i%W
+   if x<owner_lo or x>owner_hi:continue
    var inside:bool=fill[i]>=ISO
    var sign_dir:float=1.0 if inside else -1.0
    if y>0 and z>0 and inside!=(fill[i+1]>=ISO):
@@ -267,6 +296,25 @@ class VolumeFluid:
   mesh_ms=(Time.get_ticks_usec()-start)*.001
   return mesh
 
+ func update_chunks(force:bool=false)->Array[int]:
+  var start:int=Time.get_ticks_usec()
+  var changed:Array[int]=[]
+  last_mesh_cells=0
+  for c in range(CHUNKS):
+   if not force and dirty[c]==0:continue
+   var lo:int=c*CHUNK
+   var hi:int=mini(W-2,lo+CHUNK-1)
+   chunk_meshes[c]=make_mesh(lo,hi)
+   @warning_ignore("integer_division")
+   chunk_counts[c]=triangles.size()/3
+   last_mesh_cells+=mesh_cells
+   dirty[c]=0;changed.append(c)
+  rebuilt=changed.size()
+  total_triangles=0
+  for n in chunk_counts:total_triangles+=n
+  mesh_ms=(Time.get_ticks_usec()-start)*.001
+  return changed
+
 signal exit_requested
 var fluid:SurfaceFluid
 var volume:VolumeFluid
@@ -279,6 +327,7 @@ var speed_button:Button
 var marker:MeshInstance3D
 var next_mesh_tick:int=0
 var volume_mesh:MeshInstance3D
+var chunk_nodes:Array[MeshInstance3D]=[]
 var reference_mesh:MeshInstance3D
 var reference_body:MeshInstance3D
 var mode_button:Button
@@ -381,7 +430,10 @@ void fragment(){
 }
 """
  volume_mat.shader=volume_shader;volume_mesh.material_override=volume_mat
- volume_mesh.mesh=volume.make_mesh()
+ for c in range(VolumeFluid.CHUNKS):
+  var node:=MeshInstance3D.new();node.material_override=volume_mat
+  volume_mesh.add_child(node);chunk_nodes.append(node)
+ rebuild_chunks(true)
  marker=MeshInstance3D.new()
  var marker_shape:=SphereMesh.new();marker_shape.radius=.025;marker_shape.height=.05;marker.mesh=marker_shape
  var marker_mat:=StandardMaterial3D.new();marker_mat.shading_mode=BaseMaterial3D.SHADING_MODE_UNSHADED;marker_mat.albedo_color=Color("#f8ba59");marker.material_override=marker_mat
@@ -399,6 +451,9 @@ void fragment(){
  status=Label.new();layout.add_child(status);refresh()
 func button(parent:Control,label:String,action:Callable)->Button:
  var b=Button.new();b.text=label;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.custom_minimum_size.y=36;parent.add_child(b);b.pressed.connect(action);return b
+func rebuild_chunks(force:bool=false):
+ for c in volume.update_chunks(force):
+  chunk_nodes[c].mesh=volume.chunk_meshes[c]
 func switch_mode():
  arc_on=false;pending_pulse=false;clock=0.0
  volume_mode=not volume_mode
@@ -417,7 +472,7 @@ func reset_state():
  if volume_mode:
   volume.reset_state()
   if travel_mode:volume.source_x=5.0
-  volume_mesh.mesh=volume.make_mesh()
+  rebuild_chunks(true)
  else:fluid.reset_state()
 func tick():
  if volume_mode:
@@ -427,7 +482,7 @@ func tick():
    volume.source_x=minf(VolumeFluid.W-6,volume.source_x+travel_speed/20.0)
    if volume.source_x>=VolumeFluid.W-6:arc_on=false
   if volume.healthy and (volume.ticks>=next_mesh_tick or (was_moving and volume.moving<=.001) or pending_pulse):
-   volume_mesh.mesh=volume.make_mesh()
+   rebuild_chunks()
    next_mesh_tick=volume.ticks+4
  else:fluid.advance(arc_on,pending_pulse)
  pending_pulse=false
@@ -465,7 +520,7 @@ func refresh():
  filler_button.disabled=not arc_on or not ok
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
  if volume_mode:
-  status.text=("%.1f FPS | volume %.2f ms | mesh %.2f ms | cells %d | X %.1f | err %.5f | add %.2f"%[fps,volume.cost_ms,volume.mesh_ms,volume.visited,volume.source_x,absf(volume.total-volume.expected),volume.expected-volume.initial]) if ok else "Volume conservation check failed"
+  status.text=("%.1f FPS | volume %.2f ms | mesh %.2f ms | chunks %d/%d | mesh cells %d | X %.1f | err %.5f | add %.2f"%[fps,volume.cost_ms,volume.mesh_ms,volume.rebuilt,VolumeFluid.CHUNKS,volume.last_mesh_cells,volume.source_x,absf(volume.total-volume.expected),volume.expected-volume.initial]) if ok else "Volume conservation check failed"
   return
  status.text=("%.1f FPS | surface %.2f ms | steps %d | volume error %.5f | added %.3f"%[fps,fluid.cost_ms,fluid.ticks,absf(fluid.total-fluid.expected),fluid.expected-SurfaceFluid.REST*SurfaceFluid.N*SurfaceFluid.N]) if fluid.healthy else "Surface conservation check failed"
 func _process(dt:float):
