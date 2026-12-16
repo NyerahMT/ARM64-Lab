@@ -287,7 +287,7 @@ func build_home():
  txt(v,"Select an operating mode. The arc remains off until START.",17)
  var r=row(v)
  key(r,"WELD / LEGACY",func():arm_program(),Color("#44484a"),42)
- key(r,"EXPERIMENTAL GAME",func():open_experimental_game(),Color("#31583e"),42)
+ key(r,"WELD / THERMAL",func():open_thermal_weld(),Color("#31583e"),42)
  key(r,"PUDDLE LAB",func():open_stationary_game(),Color("#31583e"),42)
  key(r,"EDIT PROGRAM",func():open_setup(),Color("#44484a"),42)
  r=row(v)
@@ -298,6 +298,20 @@ func build_home():
  key(r,"NEW ROTATING PIPE",func():open_pipe_setup(),Color("#44484a"),34)
  workpiece_label=txt(v,"304L stainless  /  Plate  /  .035 in filler",15)
  txt(v,"Program setup, live control and review use the same physical simulation.",14,Color("#a5b6c6"))
+
+func open_thermal_weld():
+ if test_mode or emergency or lab.solver.heat_on:return
+ if lab.solver.pipe_mode():
+  event_log("Thermal weld currently supports flat plate only");return
+ halt();lab.paused=true
+ show_page("EXPERIMENTAL_GAME")
+ var backend=preload("res://weld_stationary_game.gd").new()
+ backend.garage=lab
+ add_child(backend)
+ backend.exit_requested.connect(func():
+  backend.hide();backend.process_mode=Node.PROCESS_MODE_DISABLED;backend.queue_free()
+  show_page("HOME")
+ )
 
 func open_experimental_game():
  if test_mode or lab.solver.heat_on:return
