@@ -152,6 +152,14 @@ func heat_step(dt:float,power:float):
  supplied_j+=input
  for i in bins:
   var t:float=cell_temp[i]
+  # Exactly ambient pairs exchange zero energy. Retain cold neighbors
+  # of hot cells so conductive flux across the thermal front is intact.
+  if t==AMBIENT:
+   var warm_neighbor:bool=false
+   for direction in DIRS:
+    if float(cell_temp.get(neighbor(i,direction),AMBIENT))>AMBIENT:
+     warm_neighbor=true;break
+   if not warm_neighbor and not exposure.has(i):continue
   var exposed:int=0
   for axis in range(6):
    var j:int=neighbor(i,DIRS[axis])
@@ -170,6 +178,7 @@ func heat_step(dt:float,power:float):
  # average. Particle enthalpy subsequently travels with moving metal.
  peak_temp=AMBIENT
  for i in bins:
+  if not delta.has(i) and float(cell_heat[i])==0.0:continue
   var e:float=(float(cell_heat[i])+float(delta.get(i,0.0)))/float(density[i])
   if e<-.000001 or not is_finite(e):healthy=false
   e=maxf(0.0,e)
@@ -472,8 +481,9 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   rebuild_bins()
   heat_step(sub,.60*amps*volts)
   if rod_ipm>0.0 or pulse:
+   var old_count:int=p.size()
    inject_rod(sub,rod_ipm,diameter_mm,pulse and steps==0)
-   rebuild_bins()
+   if p.size()!=old_count:rebuild_bins()
   classify()
   pressure_step(sub,amps)
   advect(sub)
@@ -488,6 +498,19 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
  energy_error=absf(energy-(supplied_j-lost_j))
  if mass_error>1e-5 or energy_error>.02:healthy=false
  cost_ms=(Time.get_ticks_usec()-start)*.001
+
+# Immutable presentation copy. No worker-owned dictionaries or arrays
+# are mutated by the scene thread.
+func presentation():
+ var copy= get_script().new()
+ copy.p=p.duplicate();copy.vol=vol.duplicate();copy.h=h.duplicate()
+ copy.filler=filler.duplicate();copy.ever_molten=ever_molten.duplicate()
+ copy.arc_x=arc_x;copy.arc_z=arc_z;copy.plate_top=plate_top;copy.plate_bottom=plate_bottom
+ copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
+ copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
+ copy.ticks=ticks;copy.dropped_time=dropped_time
+ copy.bins=bins.duplicate(true);copy.surface=surface.duplicate()
+ return copy
 
 func height_at(x:float,z:float)->float:
  var top:float=plate_bottom
