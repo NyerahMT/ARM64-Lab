@@ -481,9 +481,9 @@ func check_game_fluid():
  # Exercise the actual garage torch, plasma mesh, camera and world-space
  # coupon binding with a lightweight backing fixture; no legacy advance.
  solver.heat_on=false;paused=true
- plate_body=MeshInstance3D.new();add_child(plate_body)
+ var backing_node:=MeshInstance3D.new();add_child(backing_node);plate_body=backing_node
  var backing:=BoxMesh.new();backing.size=Vector3(.3048,.0234,.2032)
- plate_body.mesh=backing;plate_body.position=ORIGIN+Vector3(0,-.0137,0)
+ backing_node.mesh=backing;backing_node.position=ORIGIN+Vector3(0,-.0137,0)
  var old_tile:=MeshInstance3D.new();add_child(old_tile);plate_tiles.append(old_tile)
  build_torch()
  camera=Camera3D.new();add_child(camera);camera.current=true
