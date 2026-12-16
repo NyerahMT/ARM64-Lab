@@ -244,7 +244,9 @@ func heat_step(dt:float,power:float):
    var q:Vector3=(Vector3(c)+Vector3.ONE*.5)*DX
    var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
    if r2>=64.0:continue
-   var beam:float=exp(-r2/(2.0*2.1*2.1))
+   # Nominal effective arc footprint, smaller than the previous 2.1 mm
+   # standard deviation which spread power across both cold shoulders.
+   var beam:float=exp(-r2/(2.0*1.4*1.4))
    # Fractional coverage allows the beam to reach lower exposed metal
    # through partially occupied bevel cells. This is a vertical beam
    # approximation, not a resolved plasma ray trace.
