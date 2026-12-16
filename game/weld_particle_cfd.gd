@@ -87,6 +87,8 @@ var plate_top:float=6.75
 var rod_pending:float=0.0
 var uncaptured_volume:float=0.0
 var arc_x:float=4.5
+var arc_elapsed:float=0.0
+var physical_steps:int=0
 var arc_z:float=NZ*DX*.5
 var dropped_time:float=0.0
 
@@ -141,7 +143,7 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  p.clear();origin.clear();v.clear();vol.clear();h.clear();filler.clear();ever_molten.clear();backing.clear()
  initial_volume=0.0;added_volume=0.0;supplied_j=0.0;lost_j=0.0;rod_pending=0.0;uncaptured_volume=0.0
  energy_error=0.0;mass_error=0.0;peak_temp=AMBIENT;liquid_count=0;divergence=0.0
- max_velocity=0.0;ticks=0;healthy=true;arc_x=4.5;cost_ms=0.0;dropped_time=0.0
+ max_velocity=0.0;ticks=0;healthy=true;arc_x=4.5;cost_ms=0.0;dropped_time=0.0;arc_elapsed=0.0;physical_steps=0
  # Integrate partial bevel cells by quadrature, never fill the cut with
  # cold stock. Boundary packets carry fractional physical volume.
  for z in range(1,NZ-1):
@@ -488,7 +490,7 @@ func mesh_arrays()->Array:
  return a
 
 func pressure_step(dt:float,amps:float):
- face_velocity.clear();pressure.clear();external.clear()
+ face_velocity.clear();pressure.clear();external.clear();normals.clear()
  if liquid.is_empty():return
  var alpha:float=dt*1e6/(RHO*DX)
  for i in liquid:
@@ -507,6 +509,7 @@ func pressure_step(dt:float,amps:float):
    var tj:float=float(cell_temp.get(j,t))
    grad+=Vector3(DIRS[axis])*(tj-t)/(2.0*DX)
   var normal:Vector3=normal_at(i)
+  normals[i]=normal
   var tangent:Vector3=grad-normal*grad.dot(normal)
   var shear:Vector3=tangent*(DGAMMA_DT*1000.0) if exposed else Vector3.ZERO
   # Viscous momentum diffusion and thermocapillary surface traction.
@@ -516,11 +519,12 @@ func pressure_step(dt:float,amps:float):
   pressure[i]=0.0
  for i in liquid:
   var u:Vector3=velocity[i]
-  var norm:Vector3=normal_at(i)
+  var norm:Vector3=normals[i]
   var curvature:float=0.0
   for axis in range(6):
    var j:int=adjacent(i,axis)
-   curvature+=normal_at(j).dot(Vector3(DIRS[axis]))
+   if not normals.has(j):normals[j]=normal_at(j)
+   curvature+=Vector3(normals[j]).dot(Vector3(DIRS[axis]))
   curvature=clampf(curvature/(2.0*DX*.001),-2.0/(DX*.001),2.0/(DX*.001))
   var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
   var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
@@ -631,7 +635,7 @@ func advect(dt:float):
   if idx(cell(p[j]))!=here:changed.append(j)
  relocate(changed)
 
-func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool):
+func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool,travel_mm_s:float=0.0,preheat_seconds:float=0.0):
  if not healthy:return
  var start:int=Time.get_ticks_usec()
  ensure_bins()
@@ -640,12 +644,19 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
  var steps:int=0
  while left>1e-8 and steps<24:
   var sub:float=minf(left,minf(DT_MAX,.35*DX/maxf(max_velocity,1.0)))
+  var heating:bool=amps>0.0 and volts>0.0
+  var traveling:bool=heating and arc_elapsed>=preheat_seconds
+  # Split the preheat boundary rather than moving the source in render
+  # frame jumps. Each physical step sees its correct continuous X.
+  if heating and not traveling:sub=minf(sub,preheat_seconds-arc_elapsed)
   heat_step(sub,.60*amps*volts)
-  if rod_ipm>0.0 or pulse:inject_rod(sub,rod_ipm,diameter_mm,pulse and steps==0)
+  if (traveling and rod_ipm>0.0) or (heating and pulse):inject_rod(sub,rod_ipm if traveling else 0.0,diameter_mm,pulse and steps==0)
   classify()
   pressure_step(sub,amps)
   advect(sub)
-  left-=sub;steps+=1
+  if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*sub)
+  if heating:arc_elapsed+=sub
+  left-=sub;steps+=1;physical_steps+=1
  dropped_time+=maxf(left,0.0)
  ticks+=1
  var total:float=0.0;var energy:float=0.0
@@ -667,7 +678,7 @@ func presentation():
  copy.arc_x=arc_x;copy.arc_z=arc_z;copy.plate_top=plate_top;copy.plate_bottom=plate_bottom
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
- copy.ticks=ticks;copy.dropped_time=dropped_time
+ copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
  copy.initial_volume=initial_volume;copy.added_volume=added_volume;copy.uncaptured_volume=uncaptured_volume
  copy.hot_cells=hot_cells;copy.thermal_cells=thermal_cells;copy.relocated_points=relocated_points
  copy.bins=bins.duplicate(true);copy.surface=surface.duplicate();copy.density=density.duplicate()
