@@ -4,6 +4,7 @@ extends RefCounted
 # Nonperiodic domain. Particles are the authoritative metal; the temporary
 # grid handles thermal exchange and incompressible liquid pressure.
 # First-order PIC/FLIP reference, not a calibrated GTAW model or GPU port.
+const ThermalGPU=preload("res://weld_particle_thermal_gpu.gd")
 const DX:float=.75
 const NX:int=36
 const NY:int=18
@@ -47,6 +48,18 @@ var cell_heat:Dictionary={}
 var cell_temp:Dictionary={}
 var surface:Dictionary={}
 var arc_exposed:Dictionary={}
+var cached_exposure:Dictionary={}
+var cached_interception:Dictionary={}
+var cached_weight_sum:float=0.0
+var cached_arc:Vector2=Vector2(INF,INF)
+var cached_revision:int=-1
+var material_revision:int=0
+var thermal_gpu
+var gpu_requested:bool=false
+var gpu_attempted:bool=false
+var gpu_steps:int=0
+var gpu_ms:float=0.0
+var gpu_error:String=""
 # Cold stock retains its original particles, mass, composition and heat.
 # Only the near-melt band gets mechanical activation work. Exactly warm
 # cells and their conductive neighbors remain in the thermal stencil.
@@ -165,6 +178,7 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  rebuild_bins()
 
 func rebuild_bins():
+ material_revision+=1
  prepare_connectivity()
  bins.clear();density.clear();cell_heat.clear();cell_temp.clear();surface.clear()
  warm_cells.clear();near_hot.clear();moving_ids.clear()
@@ -192,6 +206,7 @@ func ensure_bins():
 # membership never changes just because the torch advances.
 func relocate(changed:PackedInt32Array):
  if changed.is_empty():return
+ material_revision+=1
  var touched:Dictionary={}
  var cols:Dictionary={}
  var old_size:int=point_cell.size()
@@ -232,35 +247,119 @@ func relocate(changed:PackedInt32Array):
    var i:int=x+NX*(y+NY*z)
    if bins.has(i):surface[col]=i;break
 
-func heat_step(dt:float,power:float):
- var delta:Dictionary={}
+# The identical projected source weights are used by the CPU and GPU.
+# Reuse the geometry exposure until the arc or particle occupancy moves.
+func source_weights(power:float)->Dictionary:
+ if power<=0.0:
+  arc_exposed.clear()
+  return {}
+ var current_arc:=Vector2(arc_x,arc_z)
+ if cached_revision==material_revision and cached_arc==current_arc:
+  arc_exposed=cached_interception.duplicate()
+  return cached_exposure
  var exposure:Dictionary={}
  var weight_sum:float=0.0
- arc_exposed.clear()
- if power>0.0:
-  for col in surface:
-   var top:int=surface[col]
-   var c:Vector3i=coord(top)
-   var q:Vector3=(Vector3(c)+Vector3.ONE*.5)*DX
-   var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
-   if r2>=64.0:continue
-   # Nominal effective arc footprint, smaller than the previous 2.1 mm
-   # standard deviation which spread power across both cold shoulders.
-   var beam:float=exp(-r2/(2.0*1.4*1.4))
-   # Fractional coverage allows the beam to reach lower exposed metal
-   # through partially occupied bevel cells. This is a vertical beam
-   # approximation, not a resolved plasma ray trace.
+ var interception:Dictionary={}
+ var sigma:float=1.4
+ var radius:float=8.0
+ var xlo:int=maxi(0,floori((arc_x-radius)/DX))
+ var xhi:int=mini(NX-1,ceili((arc_x+radius)/DX))
+ var zlo:int=maxi(0,floori((arc_z-radius)/DX))
+ var zhi:int=mini(NZ-1,ceili((arc_z+radius)/DX))
+ for z in range(zlo,zhi+1):
+  for x in range(xlo,xhi+1):
+   var col:int=x+NX*z
+   if not surface.has(col):continue
+   var c:Vector3i=coord(int(surface[col]))
+   var r2:float=Vector2((x+.5)*DX-arc_x,(z+.5)*DX-arc_z).length_squared()
+   if r2>=radius*radius:continue
+   var beam:float=exp(-r2/(2.0*sigma*sigma))
    var transmission:float=1.0
    for y in range(c.y,-1,-1):
-    var i:int=c.x+NX*(y+NY*c.z)
+    var i:int=x+NX*(y+NY*z)
     if not bins.has(i):continue
     var coverage:float=fraction(i)
     var intercepted:float=transmission*coverage
     if intercepted>1e-6:
      var w:float=beam*intercepted
-     exposure[i]=w;weight_sum+=w;arc_exposed[i]=intercepted
+     exposure[i]=w;weight_sum+=w;interception[i]=intercepted
     transmission*=1.0-coverage
     if transmission<1e-6:break
+ cached_exposure=exposure;cached_interception=interception
+ cached_weight_sum=weight_sum;cached_revision=material_revision;cached_arc=current_arc
+ arc_exposed=interception.duplicate()
+ return cached_exposure
+
+func enable_gpu()->bool:
+ gpu_requested=true
+ if gpu_attempted:return thermal_gpu!=null and thermal_gpu.ready
+ gpu_attempted=true
+ thermal_gpu=ThermalGPU.new()
+ if not thermal_gpu.initialize(N):
+  gpu_error=thermal_gpu.error
+  thermal_gpu=null
+  return false
+ gpu_error=""
+ return true
+
+func close_gpu():
+ if thermal_gpu!=null:thermal_gpu.close()
+ thermal_gpu=null
+
+# CPU material positions remain authoritative. GPU runs one or several
+# heat steps, then publishes the conservative cell enthalpies.
+# A multi-step cold batch is accepted only if no cell crossed solidus.
+func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
+ if thermal_gpu==null or not thermal_gpu.ready:return false
+ var exposure:Dictionary=source_weights(power)
+ var effective_power:float=power if not exposure.is_empty() else 0.0
+ var data:=PackedFloat32Array();data.resize(N*4)
+ var weights:=PackedFloat32Array();weights.resize(N)
+ for i in bins:
+  var mass:float=density[i]
+  var energy:float=cell_heat[i]
+  data[i*4]=mass;data[i*4+1]=energy;data[i*4+3]=energy/mass
+ for i in exposure:weights[i]=float(exposure[i])/cached_weight_sum
+ var output:PackedFloat32Array=thermal_gpu.solve(data,weights,NX,NY,NZ,dt,DX,CELL_VOL,effective_power,CAP,HS,HL,K,steps)
+ gpu_ms=thermal_gpu.last_ms
+ if output.size()!=N*4:
+  gpu_error="GPU thermal readback failed";close_gpu();return false
+ var loss_total:float=0.0
+ var input:float=effective_power*dt*steps
+ var initial_energy:float=0.0;var final_energy:float=0.0
+ for i in bins:
+  var j:int=i*4
+  var energy:float=output[j+1]
+  if not is_finite(energy) or energy<0.0 or not is_finite(output[j+2]):
+   gpu_error="GPU thermal nonfinite energy";close_gpu();return false
+  if cold_only and output[j+3]>=HS:return false
+  initial_energy+=float(cell_heat[i]);final_energy+=energy;loss_total+=output[j+2]
+ # Preserve the strict cumulative energy bound. Do not silently renormalize.
+ if absf(final_energy-initial_energy-input+loss_total)>.002:
+  gpu_error="GPU thermal conservation tolerance exceeded";close_gpu();return false
+ supplied_j+=input;lost_j+=loss_total
+ peak_temp=AMBIENT;thermal_cells=0
+ for i in bins:
+  var energy:float=output[i*4+1]
+  var previous:float=cell_heat[i]
+  if energy==previous:peak_temp=maxf(peak_temp,float(cell_temp[i]));continue
+  var mass:float=density[i]
+  var e:float=energy/mass
+  var t:float=temperature(e)
+  cell_heat[i]=energy;cell_temp[i]=t;update_thermal_cache(i,t)
+  for j in bins[i]:
+   h[j]=e
+   if e>HS:ever_molten[j]=1
+   if phase(e)<.05:v[j]=Vector3.ZERO
+  thermal_cells+=1;peak_temp=maxf(peak_temp,t)
+ gpu_steps+=steps
+ return true
+
+func heat_step(dt:float,power:float):
+ if gpu_requested and gpu_heat_step(dt,power):return
+ var delta:Dictionary={}
+ var exposure:Dictionary=source_weights(power)
+ var weight_sum:float=cached_weight_sum if not exposure.is_empty() else 0.0
  var input:float=power*dt if weight_sum>0.0 else 0.0
  supplied_j+=input
  # Exact sparse conduction: ambient/ambient faces have zero flux.
@@ -651,6 +750,17 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   # Split the preheat boundary rather than moving the source in render
   # frame jumps. Each physical step sees its correct continuous X.
   if heating and not traveling:sub=minf(sub,preheat_seconds-arc_elapsed)
+  # With cold geometry and a stationary source, multiple GPU thermal
+  # substeps are exactly separable. A batch crossing melting is discarded
+  # and replayed one coupled step at a time.
+  if gpu_requested and thermal_gpu!=null and near_hot.is_empty() and not pulse and (not heating or not traveling or (travel_mm_s==0.0 and rod_ipm<=0.0)):
+   var duration:float=minf(left,preheat_seconds-arc_elapsed) if heating and not traveling else left
+   var batch:int=mini(24-steps,mini(16,floori(duration/sub+1e-7)))
+   if batch>1 and gpu_heat_step(sub,.60*amps*volts,batch,true):
+    var elapsed:float=batch*sub
+    if heating:arc_elapsed+=elapsed
+    left-=elapsed;steps+=batch;physical_steps+=batch
+    continue
   heat_step(sub,.60*amps*volts)
   if (traveling and rod_ipm>0.0) or (heating and pulse):inject_rod(sub,rod_ipm if traveling else 0.0,diameter_mm,pulse and steps==0)
   classify()
@@ -681,6 +791,7 @@ func presentation():
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
+ copy.gpu_requested=gpu_requested;copy.gpu_steps=gpu_steps;copy.gpu_ms=gpu_ms;copy.gpu_error=gpu_error
  copy.initial_volume=initial_volume;copy.added_volume=added_volume;copy.uncaptured_volume=uncaptured_volume
  copy.hot_cells=hot_cells;copy.thermal_cells=thermal_cells;copy.relocated_points=relocated_points
  copy.bins=bins.duplicate(true);copy.surface=surface.duplicate();copy.density=density.duplicate()
@@ -739,9 +850,11 @@ static func validate_sparse()->bool:
  print("SPARSE ACTIVATION PASS | exact conductive exchange J ",expected," | hysteresis and incremental relocation")
  return true
 
-static func validate_root_run()->bool:
+static func validate_root_run(use_gpu:bool=false)->bool:
  var model:=new()
  model.reset(true,true)
+ if use_gpu and not model.enable_gpu():
+  print("ROOT GPU FAIL | ",model.gpu_error);return false
  var started:int=Time.get_ticks_usec()
  var original_x:float=model.arc_x
  var preheat:float=.8
@@ -765,6 +878,11 @@ static func validate_root_run()->bool:
  var ms:float=(Time.get_ticks_usec()-started)*.001
  print("ROOT WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error)
  if not model.healthy or fused_backing<=0 or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:return false
+ if use_gpu:
+  if model.gpu_steps!=model.physical_steps or not model.gpu_error.is_empty():
+   print("ROOT GPU FAIL | accepted GPU steps ",model.gpu_steps," / ",model.physical_steps," | ",model.gpu_error);model.close_gpu();return false
+  print("ROOT GPU PASS | production enthalpy dispatches ",model.gpu_steps," | last dispatch/readback ms ",model.gpu_ms)
+  model.close_gpu()
  print("ROOT WELD PASS | cold-start preheat, backed fusion, actual travel and deposited filler")
  return true
 
