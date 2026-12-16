@@ -81,7 +81,7 @@ func build_home():
 func select_joint(groove:bool):
  selected_groove=groove
  plate_button.set_pressed_no_signal(not groove);groove_button.set_pressed_no_signal(groove)
- joint_label.text="4.5 mm plate / bead-on-plate" if not groove else "4.5 mm plate / 60 degree included bevel / 1 mm root gap / 0.75 mm land"
+ joint_label.text="4.5 mm plate / bead-on-plate" if not groove else "60 degree V / 1 mm root gap / 0.75 mm land / 6 x 1.5 mm backing"
 
 func load_settings():
  if not FileAccess.file_exists(SETTINGS_PATH):return
