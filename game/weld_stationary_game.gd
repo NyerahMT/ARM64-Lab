@@ -725,10 +725,11 @@ func _ready():
   view=Control.new();view.size_flags_vertical=Control.SIZE_EXPAND_FILL;layout.add_child(view)
   view.mouse_filter=Control.MOUSE_FILTER_STOP;view.gui_input.connect(orbit_input)
   scene=Node3D.new();garage.add_child(scene);garage_scene=scene
-  scene.position=garage.work_origin()
+  # The existing solid plate becomes the backing fixture; the new
+  # coupon bottom sits on its upper surface, 2 mm below work origin.
+  scene.position=garage.work_origin()+Vector3.UP*(3.0*VolumeFluid.MM_PER_CELL*.001-.002)
   scene.scale=Vector3.ONE*(VolumeFluid.MM_PER_CELL*.001/VolumeFluid.CELL)
   for node in garage.plate_tiles:hide_garage_node(node)
-  hide_garage_node(garage.plate_body)
   travel_mode=true
   garage.reset_camera()
  else:
@@ -851,7 +852,9 @@ func close_garage():
  for i in range(garage_hidden.size()):
   if is_instance_valid(garage_hidden[i]):garage_hidden[i].visible=garage_visibility[i]
  if is_instance_valid(garage):
-  garage.arc.hide();garage.arc_light.hide();garage.state_dirty=true
+  if is_instance_valid(garage.arc):garage.arc.hide()
+  if is_instance_valid(garage.arc_light):garage.arc_light.hide()
+  garage.state_dirty=true
   garage.reset_camera()
  garage=null
 
@@ -929,7 +932,7 @@ func update_garage_pose():
  var y:float=(h-3.0)*VolumeFluid.MM_PER_CELL*.001
  var gap:float=garage_gap_mm*.001
  var tip_y:float=garage.ELECTRODE_TIP
- var p:Vector3=garage.work_origin()+Vector3(x,y+gap-tip_y,0.0)
+ var p:Vector3=garage_scene.position+Vector3(x,y+gap-tip_y,0.0)
  garage.torch.position=p
  var foot:=Vector3(0.0,tip_y-gap,0.0)
  var tip:=Vector3(0.0,tip_y,0.0)
