@@ -197,10 +197,11 @@ class VolumeFluid:
 
  func mark_sample(x:int):
   # A quad owned at x uses lattice samples from x-1 through x+1.
+  var halo:int=2 if thermal_mode else 1
   @warning_ignore("integer_division")
-  var first:int=maxi(0,x-1)/CHUNK
+  var first:int=maxi(0,x-halo)/CHUNK
   @warning_ignore("integer_division")
-  var last:int=mini(W-2,x+1)/CHUNK
+  var last:int=mini(W-2,x+halo)/CHUNK
   for c in range(first,last+1):dirty[c]=1
 
  func transfer(i:int,j:int,bias:float,step_scale:float=1.0):
@@ -406,8 +407,92 @@ class VolumeFluid:
   else:
    triangles.append_array(PackedInt32Array([a,b,c,a,c,d]))
 
+ # Thermal mode has a single-valued material column, so reconstruct its
+ # actual continuous height directly rather than thresholding occupancy.
+ # Fixed topology is intentional; this path cannot represent overhangs.
+ func column_sample(field:PackedFloat32Array,x:float,z:float)->float:
+  x=clampf(x,1.0,float(W-2));z=clampf(z,1.0,float(D-2))
+  var ix:int=floori(x);var iz:int=floori(z)
+  var jx:int=mini(ix+1,W-2);var jz:int=mini(iz+1,D-2)
+  return lerpf(lerpf(field[ix+W*iz],field[jx+W*iz],x-ix),lerpf(field[ix+W*jz],field[jx+W*jz],x-ix),z-iz)
+
+ func grid_coord(i:int,limit:int)->float:
+  if i==0:return .5
+  if i==limit-1:return float(limit)-1.5
+  return float(i)
+
+ func sub_coord(i:int,limit:int)->float:
+  @warning_ignore("integer_division")
+  var a:int=i/2
+  if i%2==0:return grid_coord(a,limit)
+  return .5*(grid_coord(a,limit)+grid_coord(a+1,limit))
+
+ func append_vertex(p:Vector3,n:Vector3,live:float)->int:
+  var i:int=vertices.size()
+  vertices.append(pos(p));normals.append(n);colors.append(Color(live,0.0,0.0,1.0))
+  return i
+
+ func wall(a:Vector3,b:Vector3,outward:Vector3):
+  var i:int=append_vertex(a,outward,0.0)
+  var j:int=append_vertex(b,outward,0.0)
+  var k:int=append_vertex(Vector3(b.x,.5,b.z),outward,0.0)
+  var l:int=append_vertex(Vector3(a.x,.5,a.z),outward,0.0)
+  emit_quad(i,j,k,l,outward)
+
+ func thermal_mesh_arrays(owner_lo:int,owner_hi:int)->Array:
+  var start:int=Time.get_ticks_usec()
+  vertices.clear();normals.clear();colors.clear();triangles.clear()
+  var first:int=owner_lo*2
+  var last:int=(owner_hi+1)*2
+  var depth:int=(D-1)*2
+  var width:int=last-first+1
+  mesh_cells=(width-1)*depth
+  # Shared world-coordinate samples and normals on every chunk boundary.
+  for iz in range(depth+1):
+   var z:float=sub_coord(iz,D)
+   for ix in range(first,last+1):
+    var x:float=sub_coord(ix,W)
+    var h:float=column_sample(column_height,x,z)
+    var gx:float=column_sample(column_height,x+.5,z)-column_sample(column_height,x-.5,z)
+    var gz:float=column_sample(column_height,x,z+.5)-column_sample(column_height,x,z-.5)
+    append_vertex(Vector3(x,.5+h,z),Vector3(-gx,1.0,-gz).normalized(),column_sample(phase,x,z))
+  for iz in range(depth):
+   for ix in range(width-1):
+    var i:int=ix+width*iz
+    emit_quad(i,i+1,i+1+width,i+width,Vector3.UP)
+  # Independent exterior walls and bottom close the plate. No interior
+  # walls are emitted between chunks. Bottom triangles have same ownership
+  # as top segments, independent of the selected chunk range.
+  for ix in range(first,last):
+   var x:float=sub_coord(ix,W);var xx:float=sub_coord(ix+1,W)
+   var z0:float=.5;var z1:float=D-1.5
+   wall(Vector3(x,.5+column_sample(column_height,x,z0),z0),Vector3(xx,.5+column_sample(column_height,xx,z0),z0),Vector3.FORWARD)
+   wall(Vector3(x,.5+column_sample(column_height,x,z1),z1),Vector3(xx,.5+column_sample(column_height,xx,z1),z1),Vector3.BACK)
+   for iz in range(depth):
+    var z:float=sub_coord(iz,D);var zz:float=sub_coord(iz+1,D)
+    var a:int=append_vertex(Vector3(x,.5,z),Vector3.DOWN,0.0)
+    var b:int=append_vertex(Vector3(xx,.5,z),Vector3.DOWN,0.0)
+    var c:int=append_vertex(Vector3(xx,.5,zz),Vector3.DOWN,0.0)
+    var d:int=append_vertex(Vector3(x,.5,zz),Vector3.DOWN,0.0)
+    emit_quad(a,b,c,d,Vector3.DOWN)
+  for iz in range(depth):
+   var z:float=sub_coord(iz,D);var zz:float=sub_coord(iz+1,D)
+   if owner_lo==0:
+    wall(Vector3(.5,.5+column_sample(column_height,.5,z),z),Vector3(.5,.5+column_sample(column_height,.5,zz),zz),Vector3.LEFT)
+   if owner_hi==W-2:
+    var x:float=W-1.5
+    wall(Vector3(x,.5+column_sample(column_height,x,z),z),Vector3(x,.5+column_sample(column_height,x,zz),zz),Vector3.RIGHT)
+  var arrays:Array=[];arrays.resize(Mesh.ARRAY_MAX)
+  arrays[Mesh.ARRAY_VERTEX]=vertices.duplicate()
+  arrays[Mesh.ARRAY_NORMAL]=normals.duplicate()
+  arrays[Mesh.ARRAY_COLOR]=colors.duplicate()
+  arrays[Mesh.ARRAY_INDEX]=triangles.duplicate()
+  mesh_ms=(Time.get_ticks_usec()-start)*.001
+  return arrays
+
  # Pure data extraction. This method does not touch rendering resources.
  func mesh_arrays(owner_lo:int=0,owner_hi:int=W-2)->Array:
+  if thermal_mode:return thermal_mesh_arrays(owner_lo,owner_hi)
   var start:int=Time.get_ticks_usec()
   var sample_lo:int=maxi(0,owner_lo-1)
   mesh_cells=(owner_hi-sample_lo+1)*(H-1)*(D-1)
@@ -491,6 +576,9 @@ class VolumeFluid:
  func snapshot()->VolumeFluid:
   var copy:=VolumeFluid.new()
   copy.fill=fill.duplicate();copy.mobile=mobile.duplicate()
+  copy.thermal_mode=thermal_mode
+  if thermal_mode:
+   copy.column_height=column_height.duplicate();copy.phase=phase.duplicate()
   copy.ids.resize(COUNT);copy.values.resize(8)
   return copy
 
