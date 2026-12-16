@@ -197,6 +197,7 @@ func _ready():
   if not preload("res://weld_stefan_check.gd").validate_cpu():push_error("WELD LAB FAIL Stefan reference");get_tree().quit(1);return
   if not preload("res://weld_fluid_check.gd").validate_cpu():push_error("WELD LAB FAIL fluid reference");get_tree().quit(1);return
   if not preload("res://weld_flow3d_check.gd").validate_cpu():push_error("WELD LAB FAIL flow3d reference");get_tree().quit(1);return
+  if not preload("res://weld_particle_cfd.gd").validate_cpu():push_error("WELD LAB FAIL particle CFD reference");get_tree().quit(1);return
   if not preload("res://weld_multigrid_check.gd").validate_cpu():push_error("WELD LAB FAIL multigrid reference");get_tree().quit(1);return
   if not preload("res://weld_surface_check.gd").validate_cpu():push_error("WELD LAB FAIL surface reference");get_tree().quit(1);return
   if not preload("res://weld_ripple_demo.gd").validate_cpu():push_error("WELD LAB FAIL ripple reference");get_tree().quit(1);return
