@@ -653,7 +653,14 @@ var mode_button:Button
 var volume_mat:ShaderMaterial
 var surface_mat:ShaderMaterial
 var camera:Camera3D
-var view:SubViewportContainer
+var view:Control
+var garage
+var garage_scene:Node3D
+var garage_hidden:Array[Node3D]=[]
+var garage_visibility:Array[bool]=[]
+var garage_gap_mm:float=2.0
+var garage_closed:bool=false
+var gap_button:Button
 var status:Label
 var arc_button:Button
 var base_button:Button
@@ -706,26 +713,40 @@ void fragment(){
 """
 func _ready():
  set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
- var background=ColorRect.new();background.color=Color("#20252b");add_child(background);background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);background.mouse_filter=Control.MOUSE_FILTER_IGNORE
+ mouse_filter=Control.MOUSE_FILTER_IGNORE
+ if garage==null:
+  var background=ColorRect.new();background.color=Color("#20252b");add_child(background);background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);background.mouse_filter=Control.MOUSE_FILTER_IGNORE
  var layout=VBoxContainer.new();add_child(layout);layout.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
  var header=HBoxContainer.new();layout.add_child(header)
- var title=Label.new();title.text="SELF MADE / VOLUME TRAVEL LAB";title.size_flags_horizontal=Control.SIZE_EXPAND_FILL;header.add_child(title)
- button(header,"BACK",func():arc_on=false;exit_requested.emit())
- view=SubViewportContainer.new();view.stretch=true;view.size_flags_vertical=Control.SIZE_EXPAND_FILL;layout.add_child(view);view.gui_input.connect(orbit_input)
- var vp=SubViewport.new();vp.own_world_3d=true;vp.render_target_update_mode=SubViewport.UPDATE_ALWAYS;view.add_child(vp)
- var scene=Node3D.new();vp.add_child(scene)
- var world=WorldEnvironment.new();var env=Environment.new();world.environment=env
- env.background_mode=Environment.BG_COLOR;env.background_color=Color("#23292f")
- env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR;env.ambient_light_color=Color("#cbd8e5");env.ambient_light_energy=.6
- var hdr=load("res://assets/generated/weld/workshop.hdr") as Texture2D
- if hdr!=null:
-  var panorama=PanoramaSkyMaterial.new();panorama.panorama=hdr
-  var sky=Sky.new();sky.sky_material=panorama;env.sky=sky
-  env.background_mode=Environment.BG_SKY
- scene.add_child(world)
- var light=DirectionalLight3D.new();light.rotation_degrees=Vector3(-47,-30,0);light.light_energy=1.1;scene.add_child(light)
- var fill=DirectionalLight3D.new();fill.rotation_degrees=Vector3(-30,138,0);fill.light_energy=.8;scene.add_child(fill)
- camera=Camera3D.new();scene.add_child(camera);camera.fov=38;camera.current=true;update_camera()
+ var title=Label.new();title.text="SELF MADE / THERMAL WELD" if garage!=null else "SELF MADE / VOLUME TRAVEL LAB";title.size_flags_horizontal=Control.SIZE_EXPAND_FILL;header.add_child(title)
+ button(header,"BACK",func():close_garage();arc_on=false;exit_requested.emit())
+ var scene:Node3D
+ if garage!=null:
+  view=Control.new();view.size_flags_vertical=Control.SIZE_EXPAND_FILL;layout.add_child(view)
+  view.mouse_filter=Control.MOUSE_FILTER_STOP;view.gui_input.connect(orbit_input)
+  scene=Node3D.new();garage.add_child(scene);garage_scene=scene
+  scene.position=garage.work_origin()
+  scene.scale=Vector3.ONE*(VolumeFluid.MM_PER_CELL*.001/VolumeFluid.CELL)
+  for node in garage.plate_tiles:hide_garage_node(node)
+  hide_garage_node(garage.plate_body)
+  travel_mode=true
+  garage.reset_camera()
+ else:
+  var container:=SubViewportContainer.new();view=container;container.stretch=true;view.size_flags_vertical=Control.SIZE_EXPAND_FILL;layout.add_child(view);view.gui_input.connect(orbit_input)
+  var vp=SubViewport.new();vp.own_world_3d=true;vp.render_target_update_mode=SubViewport.UPDATE_ALWAYS;view.add_child(vp)
+  scene=Node3D.new();vp.add_child(scene)
+  var world=WorldEnvironment.new();var env=Environment.new();world.environment=env
+  env.background_mode=Environment.BG_COLOR;env.background_color=Color("#23292f")
+  env.ambient_light_source=Environment.AMBIENT_SOURCE_COLOR;env.ambient_light_color=Color("#cbd8e5");env.ambient_light_energy=.6
+  var hdr=load("res://assets/generated/weld/workshop.hdr") as Texture2D
+  if hdr!=null:
+   var panorama=PanoramaSkyMaterial.new();panorama.panorama=hdr
+   var sky=Sky.new();sky.sky_material=panorama;env.sky=sky
+   env.background_mode=Environment.BG_SKY
+  scene.add_child(world)
+  var light=DirectionalLight3D.new();light.rotation_degrees=Vector3(-47,-30,0);light.light_energy=1.1;scene.add_child(light)
+  var fill=DirectionalLight3D.new();fill.rotation_degrees=Vector3(-30,138,0);fill.light_energy=.8;scene.add_child(fill)
+  camera=Camera3D.new();scene.add_child(camera);camera.fov=38;camera.current=true;update_camera()
  var body=MeshInstance3D.new();reference_body=body;var box=BoxMesh.new();box.size=Vector3(1.3,.16,1.3);body.mesh=box
  body.position.y=-.12;var steel=StandardMaterial3D.new();steel.albedo_color=Color(.27,.30,.33);steel.metallic=.70;steel.roughness=.43;body.material_override=steel;scene.add_child(body)
  var plane=PlaneMesh.new();plane.size=Vector2(1.3,1.3);plane.subdivide_width=63;plane.subdivide_depth=63
@@ -736,6 +757,7 @@ func _ready():
  surface_mat.set_shader_parameter("field",fluid.texture)
  surface_mat.set_shader_parameter("enabled",true)
  volume=VolumeFluid.new();volume.thermal_mode=true;volume.reset_state()
+ if garage!=null:volume.source_x=5.0
  volume_mesh=MeshInstance3D.new();scene.add_child(volume_mesh)
  volume_mat=ShaderMaterial.new()
  var volume_shader:=Shader.new()
@@ -772,6 +794,9 @@ void fragment(){
  amps_button=button(settings,"120 A",func():volume.amps=60.0 if volume.amps>=180.0 else volume.amps+30.0)
  volts_button=button(settings,"10 V",func():volume.volts=8.0 if volume.volts>=14.0 else volume.volts+2.0)
  rod_button=button(settings,"ROD 30 IPM",func():volume.rod_ipm=10.0 if volume.rod_ipm>=50.0 else volume.rod_ipm+10.0)
+ if garage!=null:
+  mode_button.hide();physics_button.hide()
+  gap_button=button(settings,"GAP 2.0 mm",func():garage_gap_mm=1.0 if garage_gap_mm>=3.0 else garage_gap_mm+.5)
  status=Label.new();layout.add_child(status);refresh()
 func button(parent:Control,label:String,action:Callable)->Button:
  var b=Button.new();b.text=label;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.custom_minimum_size.y=36;parent.add_child(b);b.pressed.connect(action);return b
@@ -814,8 +839,25 @@ func rebuild_chunks(force:bool=false):
  install_chunks(volume.update_chunks(force))
  mesh_applied_tick=volume.ticks
 
+func hide_garage_node(node:Node3D):
+ if not is_instance_valid(node):return
+ garage_hidden.append(node);garage_visibility.append(node.visible);node.hide()
+
+func close_garage():
+ if garage==null or garage_closed:return
+ garage_closed=true;arc_on=false
+ if is_instance_valid(garage_scene):
+  garage_scene.hide();garage_scene.queue_free()
+ for i in range(garage_hidden.size()):
+  if is_instance_valid(garage_hidden[i]):garage_hidden[i].visible=garage_visibility[i]
+ if is_instance_valid(garage):
+  garage.arc.hide();garage.arc_light.hide();garage.state_dirty=true
+  garage.reset_camera()
+ garage=null
+
 func _exit_tree():
  collect_mesh(true,true)
+ close_garage()
 func switch_mode():
  arc_on=false;pending_pulse=false;clock=0.0
  volume_mode=not volume_mode
@@ -855,10 +897,19 @@ func tick(dt:float=.05):
  else:fluid.advance(arc_on,pending_pulse)
  pending_pulse=false
 func update_camera():
+ if garage!=null:return
  var target=Vector3(0,.025,0)
  camera.position=target+distance*Vector3(sin(yaw)*cos(pitch),sin(pitch),cos(yaw)*cos(pitch))
  camera.look_at(target)
 func orbit_input(event:InputEvent):
+ if garage!=null:
+  if event is InputEventMouseMotion and event.button_mask & MOUSE_BUTTON_MASK_LEFT:garage.rotate_camera(event.relative)
+  elif event is InputEventScreenDrag:garage.rotate_camera(event.relative)
+  elif event is InputEventMagnifyGesture:garage.zoom_camera(event.factor)
+  elif event is InputEventMouseButton and event.pressed:
+   if event.button_index==MOUSE_BUTTON_WHEEL_UP:garage.zoom_camera(1.12)
+   elif event.button_index==MOUSE_BUTTON_WHEEL_DOWN:garage.zoom_camera(1.0/1.12)
+  return
  if event is InputEventMouseMotion and event.button_mask & MOUSE_BUTTON_MASK_LEFT:
   yaw-=event.relative.x*.008;pitch=clampf(pitch+event.relative.y*.008,.2,1.42)
  elif event is InputEventScreenDrag:
@@ -868,7 +919,41 @@ func orbit_input(event:InputEvent):
   elif event.button_index==MOUSE_BUTTON_WHEEL_DOWN:distance=clampf(distance/.88,.65,3.0)
  elif event is InputEventMagnifyGesture:distance=clampf(distance/maxf(event.factor,.01),.65,3.0)
  update_camera()
+# Bind the shared solver to the existing physical torch and garage camera.
+# The visual arc gap follows the material surface; no AVC controller yet.
+func update_garage_pose():
+ if garage==null or garage_closed:return
+ var z:float=(VolumeFluid.D-1)*.5
+ var h:float=volume.column_sample(volume.column_height,volume.source_x,z)
+ var x:float=(volume.source_x-(VolumeFluid.W-1)*.5)*VolumeFluid.MM_PER_CELL*.001
+ var y:float=(h-3.0)*VolumeFluid.MM_PER_CELL*.001
+ var gap:float=garage_gap_mm*.001
+ var tip_y:float=garage.ELECTRODE_TIP
+ var p:Vector3=garage.work_origin()+Vector3(x,y+gap-tip_y,0.0)
+ garage.torch.position=p
+ var foot:=Vector3(0.0,tip_y-gap,0.0)
+ var tip:=Vector3(0.0,tip_y,0.0)
+ garage.arc.visible=arc_on and volume.healthy
+ garage.arc_light.visible=garage.arc.visible
+ garage.arc_shell.position=(foot+tip)*.5
+ var strength:float=clampf(volume.amps/160.0,.025,1.65)
+ var width:float=clampf(.0048*sqrt(strength)+.35*(gap-.002),.0025,.0075)
+ garage.arc_shell.scale=Vector3(width,gap,width)
+ garage.arc_light.position=(foot+tip)*.5
+ garage.arc_light.light_energy=.018*strength
+ garage.plasma_mat.set_shader_parameter("phase_time",float(volume.ticks)*SIM_DT)
+ garage.plasma_mat.set_shader_parameter("strength",3.6*strength)
+ var feed_x:float=maxf(1.0,volume.source_x-.65)
+ var feed_height:float=volume.column_sample(volume.column_height,feed_x,z)
+ var rod_end:=Vector3((feed_x-volume.source_x)*VolumeFluid.MM_PER_CELL*.001,foot.y+(feed_height-h)*VolumeFluid.MM_PER_CELL*.001,0.0)
+ garage.aim_segment(garage.wire,rod_end,garage.wire_base)
+ garage.wire.visible=feed_on
+ garage.wire_end.hide();garage.rod_ball.hide();garage.fall_ball.hide()
+ garage.update_camera(p)
+ if is_instance_valid(gap_button):gap_button.text="GAP %.1f mm"%garage_gap_mm
+
 func refresh():
+ update_garage_pose()
  surface_mat.set_shader_parameter("active",arc_on)
  surface_mat.set_shader_parameter("enabled",fluid.healthy)
  surface_mat.set_shader_parameter("style",style)
@@ -889,7 +974,7 @@ func refresh():
  volts_button.disabled=amps_button.disabled;rod_button.disabled=amps_button.disabled
  speed_button.disabled=not volume_mode or not travel_mode
  base_button.text=("FEED ON" if feed_on else "FEED OFF") if volume_mode else ("FINISH A" if style==0 else "FINISH B")
- marker.visible=volume_mode and travel_mode
+ marker.visible=garage==null and volume_mode and travel_mode
  marker.position=volume.pos(Vector3(volume.source_x,7.0,(VolumeFluid.D-1)*.5))
  filler_button.disabled=not arc_on or not ok
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
