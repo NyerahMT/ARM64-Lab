@@ -116,6 +116,22 @@ class VolumeFluid:
  const AMBIENT:float=20.0
  const MELT_START:float=(SOLIDUS-AMBIENT)*HEAT_CAPACITY
  const MELT_END:float=(LIQUIDUS-AMBIENT)*HEAT_CAPACITY+LATENT
+ # Nominal low-sulfur stainless, same constitutive baseline as
+ # weld_free_surface.gd. SI units in the momentum closure.
+ const RHO:float=7000.0
+ const MU:float=.0067
+ const GAMMA_L:float=1.5
+ const DGAMMA_DT:float=-.00049
+ const G:float=9.80665
+ const MU0:float=1.25663706212e-6
+ const CELL_M:float=MM_PER_CELL*.001
+ const DX_M:float=CELL_M/REFINE
+ const ARC_SIGMA_M:float=.0014
+ const MUSHY_A:float=1.0e4
+ const EFFECTIVE_DEPTH_M:float=.001
+ var gamma_slope:float=DGAMMA_DT
+ var surface_gamma:=PackedFloat32Array()
+ var arc_pressure:=PackedFloat32Array()
  var thermal_mode:bool=false
  var amps:float=120.0
  var volts:float=10.0
@@ -200,6 +216,8 @@ class VolumeFluid:
   front_source_x=source_x
   column_height.resize(TW*TD);column_height.fill(0.0)
   head.resize(TW*TD);head.fill(0.0)
+  surface_gamma.resize(TW*TD);surface_gamma.fill(GAMMA_L)
+  arc_pressure.resize(TW*TD);arc_pressure.fill(0.0)
   flow_x.resize(TW*TD);flow_x.fill(0.0)
   flow_z.resize(TW*TD);flow_z.fill(0.0)
   heat_weight.resize(TW*TD);heat_weight.fill(0.0)
@@ -242,16 +260,45 @@ class VolumeFluid:
   var x:float=fine_coord(c%TW)
   dirty_samples[clampi(roundi(x),1,W-2)]=1
 
+ # Surface tension of the nominal low-sulfur alloy. The slope can
+ # be changed for sensitivity studies, not inferred from unknown chemistry.
+ func gamma_at_temperature(t:float)->float:
+  return maxf(.6,GAMMA_L+gamma_slope*(t-LIQUIDUS))
+
+ func capillary_slope(dh:float)->float:
+  var slope:float=dh*REFINE
+  return slope/sqrt(1.0+slope*slope)
+
+ func pressure_at(c:int)->float:
+  var h:float=column_height[c]
+  var curvature:float=(capillary_slope(h-column_height[c-1])+capillary_slope(h-column_height[c+1])+capillary_slope(h-column_height[c-TW])+capillary_slope(h-column_height[c+TW]))/DX_M
+  return RHO*G*(h-3.0)*CELL_M+surface_gamma[c]*curvature+arc_pressure[c]
+
+ func surface_shear(a:int,b:int,depth:float)->float:
+  # Positive force moves the surface toward higher surface tension.
+  return 1.5*(surface_gamma[b]-surface_gamma[a])/depth
+
  func thermal_face(a:int,b:int,previous:float,dt:float)->float:
   var mobility:float=minf(phase[a],phase[b])
   if mobility<.001:return 0.0
-  var velocity:float=(previous+(head[a]-head[b])*18.0*dt)*exp(-7.0*dt)
-  var q:float=velocity*dt*mobility
-  # Preserve a solid support layer in this flat-plate prototype.
-  q=clampf(q,-minf(maxf(0.0,column_height[b]-2.0),float(H-2)-column_height[a]),minf(maxf(0.0,column_height[a]-2.0),float(H-2)-column_height[b]))
+  # Effective shallow molten layer, not a solved penetration depth.
+  var depth:float=maxf(.00003,EFFECTIVE_DEPTH_M*mobility)
+  var mush:float=MUSHY_A*pow(1.0-mobility,2.0)/(pow(mobility,3.0)+.001)
+  var geometric:float=DX_M*DX_M*CELL_M/depth
+  var inertia:float=RHO*geometric/(dt*dt)
+  var drag:float=(3.0*MU/(depth*depth)+mush)*geometric/dt
+  # Backward-Euler local capillary stiffness bounds the response to
+  # a signed height exchange. Ten is the flat five-point pair Jacobian.
+  var stiffness:float=5.0*(surface_gamma[a]+surface_gamma[b])*CELL_M/(DX_M*DX_M)+2.0*RHO*G*CELL_M
+  var drive:float=pressure_at(a)-pressure_at(b)+surface_shear(a,b,depth)
+  var q:float=(drive+inertia*previous*dt)/(inertia+drag+stiffness)
+  # Preserve an effective solid support and only mobilize melted stock.
+  var donor_a:float=maxf(0.0,column_height[a]-2.0)*mobility
+  var donor_b:float=maxf(0.0,column_height[b]-2.0)*mobility
+  q=clampf(q,-minf(donor_b,float(H-2)-column_height[a]),minf(donor_a,float(H-2)-column_height[b]))
   if absf(q)>1e-8:write_column(a);write_column(b)
   column_height[a]-=q;column_height[b]+=q
-  return velocity if absf(q)>1e-8 else 0.0
+  return q/dt if absf(q)>1e-8 else 0.0
 
  # Bilinear backtrace of the previous implicit field. This predictor
  # is corrected against the enthalpy solution, not used to move mass.
@@ -369,14 +416,18 @@ class VolumeFluid:
       if add>0.0:write_column(c)
       column_height[c]+=add;accepted+=add*AREA_SCALE
    expected+=accepted;feed_rejected+=incoming-accepted
-  # A curvature-sensitive surface head and damped face momentum replace
-  # direct occupancy diffusion. All exchanges use equal/opposite volume.
+  # Arc stagnation load uses the magnetic pressure scale, not a
+  # measured plasma pressure distribution. Pressure and Marangoni
+  # shear enter the same conservative depth-averaged face balance.
+  var arc_peak:float=MU0*amps*amps/(8.0*PI*PI*ARC_SIGMA_M*ARC_SIGMA_M) if active else 0.0
   for z in range(1,TD-1):
    for x in range(1,TW-1):
     var c:int=x+TW*z
-    var h:float=column_height[c]
-    var lap:float=column_height[c-1]+column_height[c+1]+column_height[c-TW]+column_height[c+TW]-4.0*h
-    head[c]=h-.65*lap*REFINE*REFINE
+    if phase[c]<.001:continue
+    surface_gamma[c]=gamma_at_temperature(temperature(energy[c]))
+    var dx:float=(fine_coord(x)-source_x)*CELL_M
+    var dz:float=(fine_coord(z)-center_z)*CELL_M
+    arc_pressure[c]=arc_peak*exp(-(dx*dx+dz*dz)/(2.0*ARC_SIGMA_M*ARC_SIGMA_M))
   for zz in range(1,TD-1):
    for xx in range(1,TW-1):
     var x:int=xx if ticks%2==0 else TW-1-xx
