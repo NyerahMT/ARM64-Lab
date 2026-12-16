@@ -88,8 +88,183 @@ class SurfaceFluid:
   if texture==null:texture=ImageTexture.create_from_image(img)
   else:texture.update(img)
 
+# Three-dimensional, dimensionless game-material experiment.
+# Scalar occupancy is authoritative; the mesh is an extracted isosurface.
+# This is not MPM, engineering CFD, or a calibrated process model.
+class VolumeFluid:
+ extends RefCounted
+ const W:int=18
+ const H:int=12
+ const D:int=18
+ const COUNT:int=W*H*D
+ const ISO:float=.5
+ const CELL:float=.08
+ const CORNERS:Array[Vector3i]=[Vector3i(0,0,0),Vector3i(1,0,0),Vector3i(1,1,0),Vector3i(0,1,0),Vector3i(0,0,1),Vector3i(1,0,1),Vector3i(1,1,1),Vector3i(0,1,1)]
+ const EDGES:Array[Vector2i]=[Vector2i(0,1),Vector2i(1,2),Vector2i(2,3),Vector2i(3,0),Vector2i(4,5),Vector2i(5,6),Vector2i(6,7),Vector2i(7,4),Vector2i(0,4),Vector2i(1,5),Vector2i(2,6),Vector2i(3,7)]
+ var fill:=PackedFloat32Array()
+ var mobile:=PackedFloat32Array()
+ var ids:=PackedInt32Array()
+ var vertices:=PackedVector3Array()
+ var normals:=PackedVector3Array()
+ var colors:=PackedColorArray()
+ var triangles:=PackedInt32Array()
+ var total:float=0.0
+ var expected:float=0.0
+ var initial:float=0.0
+ var moving:float=0.0
+ var cost_ms:float=0.0
+ var mesh_ms:float=0.0
+ var ticks:int=0
+ var healthy:bool=true
+
+ func at(x:int,y:int,z:int)->int:
+  return x+W*(y+H*z)
+
+ func reset_state():
+  fill.resize(COUNT);fill.fill(0.0)
+  mobile.resize(COUNT);mobile.fill(0.0)
+  ids.resize(COUNT);ids.fill(-1)
+  total=0.0
+  for z in range(1,D-1):
+   for y in range(1,4):
+    for x in range(1,W-1):
+     fill[at(x,y,z)]=1.0;total+=1.0
+  initial=total;expected=total;moving=0.0;ticks=0;healthy=true;cost_ms=0.0
+
+ func transfer(i:int,j:int,bias:float):
+  var m:float=minf(mobile[i],mobile[j])
+  if m<.001:return
+  var q:float=(.13*(fill[i]-fill[j])+bias)*m
+  q=clampf(q,-minf(fill[j],1.0-fill[i]),minf(fill[i],1.0-fill[j]))
+  fill[i]-=q;fill[j]+=q
+
+ func advance(active:bool,pulse:bool):
+  if not healthy:return
+  var start:int=Time.get_ticks_usec()
+  moving=0.0
+  for z in range(1,D-1):
+   for y in range(1,H-1):
+    for x in range(1,W-1):
+     var i:int=at(x,y,z)
+     var q:=Vector3(x-(W-1)*.5,(y-3.5)*1.5,z-(D-1)*.5)
+     var target:float=exp(-q.length_squared()*.15) if active else 0.0
+     mobile[i]=lerpf(mobile[i],target,.25 if active else .06)
+     if mobile[i]<.001:mobile[i]=0.0
+     moving=maxf(moving,mobile[i])
+     if pulse and y>=4 and y<=6:
+      var add:float=minf(1.0-fill[i],.32*exp(-q.distance_squared_to(Vector3(0,2.0,1))*.7))
+      fill[i]+=add;expected+=add
+  # Alternate traversal direction to reduce directional bias. Transfers
+  # conserve occupancy and enforce capacity before each face update.
+  for zz in range(1,D-1):
+   for yy in range(1,H-1):
+    for xx in range(1,W-1):
+     var x:int=xx if ticks%2==0 else W-1-xx
+     var y:int=yy if ticks%2==0 else H-1-yy
+     var z:int=zz if ticks%2==0 else D-1-zz
+     var i:int=at(x,y,z)
+     if x<W-2:transfer(i,at(x+1,y,z),0.0)
+     if y<H-2:transfer(i,at(x,y+1,z),-.08)
+     if z<D-2:transfer(i,at(x,y,z+1),0.0)
+  total=0.0
+  for v in fill:
+   if not is_finite(v) or v<-.00001 or v>1.00001:
+    healthy=false;return
+   total+=v
+  if absf(total-expected)>.01:healthy=false;return
+  ticks+=1
+  cost_ms=(Time.get_ticks_usec()-start)*.001
+
+ func pos(p:Vector3)->Vector3:
+  return (p-Vector3((W-1)*.5,3.5,(D-1)*.5))*CELL
+
+ func emit_quad(a:int,b:int,c:int,d:int,outward:Vector3):
+  if mini(mini(a,b),mini(c,d))<0:return
+  var cross:Vector3=(vertices[b]-vertices[a]).cross(vertices[c]-vertices[a])
+  # Godot front faces use clockwise winding.
+  if cross.dot(outward)>0.0:
+   triangles.append_array(PackedInt32Array([a,c,b,a,d,c]))
+  else:
+   triangles.append_array(PackedInt32Array([a,b,c,a,c,d]))
+
+ func make_mesh()->ArrayMesh:
+  var start:int=Time.get_ticks_usec()
+  ids.fill(-1);vertices.clear();normals.clear();colors.clear();triangles.clear()
+  # Surface nets: one averaged edge-crossing vertex per mixed cube.
+  for z in range(D-1):
+   for y in range(H-1):
+    for x in range(W-1):
+     var values:=PackedFloat32Array()
+     var live:float=0.0
+     var mask:int=0
+     for k in range(8):
+      var c:Vector3i=CORNERS[k]
+      var i:int=at(x+c.x,y+c.y,z+c.z)
+      values.append(fill[i]);live=maxf(live,mobile[i])
+      if fill[i]>=ISO:mask|=1<<k
+     if mask==0 or mask==255:continue
+     var sum:=Vector3.ZERO
+     var hits:int=0
+     for edge in EDGES:
+      var a:int=edge.x;var b:int=edge.y
+      if (values[a]>=ISO)==(values[b]>=ISO):continue
+      var t:float=(ISO-values[a])/(values[b]-values[a])
+      sum+=Vector3(CORNERS[a]).lerp(Vector3(CORNERS[b]),t);hits+=1
+     if hits==0:continue
+     var gx:float=values[1]+values[2]+values[5]+values[6]-values[0]-values[3]-values[4]-values[7]
+     var gy:float=values[2]+values[3]+values[6]+values[7]-values[0]-values[1]-values[4]-values[5]
+     var gz:float=values[4]+values[5]+values[6]+values[7]-values[0]-values[1]-values[2]-values[3]
+     var normal:= -Vector3(gx,gy,gz).normalized()
+     if normal.length_squared()<.001:normal=Vector3.UP
+     ids[at(x,y,z)]=vertices.size()
+     vertices.append(pos(Vector3(x,y,z)+sum/float(hits)))
+     normals.append(normal);colors.append(Color(live,0.0,0.0,1.0))
+  # Each sign-changing lattice edge connects its four incident cubes.
+  for z in range(1,D-1):
+   for y in range(1,H-1):
+    for x in range(1,W-1):
+     var i:int=at(x,y,z)
+     var inside:bool=fill[i]>=ISO
+     var sign_dir:float=1.0 if inside else -1.0
+     if inside!=(fill[at(x+1,y,z)]>=ISO):
+      emit_quad(ids[i],ids[at(x,y-1,z)],ids[at(x,y-1,z-1)],ids[at(x,y,z-1)],Vector3.RIGHT*sign_dir)
+     if inside!=(fill[at(x,y+1,z)]>=ISO):
+      emit_quad(ids[i],ids[at(x,y,z-1)],ids[at(x-1,y,z-1)],ids[at(x-1,y,z)],Vector3.UP*sign_dir)
+     if inside!=(fill[at(x,y,z+1)]>=ISO):
+      emit_quad(ids[i],ids[at(x-1,y,z)],ids[at(x-1,y-1,z)],ids[at(x,y-1,z)],Vector3.BACK*sign_dir)
+  # Negative outer boundary edges must also close the initial block.
+  for z in range(1,D-1):
+   for y in range(1,H-1):
+    if fill[at(1,y,z)]>=ISO:
+     emit_quad(ids[at(0,y,z)],ids[at(0,y-1,z)],ids[at(0,y-1,z-1)],ids[at(0,y,z-1)],Vector3.LEFT)
+  for z in range(1,D-1):
+   for x in range(1,W-1):
+    if fill[at(x,1,z)]>=ISO:
+     emit_quad(ids[at(x,0,z)],ids[at(x,0,z-1)],ids[at(x-1,0,z-1)],ids[at(x-1,0,z)],Vector3.DOWN)
+  for y in range(1,H-1):
+   for x in range(1,W-1):
+    if fill[at(x,y,1)]>=ISO:
+     emit_quad(ids[at(x,y,0)],ids[at(x-1,y,0)],ids[at(x-1,y-1,0)],ids[at(x,y-1,0)],Vector3.FORWARD)
+  var mesh:=ArrayMesh.new()
+  if not triangles.is_empty():
+   var arrays:Array=[];arrays.resize(Mesh.ARRAY_MAX)
+   arrays[Mesh.ARRAY_VERTEX]=vertices
+   arrays[Mesh.ARRAY_NORMAL]=normals
+   arrays[Mesh.ARRAY_COLOR]=colors
+   arrays[Mesh.ARRAY_INDEX]=triangles
+   mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+  mesh_ms=(Time.get_ticks_usec()-start)*.001
+  return mesh
+
 signal exit_requested
 var fluid:SurfaceFluid
+var volume:VolumeFluid
+var volume_mode:bool=true
+var volume_mesh:MeshInstance3D
+var reference_mesh:MeshInstance3D
+var reference_body:MeshInstance3D
+var mode_button:Button
+var volume_mat:ShaderMaterial
 var surface_mat:ShaderMaterial
 var camera:Camera3D
 var view:SubViewportContainer
@@ -165,16 +340,33 @@ func _ready():
  var light=DirectionalLight3D.new();light.rotation_degrees=Vector3(-47,-30,0);light.light_energy=1.1;scene.add_child(light)
  var fill=DirectionalLight3D.new();fill.rotation_degrees=Vector3(-30,138,0);fill.light_energy=.8;scene.add_child(fill)
  camera=Camera3D.new();scene.add_child(camera);camera.fov=38;camera.current=true;update_camera()
- var body=MeshInstance3D.new();var box=BoxMesh.new();box.size=Vector3(1.3,.16,1.3);body.mesh=box
+ var body=MeshInstance3D.new();reference_body=body;var box=BoxMesh.new();box.size=Vector3(1.3,.16,1.3);body.mesh=box
  body.position.y=-.12;var steel=StandardMaterial3D.new();steel.albedo_color=Color(.27,.30,.33);steel.metallic=.70;steel.roughness=.43;body.material_override=steel;scene.add_child(body)
  var plane=PlaneMesh.new();plane.size=Vector2(1.3,1.3);plane.subdivide_width=63;plane.subdivide_depth=63
- var surface=MeshInstance3D.new();surface.mesh=plane;surface.extra_cull_margin=.15
+ var surface=MeshInstance3D.new();reference_mesh=surface;surface.mesh=plane;surface.extra_cull_margin=.15
  surface_mat=ShaderMaterial.new();var shader=Shader.new();shader.code=SURFACE;surface_mat.shader=shader
  surface.material_override=surface_mat;scene.add_child(surface)
  fluid=SurfaceFluid.new();fluid.reset_state()
  surface_mat.set_shader_parameter("field",fluid.texture)
  surface_mat.set_shader_parameter("enabled",true)
+ volume=VolumeFluid.new();volume.reset_state()
+ volume_mesh=MeshInstance3D.new();scene.add_child(volume_mesh)
+ volume_mat=ShaderMaterial.new()
+ var volume_shader:=Shader.new()
+ volume_shader.code="""shader_type spatial;
+uniform bool matte=false;
+void fragment(){
+ float live=smoothstep(.01,.45,COLOR.r);
+ ALBEDO=mix(vec3(.27,.30,.33),vec3(.54,.57,.60),live);
+ METALLIC=matte?0.0:mix(.70,.94,live);
+ ROUGHNESS=matte?.85:mix(.43,.14,live);
+}
+"""
+ volume_mat.shader=volume_shader;volume_mesh.material_override=volume_mat
+ volume_mesh.mesh=volume.make_mesh()
+ reference_body.visible=false;reference_mesh.visible=false
  var controls=HBoxContainer.new();layout.add_child(controls)
+ mode_button=button(controls,"VOLUME",func():switch_mode())
  arc_button=button(controls,"ARC OFF",func():arc_on=not arc_on)
  base_button=button(controls,"FINISH A",func():style=1-style)
  filler_button=button(controls,"FILLER",func():pending_pulse=true)
@@ -183,10 +375,22 @@ func _ready():
  status=Label.new();layout.add_child(status);refresh()
 func button(parent:Control,label:String,action:Callable)->Button:
  var b=Button.new();b.text=label;b.size_flags_horizontal=Control.SIZE_EXPAND_FILL;b.custom_minimum_size.y=36;parent.add_child(b);b.pressed.connect(action);return b
+func switch_mode():
+ arc_on=false;pending_pulse=false;clock=0.0
+ volume_mode=not volume_mode
+ volume_mesh.visible=volume_mode
+ reference_body.visible=not volume_mode;reference_mesh.visible=not volume_mode
 func reset_state():
- arc_on=false;pending_pulse=false;clock=0.0;fluid.reset_state()
+ arc_on=false;pending_pulse=false;clock=0.0
+ if volume_mode:
+  volume.reset_state();volume_mesh.mesh=volume.make_mesh()
+ else:fluid.reset_state()
 func tick():
- fluid.advance(arc_on,pending_pulse)
+ if volume_mode:
+  volume.advance(arc_on,pending_pulse)
+  if volume.healthy and (volume.ticks%3==0 or volume.moving<=.001 or pending_pulse):
+   volume_mesh.mesh=volume.make_mesh()
+ else:fluid.advance(arc_on,pending_pulse)
  pending_pulse=false
 func update_camera():
  var target=Vector3(0,.025,0)
@@ -207,17 +411,26 @@ func refresh():
  surface_mat.set_shader_parameter("enabled",fluid.healthy)
  surface_mat.set_shader_parameter("style",style)
  surface_mat.set_shader_parameter("matte",matte)
+ volume_mat.set_shader_parameter("matte",matte)
+ mode_button.text="VOLUME" if volume_mode else "HEIGHT"
+ var ok:bool=volume.healthy if volume_mode else fluid.healthy
  arc_button.text="ARC ON" if arc_on else "ARC OFF"
- arc_button.disabled=not fluid.healthy
+ arc_button.disabled=not ok
  base_button.text="FINISH A" if style==0 else "FINISH B"
- filler_button.disabled=not arc_on or not fluid.healthy
+ base_button.disabled=volume_mode
+ filler_button.disabled=not arc_on or not ok
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
+ if volume_mode:
+  status.text=("%.1f FPS | volume %.2f ms | mesh %.2f ms | tris %d | mass error %.5f | added %.3f"%[fps,volume.cost_ms,volume.mesh_ms,volume.triangles.size()/3,absf(volume.total-volume.expected),volume.expected-volume.initial]) if ok else "Volume conservation check failed"
+  return
  status.text=("%.1f FPS | surface %.2f ms | steps %d | volume error %.5f | added %.3f"%[fps,fluid.cost_ms,fluid.ticks,absf(fluid.total-fluid.expected),fluid.expected-SurfaceFluid.REST*SurfaceFluid.N*SurfaceFluid.N]) if fluid.healthy else "Surface conservation check failed"
 func _process(dt:float):
  clock+=dt
- if clock>=1.0/30.0:
-  clock=fmod(clock,1.0/30.0)
-  if arc_on or pending_pulse or fluid.moving>.001:tick()
+ var interval:float=1.0/20.0 if volume_mode else 1.0/30.0
+ if clock>=interval:
+  clock=fmod(clock,interval)
+  var moving:float=volume.moving if volume_mode else fluid.moving
+  if arc_on or pending_pulse or moving>.001:tick()
  elapsed+=dt;frames+=1
  if elapsed>=.5:
   fps=frames/elapsed;elapsed=0.0;frames=0
