@@ -219,6 +219,30 @@ func _ready():
   for arg in args:
    if arg.begins_with("--visual-dir="):folder=arg.substr(13)
   call_deferred("capture",folder)
+func mesh_triangle_keys(mesh:ArrayMesh,counts:Dictionary):
+ if mesh==null or mesh.get_surface_count()==0:return
+ var arrays:Array=mesh.surface_get_arrays(0)
+ var verts:PackedVector3Array=arrays[Mesh.ARRAY_VERTEX]
+ var norms:PackedVector3Array=arrays[Mesh.ARRAY_NORMAL]
+ var colors:PackedColorArray=arrays[Mesh.ARRAY_COLOR]
+ var indices:PackedInt32Array=arrays[Mesh.ARRAY_INDEX]
+ for i in range(0,indices.size(),3):
+  var key:String=""
+  for j in range(3):
+   var k:int=indices[i+j]
+   key+=str(verts[k])+str(norms[k])+str(colors[k])+";"
+  counts[key]=int(counts.get(key,0))+1
+
+func check_chunk_mesh(puddle)->bool:
+ var actual:Dictionary={}
+ for node in puddle.chunk_nodes:
+  if node.mesh==null:return false
+  mesh_triangle_keys(node.mesh,actual)
+ var expected:Dictionary={}
+ var full:ArrayMesh=puddle.volume.make_mesh()
+ mesh_triangle_keys(full,expected)
+ return not expected.is_empty() and actual==expected
+
 func check_game_fluid():
  var fixture=preload("res://game_fluid.gd").new()
  add_child(fixture)
@@ -259,17 +283,18 @@ func check_game_fluid():
  backend.free()
  var puddle=preload("res://weld_stationary_game.gd").new()
  add_child(puddle);puddle.set_process(false)
- if not puddle.volume_mode or not puddle.volume.healthy or puddle.volume_mesh.mesh==null or puddle.volume.triangles.is_empty():
+ if not puddle.volume_mode or not puddle.volume.healthy or puddle.volume.total_triangles<=0 or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: stationary volume initialization");get_tree().quit(1);return
  var initial:PackedFloat32Array=puddle.volume.fill.duplicate()
  var mass:float=puddle.volume.total
- var mesh_before:Mesh=puddle.volume_mesh.mesh
+ var mesh_before:Mesh=puddle.chunk_nodes[3].mesh
+ var cached_before:Mesh=puddle.chunk_nodes[0].mesh
  puddle.arc_on=true
  for i in range(16):puddle.tick()
  if not puddle.volume.healthy or puddle.volume.fill==initial or absf(puddle.volume.total-mass)>.01:
   push_error("GAME FLUID DEVICE FAIL: stationary volume motion or conservation");get_tree().quit(1);return
  puddle.pending_pulse=true;puddle.tick()
- if not puddle.volume.healthy or puddle.volume.total<=mass or absf(puddle.volume.total-puddle.volume.expected)>.01 or puddle.volume_mesh.mesh==mesh_before:
+ if not puddle.volume.healthy or puddle.volume.total<=mass or absf(puddle.volume.total-puddle.volume.expected)>.01 or puddle.chunk_nodes[3].mesh==mesh_before or puddle.chunk_nodes[0].mesh!=cached_before or puddle.volume.rebuilt>=puddle.volume.CHUNKS:
   push_error("GAME FLUID DEVICE FAIL: stationary material addition or mesh refresh");get_tree().quit(1);return
  puddle.arc_on=false
  for i in range(160):puddle.volume.advance(false,false)
@@ -277,25 +302,34 @@ func check_game_fluid():
  puddle.volume.advance(false,false)
  if not puddle.volume.healthy or puddle.volume.moving!=0.0 or puddle.volume.fill!=frozen:
   push_error("GAME FLUID DEVICE FAIL: stationary persistence");get_tree().quit(1);return
- puddle.volume_mesh.mesh=puddle.volume.make_mesh()
+ puddle.rebuild_chunks()
+ var settled_mesh:Mesh=puddle.chunk_nodes[3].mesh
+ puddle.rebuild_chunks()
+ if puddle.volume.rebuilt!=0 or puddle.chunk_nodes[3].mesh!=settled_mesh or not check_chunk_mesh(puddle):
+  push_error("GAME FLUID DEVICE FAIL: frozen chunk cache or seam equivalence");get_tree().quit(1);return
  puddle.matte=true;puddle.refresh()
  await get_tree().process_frame
  await RenderingServer.frame_post_draw
- if puddle.volume_mesh.mesh.get_surface_count()!=1 or not puddle.volume_mesh.visible or puddle.reference_mesh.visible:
+ if puddle.volume.total_triangles<=0 or not puddle.volume_mesh.visible or puddle.reference_mesh.visible:
   push_error("GAME FLUID DEVICE FAIL: stationary mesh binding");get_tree().quit(1);return
- print("STATIONARY VOLUME PASS | mass ",puddle.volume.total," | triangles ",puddle.volume.triangles.size()/3," | mesh ms ",puddle.volume.mesh_ms)
+ print("STATIONARY VOLUME PASS | mass ",puddle.volume.total," | triangles ",puddle.volume.total_triangles," | mesh ms ",puddle.volume.mesh_ms)
  puddle.reset_state()
  if puddle.volume.fill!=initial or puddle.volume.ticks!=0:
   push_error("GAME FLUID DEVICE FAIL: stationary volume reset");get_tree().quit(1);return
  puddle.toggle_travel()
  puddle.reset_state()
  puddle.arc_on=true
- # Run the moving source without repeatedly rebuilding the mesh in this
- # numerical fixture; the UI's tick path was already tested above.
  var traveling_mass:float=puddle.volume.total
+ var partial:int=0
+ var sample_work:int=0
+ var sample_count:int=0
  for i in range(290):
   puddle.volume.advance(true,false,true)
   puddle.volume.source_x=minf(puddle.volume.W-6,puddle.volume.source_x+.1)
+  if i%4==0:
+   puddle.rebuild_chunks()
+   sample_work+=puddle.volume.last_mesh_cells;sample_count+=1
+   if puddle.volume.rebuilt<puddle.volume.CHUNKS:partial+=1
  puddle.arc_on=false
  for i in range(160):puddle.volume.advance(false,false)
  var covered:int=0
@@ -305,10 +339,12 @@ func check_game_fluid():
    for y in range(4,puddle.volume.H-1):
     if puddle.volume.fill[puddle.volume.at(x,y,z)]>=.5:occupied=true
   if occupied:covered+=1
- puddle.volume_mesh.mesh=puddle.volume.make_mesh()
- if not puddle.volume.healthy or absf(puddle.volume.total-puddle.volume.expected)>.01 or puddle.volume.total<=traveling_mass or covered<28 or puddle.volume.moving!=0.0 or puddle.volume_mesh.mesh.get_surface_count()!=1:
+ puddle.rebuild_chunks()
+ var chunk_ms:float=puddle.volume.mesh_ms
+ if not puddle.volume.healthy or absf(puddle.volume.total-puddle.volume.expected)>.01 or puddle.volume.total<=traveling_mass or covered<28 or puddle.volume.moving!=0.0 or partial==0 or not check_chunk_mesh(puddle):
   push_error("GAME FLUID DEVICE FAIL: traveling volume continuity");get_tree().quit(1);return
- print("STATIONARY TRAVEL PASS | covered columns ",covered," | mass ",puddle.volume.total," | mesh ms ",puddle.volume.mesh_ms)
+ print("STATIONARY TRAVEL PASS | covered columns ",covered," | mass ",puddle.volume.total," | mesh ms ",chunk_ms)
+ print("CHUNK MESH PASS | partial rebuilds ",partial,"/",sample_count," | mean scanned cubes ",float(sample_work)/sample_count," | full cubes ",(puddle.volume.W-1)*(puddle.volume.H-1)*(puddle.volume.D-1)," | exact triangle signatures match")
  puddle.toggle_travel()
  puddle.switch_mode()
  if not puddle.fluid.healthy or puddle.volume_mesh.visible or not puddle.reference_mesh.visible:
