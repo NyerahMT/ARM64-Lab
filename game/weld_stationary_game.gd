@@ -917,6 +917,16 @@ class ParticleSection:
 signal exit_requested
 var particle_mode:bool=false
 var particle_model=ParticleCFD.new()
+var particle_worker_model=ParticleCFD.new()
+var particle_thread:=Thread.new()
+var particle_generation:int=0
+var particle_needs_reset:bool=false
+var particle_ready:bool=false
+var particle_requested_x:float=-1.0
+var particle_mesh_due:float=0.0
+var particle_sim_seconds:float=0.0
+var particle_realtime:float=0.0
+var particle_worker_error:bool=false
 var particle_mesh:MeshInstance3D
 var particle_button:Button
 var particle_mesh_clock:float=0.0
@@ -1181,14 +1191,73 @@ void fragment(){
  section_panel.hide()
  status=Label.new();layout.add_child(status);refresh()
 
-func rebuild_particle_mesh():
- var start:int=Time.get_ticks_usec()
- var data:Array=particle_model.mesh_arrays()
- var result:=ArrayMesh.new()
- if not data.is_empty():result.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,data)
- particle_mesh.mesh=result
- particle_last_mesh_ms=(Time.get_ticks_usec()-start)*.001
- rate_meshes+=1
+# This worker owns all mutable CFD state. Scene nodes, UI and ArrayMesh
+# uploads remain on the main thread. At most one bounded job is in flight.
+func particle_job(model,gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool)->Dictionary:
+ if reset:model.reset(true)
+ if requested_x>=0.0:model.arc_x=requested_x
+ var before:float=model.dropped_time
+ if step>0.0:model.advance(step,amps,volts,feed,diameter,pulse)
+ var simulated:float=maxf(0.0,step-(model.dropped_time-before))
+ model.arc_x=minf((ParticleCFD.NX-3)*ParticleCFD.DX,model.arc_x+speed*simulated)
+ # Positions and section snapshot must refer to the same post-advection state.
+ model.rebuild_bins()
+ var arrays:Array=[]
+ var ms:float=0.0
+ if mesh_due or reset:
+  var started:int=Time.get_ticks_usec()
+  arrays=model.mesh_arrays()
+  ms=(Time.get_ticks_usec()-started)*.001
+ return {"generation":gen,"snapshot":model.presentation(),"simulated":simulated,"has_mesh":mesh_due or reset,"arrays":arrays,"mesh_ms":ms}
+
+func collect_particle(block:bool=false,discard:bool=false):
+ if not particle_thread.is_started():return
+ if not block and particle_thread.is_alive():return
+ var result:Variant=particle_thread.wait_to_finish()
+ if discard:return
+ if not result is Dictionary:
+  particle_worker_error=true;arc_on=false;return
+ if not particle_mode or int(result["generation"])!=particle_generation:return
+ particle_model=result["snapshot"]
+ particle_inspector.model=particle_model
+ particle_sim_seconds+=float(result["simulated"])
+ particle_ready=true
+ if particle_model.arc_x>=(ParticleCFD.NX-3)*ParticleCFD.DX or not particle_model.healthy:arc_on=false
+ if result["has_mesh"]:
+  var mesh:=ArrayMesh.new()
+  var data:Array=result["arrays"]
+  if not data.is_empty():mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,data)
+  particle_mesh.mesh=mesh
+  particle_last_mesh_ms=float(result["mesh_ms"])
+  rate_meshes+=1
+  particle_mesh_due=0.0
+
+func queue_particle_reset():
+ particle_generation+=1
+ particle_needs_reset=true;particle_ready=false;particle_worker_error=false
+ particle_requested_x=4.5 if travel_mode else ParticleCFD.NX*ParticleCFD.DX*.5
+ particle_mesh.mesh=null
+ particle_mesh_due=.10
+ particle_sim_seconds=0.0;particle_realtime=0.0
+
+func schedule_particle(dt:float)->int:
+ collect_particle()
+ if particle_thread.is_started() or particle_worker_error:return 0
+ if not particle_needs_reset and (not particle_ready or not particle_model.healthy):return 0
+ if not particle_needs_reset and not arc_on and not pending_pulse and particle_model.peak_temp<25.0 and particle_requested_x<0.0:return 0
+ var reset:bool=particle_needs_reset
+ if reset:particle_worker_model=ParticleCFD.new()
+ # No catch-up backlog: real simulation time is explicit in HUD.
+ # Two millisecond physical steps retain the existing stability bound.
+ var step:float=0.0 if reset else minf(maxf(dt,0.0),.004)
+ var run_mesh:bool=reset or particle_mesh_due>=.10
+ var work:=particle_job.bind(particle_worker_model,particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and travel_mode and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh)
+ var error:int=particle_thread.start(work)
+ if error!=OK:
+  particle_worker_error=true;arc_on=false;return 0
+ particle_needs_reset=false;particle_requested_x=-1.0
+ if not reset:pending_pulse=false
+ return 1
 
 func toggle_particles():
  if not volume_mode or not volume.thermal_mode:return
@@ -1198,9 +1267,9 @@ func toggle_particles():
  volume_mesh.visible=not particle_mode
  particle_mesh.visible=particle_mode
  section_panel.hide();particle_panel.hide()
- if particle_mode:
-  particle_model.reset(true);particle_mesh_clock=0.0;rebuild_particle_mesh()
+ if particle_mode:queue_particle_reset()
  else:
+  particle_generation+=1
   rebuild_chunks(true)
  refresh()
 
@@ -1280,6 +1349,7 @@ func close_garage():
 
 func _exit_tree():
  collect_mesh(true,true)
+ collect_particle(true,true)
  close_garage()
 func switch_mode():
  arc_on=false;pending_pulse=false;clock=0.0
@@ -1293,14 +1363,14 @@ func toggle_travel():
  if not volume_mode:return
  arc_on=false;travel_mode=not travel_mode
  if particle_mode:
-  particle_model.arc_x=4.5 if travel_mode else ParticleCFD.NX*ParticleCFD.DX*.5
+  particle_requested_x=4.5 if travel_mode else ParticleCFD.NX*ParticleCFD.DX*.5
   return
  if travel_mode:volume.source_x=5.0
  else:volume.source_x=(VolumeFluid.W-1)*.5
 func reset_state():
  arc_on=false;pending_pulse=false;clock=0.0;next_mesh_tick=0;dropped_time=0.0;rate_steps=0;rate_meshes=0
  if particle_mode:
-  particle_model.reset(true);particle_mesh_clock=0.0;rebuild_particle_mesh();return
+  queue_particle_reset();return
  if volume_mode:
   collect_mesh(true,true)
   volume.reset_state();mesh_applied_tick=0;mesh_job_tick=0
@@ -1310,17 +1380,7 @@ func reset_state():
  else:fluid.reset_state()
 func tick(dt:float=.05):
  if particle_mode:
-  var before_drop:float=particle_model.dropped_time
-  particle_model.advance(dt,volume.amps if arc_on else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and travel_mode else 0.0,volume.rod_in*25.4,pending_pulse and arc_on)
-  var elapsed_sim:float=maxf(0.0,dt-(particle_model.dropped_time-before_drop))
-  if travel_mode and arc_on:
-   particle_model.arc_x=minf((ParticleCFD.NX-3)*ParticleCFD.DX,particle_model.arc_x+travel_speed*VolumeFluid.MM_PER_CELL*elapsed_sim)
-   if particle_model.arc_x>=(ParticleCFD.NX-3)*ParticleCFD.DX:arc_on=false
-  rate_steps+=1;particle_mesh_clock+=elapsed_sim
-  if particle_mesh_clock>=.10 or pending_pulse:
-   particle_mesh_clock=0.0;rebuild_particle_mesh()
-  pending_pulse=false
-  return
+  schedule_particle(dt);return
  if volume_mode:
   var was_moving:bool=volume.moving>.001
   var before_tick:int=volume.ticks
@@ -1368,7 +1428,7 @@ func update_garage_pose():
  var h:float=volume.column_sample(volume.column_height,volume.source_x,z)
  var x:float=(volume.source_x-(VolumeFluid.W-1)*.5)*VolumeFluid.MM_PER_CELL*.001
  var y:float=(h-3.0)*VolumeFluid.MM_PER_CELL*.001
- if particle_mode:
+ if particle_mode and particle_ready:
   x=(particle_model.arc_x-ParticleCFD.NX*ParticleCFD.DX*.5)*.001
   y=(particle_model.height_at(particle_model.arc_x,particle_model.arc_z)-particle_model.plate_top)*.001
  var gap:float=garage_gap_mm*.001
@@ -1377,7 +1437,7 @@ func update_garage_pose():
  garage.torch.position=p
  var foot:=Vector3(0.0,tip_y-gap,0.0)
  var tip:=Vector3(0.0,tip_y,0.0)
- garage.arc.visible=arc_on and (particle_model.healthy if particle_mode else volume.healthy)
+ garage.arc.visible=arc_on and (particle_ready and particle_model.healthy if particle_mode else volume.healthy)
  garage.arc_light.visible=garage.arc.visible
  garage.arc_shell.position=(foot+tip)*.5
  var strength:float=clampf(volume.amps/160.0,.025,1.65)
@@ -1390,7 +1450,7 @@ func update_garage_pose():
  var feed_x:float=maxf(1.0,volume.source_x-.65)
  var feed_height:float=volume.column_sample(volume.column_height,feed_x,z)
  var rod_end:=Vector3((feed_x-volume.source_x)*VolumeFluid.MM_PER_CELL*.001,foot.y+(feed_height-h)*VolumeFluid.MM_PER_CELL*.001,0.0)
- if particle_mode:
+ if particle_mode and particle_ready:
   var rod_y:float=(particle_model.height_at(particle_model.arc_x-.9,particle_model.arc_z)-particle_model.plate_top)*.001
   rod_end=Vector3(-.0009,foot.y+rod_y-y,0.0)
  garage.aim_segment(garage.wire,rod_end,garage.wire_base)
@@ -1429,7 +1489,7 @@ func refresh():
  particle_button.text="3D V ON" if particle_mode else "3D V"
  if particle_panel.visible:particle_inspector.queue_redraw()
  mode_button.disabled=particle_mode;physics_button.disabled=particle_mode
- var ok:bool=particle_model.healthy if particle_mode else (volume.healthy if volume_mode else fluid.healthy)
+ var ok:bool=(particle_ready and particle_model.healthy and not particle_worker_error) if particle_mode else (volume.healthy if volume_mode else fluid.healthy)
  arc_button.text="ARC ON" if arc_on else "ARC OFF"
  arc_button.disabled=not ok
  travel_button.text="TRAVEL ON" if travel_mode else "TRAVEL OFF"
@@ -1448,7 +1508,10 @@ func refresh():
  filler_button.disabled=not arc_on or not ok
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
  if particle_mode:
-  status.text=("%.0f FPS | 3D %.1f ms | mesh %.1f ms | points %d | %.0f C | liquid cells %d | mass %.6f | heat %.4f"%[fps,particle_model.cost_ms,particle_last_mesh_ms,particle_model.p.size(),particle_model.peak_temp,particle_model.liquid_count,particle_model.mass_error,particle_model.energy_error]) if ok else "3D particle conservation check failed"
+  if particle_worker_error:status.text="3D worker failed; reset to retry"
+  elif not particle_ready:status.text="Preparing 3D bevel on worker..."
+  else:
+   status.text=("%.0f FPS | %.1f%% real time | CFD %.1f ms | mesh %.1f ms | points %d | %.0f C | liquid %d | mass %.6f | heat %.4f"%[fps,particle_realtime*100.0,particle_model.cost_ms,particle_last_mesh_ms,particle_model.p.size(),particle_model.peak_temp,particle_model.liquid_count,particle_model.mass_error,particle_model.energy_error]) if ok else "3D particle conservation check failed"
   return
  if volume_mode:
   if volume.thermal_mode:
@@ -1460,15 +1523,9 @@ func refresh():
 # Fixed-time accumulator: preserve travel/feed time under ordinary frame
 # jitter, bound catch-up work under stalls and report discarded time.
 func advance_clock(dt:float)->int:
- # Reference backend runs a single bounded frame step; report rather
- # than compound a CPU overload with four costly catch-up steps.
  if particle_mode:
-  if not particle_model.healthy:return 0
-  if not arc_on and not pending_pulse and particle_model.peak_temp<25.0:return 0
-  var step:float=minf(maxf(dt,0.0),SIM_DT)
-  if step<=0.0:return 0
-  dropped_time+=maxf(0.0,dt-step)
-  tick(step);return 1
+  particle_mesh_due+=maxf(dt,0.0)
+  return schedule_particle(dt)
  var interval:float=SIM_DT if volume_mode else 1.0/30.0
  var moving:float=volume.moving if volume_mode else fluid.moving
  if not arc_on and not pending_pulse and moving<=.001:
@@ -1488,6 +1545,7 @@ func advance_clock(dt:float)->int:
 
 func _process(dt:float):
  collect_mesh()
+ collect_particle()
  advance_clock(dt)
  # Submit the newest pending state whenever the previous job is done
  # and the cadence permits. A final frozen snapshot is always flushed.
@@ -1497,5 +1555,6 @@ func _process(dt:float):
  elapsed+=dt;frames+=1
  if elapsed>=.5:
   fps=frames/elapsed;simulation_hz=rate_steps/elapsed;mesh_hz=rate_meshes/elapsed
+  particle_realtime=particle_sim_seconds/elapsed;particle_sim_seconds=0.0
   elapsed=0.0;frames=0;rate_steps=0;rate_meshes=0
  refresh()
