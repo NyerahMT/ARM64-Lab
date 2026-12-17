@@ -27,7 +27,9 @@ var contact_angle:float=PI/3.0
 var contact_evaluations:int=0
 var contact_angle_error:float=0.0
 const DGAMMA_DT:float=-.00049
-const MU:float=.0067
+const MU:float=.0076
+var projection_residual:float=0.0
+var projection_sweeps:int=0
 const MUSHY_CONSTANT:float=5e6
 var pressure_mobility:Dictionary={}
 var support_delta:Dictionary={}
@@ -893,6 +895,42 @@ func face_mobility(i:int,j:int)->float:
  var mj:float=pressure_mobility[j]
  return 2.0*mi*mj/maxf(mi+mj,1e-12)
 
+static func liquid_viscosity(c:float)->float:
+ return .0076*exp(5500.0*(1.0/(maxf(c,1435.0)+273.15)-1.0/1708.15))
+
+func velocity_gradient(i:int,axis:int)->Vector3:
+ var u:Vector3=old_velocity[i]
+ var a:int=adjacent(i,axis*2)
+ var b:int=adjacent(i,axis*2+1)
+ var plus:Vector3=old_velocity[a] if liquid.has(a) else (-u if is_wall(a) else u)
+ var minus:Vector3=old_velocity[b] if liquid.has(b) else (-u if is_wall(b) else u)
+ return (plus-minus)/(2.0*DX)
+
+func viscous_flux(i:int,j:int,a:int)->Vector3:
+ var u:Vector3=old_velocity[i]
+ var mui:float=liquid_viscosity(float(cell_temp[i]))
+ if is_wall(j):return -2.0*mui*u/DX
+ if not liquid.has(j):return Vector3.ZERO
+ var other:Vector3=old_velocity[j]
+ var muj:float=liquid_viscosity(float(cell_temp[j]))
+ var muf:float=2.0*mui*muj/(mui+muj)
+ @warning_ignore("integer_division")
+ var ax:int=a/2
+ var signv:float=1.0 if a%2==0 else -1.0
+ var transpose:=Vector3.ZERO
+ for k in range(3):
+  if k==ax:transpose[k]=(other[k]-u[k])/DX
+  else:transpose[k]=signv*.5*(velocity_gradient(i,k)[ax]+velocity_gradient(j,k)[ax])
+ return muf*((other-u)/DX+transpose)
+
+func packing_target(i:int)->float:
+ var interior:bool=true
+ for axis in range(6):
+  var j:int=adjacent(i,axis)
+  if not is_wall(j) and support_volume(j)/CELL_VOL<.85:interior=false
+ var error:float=support_volume(i)/CELL_VOL-1.0
+ return clampf(error if interior else maxf(error,0.0),-.25,.25)*DX/PACKING_RELAX_S
+
 func pressure_step(dt:float,amps:float):
  pressure_mobility.clear()
  face_velocity.clear();pressure.clear();external.clear();normals.clear()
@@ -905,15 +943,14 @@ func pressure_step(dt:float,amps:float):
   var f:float=phase(cell_e)
   var drag:float=MUSHY_CONSTANT*(1.0-f)*(1.0-f)/(f*f*f+.001)/RHO
   pressure_mobility[i]=1.0/(1.0+drag*dt)
-  var lap:=Vector3.ZERO
+  var stress:=Vector3.ZERO
   var grad:=Vector3.ZERO
   var t:float=temperature(cell_e)
   var exposed:bool=false
   for axis in range(6):
    var j:int=adjacent(i,axis)
-   if liquid.has(j):lap+=Vector3(old_velocity[j])-u
-   elif is_wall(j):lap-=2.0*u
-   else:exposed=true
+   stress+=viscous_flux(i,j,axis)
+   if not is_wall(j) and not liquid.has(j):exposed=true
    var tj:float=float(cell_temp.get(j,t))
    grad+=Vector3(DIRS[axis])*(tj-t)/(2.0*DX)
   var normal:Vector3=contact_normal(i,normal_at(i))
@@ -922,7 +959,7 @@ func pressure_step(dt:float,amps:float):
   var shear:Vector3=tangent*(DGAMMA_DT*1000.0) if exposed else Vector3.ZERO
   # Viscous momentum diffusion and thermocapillary surface traction.
   # The latter is applied over one resolved control-volume thickness.
-  var accel:Vector3=Vector3.DOWN*G+lap*(MU/RHO*1e6/(DX*DX))+shear*(1e6/(RHO*DX))
+  var accel:Vector3=Vector3.DOWN*G+stress*(1e6/(RHO*DX))+shear*(1e6/(RHO*DX))
   velocity[i]=(u+accel*dt)*float(pressure_mobility[i])
   pressure[i]=0.0
  for i in liquid:
@@ -962,7 +999,8 @@ func pressure_step(dt:float,amps:float):
  var rhs:=PackedFloat64Array();rhs.resize(count_rows)
  var inv_diag:=PackedFloat64Array();inv_diag.resize(count_rows)
  var p0:=PackedFloat64Array();p0.resize(count_rows)
- var p1:=PackedFloat64Array();p1.resize(count_rows)
+ var colors:=PackedInt32Array();colors.resize(count_rows)
+ var rhs_scale:float=1.0
  for row in range(count_rows):
   var i:int=cells[row]
   var div:float=0.0;var count:float=0.0;var boundary:float=0.0
@@ -975,18 +1013,36 @@ func pressure_step(dt:float,amps:float):
    div+=float(face_velocity[key]);count+=mobility
    if row_by_cell.has(j):links[row*6+axis]=int(row_by_cell[j])
    else:boundary+=mobility*float(external.get(key,0.0))
-  var target:float=maxf(0.0,support_volume(i)/CELL_VOL-1.0)*DX/PACKING_RELAX_S
+  var target:float=packing_target(i)
   rhs[row]=boundary-(div-target)/alpha
-  inv_diag[row]=1.0/float(count) if count>0 else 0.0
- for iteration in range(24):
-  for row in range(count_rows):
-   var sum:float=rhs[row]
-   var base:int=row*6
-   for axis in range(6):
-    var j:int=links[base+axis]
-    if j>=0:sum+=coeff[base+axis]*p0[j]
-   p1[row]=sum*inv_diag[row]
-  var swap:=p0;p0=p1;p1=swap
+  rhs_scale=maxf(rhs_scale,absf(rhs[row]))
+  var c:Vector3i=coord(i)
+  colors[row]=(c.x+c.y+c.z)&1
+  inv_diag[row]=1.0/count if count>0.0 else 0.0
+ var residual:float=0.0
+ for iteration in range(64):
+  for color in range(2):
+   for row in range(count_rows):
+    if colors[row]!=color:continue
+    var sum:float=rhs[row]
+    var base:int=row*6
+    for axis in range(6):
+     var j:int=links[base+axis]
+     if j>=0:sum+=coeff[base+axis]*p0[j]
+    p0[row]=lerpf(p0[row],sum*inv_diag[row],1.35)
+  if iteration%4==3:
+   residual=0.0
+   for row in range(count_rows):
+    if inv_diag[row]<=0.0:continue
+    var sum:float=rhs[row]
+    var base:int=row*6
+    for axis in range(6):
+     var j:int=links[base+axis]
+     if j>=0:sum+=coeff[base+axis]*p0[j]
+    residual=maxf(residual,absf(sum-p0[row]/inv_diag[row])/rhs_scale)
+   projection_sweeps+=4
+   if residual<.005:break
+ projection_residual=maxf(projection_residual,residual)
  for row in range(count_rows):pressure[cells[row]]=p0[row]
  divergence=0.0
  for i in liquid:
@@ -1001,7 +1057,7 @@ func pressure_step(dt:float,amps:float):
     speed=float(face_velocity[key])-alpha*face_mobility(i,j)*(pj-float(pressure[i]))
    div+=speed;corrected+=Vector3(DIRS[axis])*speed*.5
   velocity[i]=corrected
-  var target:float=maxf(0.0,support_volume(i)/CELL_VOL-1.0)*DX/PACKING_RELAX_S
+  var target:float=packing_target(i)
   divergence=maxf(divergence,absf(div-target)/DX)
 
 func sample(q:Vector3,field:Dictionary,fallback:Vector3)->Vector3:
@@ -1164,6 +1220,7 @@ func gpu_motion_step(dt:float,amps:float,travel:float,full_region:bool=false)->i
  var accepted:int=output["steps"]
  motion_gpu_steps+=accepted;motion_batches+=1;motion_last_ms=motion_gpu.last_ms
  contact_evaluations+=int(output["contacts"]);contact_angle_error=maxf(contact_angle_error,float(output["angle_error"]))
+ projection_residual=maxf(projection_residual,float(output["pressure_residual"]));projection_sweeps+=int(output["pressure_sweeps"])
  motion_error=""
  motion_apply_ms+=float(Time.get_ticks_usec()-apply_start)*.001
  return accepted
@@ -1466,6 +1523,7 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
   print(label+" STEADY PROFILE | simulated s ",hot_sim," | wall ms ",hot_wall_ms," | realtime % ",100000.0*hot_sim/maxf(hot_wall_ms,1.0)," | heat pack/apply/gpu ms ",heat_pack,"/",heat_apply,"/",heat_gpu," | motion pack/apply/total ms ",motion_pack,"/",motion_apply,"/",motion_total," | mesh ms ",mesh_time," | meshes ",meshes," | surface volume err ",model.mesh_support_volume_error)
   if model.contact_evaluations<=0 or model.contact_angle_error>1e-5:
    print(label+" WETTING FAIL | contacts ",model.contact_evaluations," | cos error ",model.contact_angle_error);model.close_gpu();return false
+  print(label+" PROJECTION TRACE | max relative equation residual ",model.projection_residual," | total sweeps ",model.projection_sweeps)
   print(label+" WETTING PASS | contact-line evaluations ",model.contact_evaluations," | prescribed angle deg ",rad_to_deg(model.contact_angle)," | max cos error ",model.contact_angle_error)
   print(label+" MOTION GPU PASS | batches ",model.motion_batches," | on-device substeps ",model.motion_gpu_steps," | region retries ",model.motion_region_retries," | last ms ",model.motion_last_ms)
   print(label+" GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
@@ -1529,7 +1587,26 @@ static func validate_wetting()->bool:
  print("WETTING NORMAL PASS | 12 planar and inclined wall angle fixtures")
  return true
 
+static func validate_viscosity()->bool:
+ var cold:float=liquid_viscosity(1435.0)
+ var middle:float=liquid_viscosity(1835.0)
+ var hot:float=liquid_viscosity(2500.0)
+ if not (cold>middle and middle>hot and hot>.001 and cold<.010):return false
+ var s:=new()
+ s.prepare_connectivity()
+ var i:int=s.idx(Vector3i(10,8,10))
+ var j:int=s.adjacent(i,0)
+ s.liquid[i]=true;s.liquid[j]=true
+ s.old_velocity[i]=Vector3(0,100,0);s.old_velocity[j]=Vector3(0,-100,0)
+ s.cell_temp[i]=1450.0;s.cell_temp[j]=2000.0
+ var a:Vector3=s.viscous_flux(i,j,0)
+ var b:Vector3=s.viscous_flux(j,i,1)
+ if (a+b).length()>1e-6 or a.y>=0.0:return false
+ print("VISCOUS FACE PASS | nominal viscosity Pa s ",cold," / ",middle," / ",hot," | equal opposite shared face traction")
+ return true
+
 static func validate_cpu()->bool:
+ if not validate_viscosity():return false
  if not validate_wetting():return false
  if not validate_sparse():return false
  if not validate_refinement():return false
