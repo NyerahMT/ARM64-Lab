@@ -2,6 +2,10 @@ extends "res://weld_particle_cfd.gd"
 # Adapter preserves the operator and immutable presentation interfaces.
 # GPU cell occupancy, never the inspection proxies, owns material.
 const VOF=preload("res://weld_vof_gpu.gd")
+const Surface=preload("res://weld_vof_surface.gd")
+var column_renderer=Surface.new()
+var column_data:Dictionary={}
+var surface_fallbacks:int=0
 var vof_device
 var vof_initial:=PackedFloat32Array()
 var vof_fill:=PackedFloat32Array()
@@ -21,6 +25,8 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  initial_density=vof_fill.duplicate()
  feed_requested=0.0
  vof_data.clear()
+ column_renderer=Surface.new();surface_fallbacks=0
+ column_data=Surface.columns(vof_fill,vof_hot,NX,NY,NZ,DX,plate_bottom)
  if use_groove:
   healthy=false;failure_reason="VOF groove contact model not qualified"
  update_electrode_geometry()
@@ -93,6 +99,7 @@ func publish_field():
  mesh_support_volume_error=mass_error
  if mass_error>.02 or energy_error>.10:
   healthy=false;failure_reason="VOF conservation %.6f mm3 / %.6f J"%[mass_error,energy_error]
+ column_data=Surface.columns(vof_fill,vof_hot,NX,NY,NZ,DX,plate_bottom)
  thermal_apply_ms+=(Time.get_ticks_usec()-started)*.001
 
 func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool,travel_mm_s:float=0.0,preheat_seconds:float=0.0):
@@ -146,6 +153,19 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
  update_electrode_geometry()
  cost_ms=(Time.get_ticks_usec()-started)*.001
 
+func height_at(x:float,z:float)->float:
+ if column_data.get("valid",false) and x>=DX and x<=(NX-1)*DX and z>=DX and z<=(NZ-1)*DX:
+  return Surface.sample(column_data["height"],NX,NZ,x,z,DX)
+ return super.height_at(x,z)
+
+func mesh_arrays()->Array:
+ if column_data.get("valid",false):
+  var arrays:Array=column_renderer.build(column_data,NX,NZ,DX,plate_top,plate_bottom)
+  if not arrays.is_empty():return arrays
+ surface_fallbacks+=1
+ column_renderer.history.clear()
+ return super.mesh_arrays()
+
 func density_field()->Array:
  return [vof_fill.duplicate(),vof_hot.duplicate()]
 
@@ -158,6 +178,7 @@ func presentation():
  var copy=super.presentation()
  copy.vof_fill=vof_fill.duplicate();copy.vof_hot=vof_hot.duplicate()
  copy.vof_data=vof_data.duplicate()
+ copy.column_data=column_data.duplicate(true);copy.surface_fallbacks=surface_fallbacks
  copy.projection_residual=projection_residual
  copy.using_vof=true
  return copy
