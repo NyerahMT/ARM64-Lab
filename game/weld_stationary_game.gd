@@ -2,6 +2,11 @@ extends Control
 const MaterialParcels=preload("res://weld_material_parcels.gd")
 const ParticleCFD=preload("res://weld_particle_cfd.gd")
 const VOFStation=preload("res://weld_vof_station.gd")
+const Heightmap=preload("res://weld_heightmap_capture.gd")
+var heightmap_capture=Heightmap.new()
+var capture_enabled:bool=false
+var capture_seconds:float=0.0
+var capture_mesh_tick:int=0
 var use_vof:bool=false
 # Device checkpoint: stationary volume and height comparison modes.
 # Conservative free-surface game fluid. All quantities are game units.
@@ -1519,6 +1524,7 @@ func collect_particle(block:bool=false,discard:bool=false):
  particle_model=result["snapshot"]
  particle_inspector.model=particle_model
  particle_sim_seconds+=float(result["simulated"])
+ capture_seconds+=float(result["simulated"])
  particle_ready=true
  if particle_model.arc_x>=(ParticleCFD.NX-3)*ParticleCFD.DX or not particle_model.healthy or particle_model.arc_contact:arc_on=false
  if result["has_mesh"]:
@@ -1532,8 +1538,27 @@ func collect_particle(block:bool=false,discard:bool=false):
   particle_mesh_average_ms=lerpf(particle_mesh_average_ms,particle_last_mesh_ms,.2)
   rate_meshes+=1
   particle_mesh_due=0.0
+  capture_mesh_tick=particle_model.ticks
+ if capture_enabled and (arc_on or particle_model.peak_temp>25.0):
+  heightmap_capture.record(particle_model,capture_seconds,capture_settings(),capture_mesh_tick,false,particle_mesh.mesh,particle_blend)
+
+func capture_settings()->Dictionary:
+ var data:Dictionary=operator_settings.duplicate(true)
+ data["current_a"]=volume.amps;data["voltage_v"]=volume.volts
+ data["travel_ipm"]=travel_speed*VolumeFluid.MM_PER_CELL*60.0/25.4
+ data["filler_ipm"]=volume.rod_ipm;data["wire_diameter_in"]=volume.rod_in
+ data["commanded_gap_mm"]=garage_gap_mm;data["arc_on"]=arc_on;data["feed_on"]=feed_on;data["travel_on"]=travel_mode
+ return data
+
+func save_heightmap()->bool:
+ if not particle_ready:return false
+ heightmap_capture.record(particle_model,capture_seconds,capture_settings(),capture_mesh_tick,true,particle_mesh.mesh,particle_blend)
+ var saved:bool=heightmap_capture.save()
+ if saved:print("WELD HEIGHTMAP SAVED | ",heightmap_capture.frames.size()," frames | ",ProjectSettings.globalize_path(Heightmap.PATH))
+ return saved
 
 func queue_particle_reset():
+ heightmap_capture.reset();capture_seconds=0.0;capture_mesh_tick=0
  particle_generation+=1
  particle_needs_reset=true;particle_ready=false;particle_worker_error=false
  particle_requested_x=4.5 if travel_mode or production_mode else ParticleCFD.NX*ParticleCFD.DX*.5
