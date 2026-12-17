@@ -30,6 +30,8 @@ const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,
 shared float residual[64];
 shared float rhs_scale;
 shared int converged;
+shared int mobile_count;
+shared int limiting;
 int at(ivec3 q){if(any(lessThan(q,ivec3(0)))||any(greaterThanEqual(q,p.dims.xyz)))return -1;return q.x+p.dims.x*(q.y+p.dims.y*q.z);}
 ivec3 xyz(int i){return ivec3(i%p.dims.x,(i/p.dims.x)%p.dims.y,i/(p.dims.x*p.dims.y));}
 int nb(int i,int a){return at(xyz(i)+dirs[a]);}
@@ -92,8 +94,11 @@ void main(){
    c[i].next=vec4(u.x,max(0.,u.y+delta),u.z,max(u.w,u.x*phase(i)));
   }
   sync_field();
-  for(int i=lane;i<n;i+=64)c[i].state=c[i].next;
+  if(lane==0)mobile_count=0;
+  barrier();
+  for(int i=lane;i<n;i+=64){c[i].state=c[i].next;if(fluid(i))atomicAdd(mobile_count,1);}
   sync_field();
+  if(mobile_count==0)continue;
   // A separate phase field controls porous resistance; occupied metal
   // remains metal when it freezes. Only the liquid fraction can leave.
   for(int i=lane;i<n;i+=64){
@@ -179,13 +184,17 @@ void main(){
   sync_field();
   // Conservative multi-pass flux correction: no clipping/creating fill.
   for(int limiter=0;limiter<16;limiter++){
+   if(lane==0)limiting=0;
+   barrier();
    for(int i=lane;i<n;i+=64){
     float outgoing=0.,incoming=0.;
     for(int a=0;a<6;a++){float f=signed_flux(i,a);outgoing+=max(f,0.);incoming+=max(-f,0.);}
     float available=fill(i)*phase(i);
     c[i].work=vec4(outgoing>0.?min(1.,available/outgoing):1.,incoming>0.?min(1.,max(0.,1.-fill(i)+outgoing)/incoming):1.,0.,0.);
+    if(min(c[i].work.x,c[i].work.y)<.999999)atomicOr(limiting,1);
    }
    sync_field();
+   if(limiting==0)break;
    for(int i=lane;i<n;i+=64)for(int a=0;a<3;a++){
     int j=nb(i,a*2);if(j<0)continue;
     float f=c[i].flux[a];int donor=f>=0.?i:j,receiver=f>=0.?j:i;
