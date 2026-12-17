@@ -446,8 +446,12 @@ var point_capacity:int=0
 var error:String=""
 var last_ms:float=0.0
 var owner_thread:int=0
+var domain:Vector3i=Vector3i.ZERO
 
-func initialize()->bool:
+func initialize(full_domain:Vector3i=Vector3i(36,18,20))->bool:
+ if full_domain.x<=0 or full_domain.y<=0 or full_domain.z<=0:
+  error="Mechanical invalid domain";return false
+ domain=full_domain
  if pipeline.is_valid():return true
  owner_thread=OS.get_thread_caller_id()
  if RenderingServer.get_rendering_device()==null:
@@ -498,8 +502,10 @@ func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,o
  # Allocate for the complete production grid if the molten region grows.
  # Cell indices are 32-bit and buffers are dynamically sized; no 8192-cell
  # algorithmic limit exists. Bound allocation by the actual domain.
- if n<=0 or m<=0 or n>36*18*20 or m>65536:
-  error="Mechanical active region capacity: %d cells, %d particles"%[n,m];return {}
+ if dimensions.x<=0 or dimensions.y<=0 or dimensions.z<=0 or offset.x<0 or offset.y<0 or offset.z<0 or offset.x+dimensions.x>domain.x or offset.y+dimensions.y>domain.y or offset.z+dimensions.z>domain.z or m<=0 or m>65536:
+  error="Mechanical active region outside domain: %s at %s in %s, %d particles"%[dimensions,offset,domain,m];return {}
+ if points.size()!=m*48 or fixed.size()!=n*4:
+  error="Mechanical input buffer size mismatch";return {}
  if not allocate(n,m):return {}
  var begin:int=Time.get_ticks_usec()
  var data:PackedByteArray=fixed.to_byte_array()
