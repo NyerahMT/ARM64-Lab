@@ -170,7 +170,10 @@ void main(){
   barrier();
   for(int i=lane;i<n;i+=64){c[i].state=c[i].next;if(fluid(i))atomicAdd(mobile_count,1);}
   sync_field();
-  if(mobile_count==0)continue;
+  if(mobile_count==0){
+   for(int i=lane;i<n;i+=64){c[i].face=vec4(0.);c[i].flux=vec4(0.);}
+   sync_field();continue;
+  }
   // A separate phase field controls porous resistance; occupied metal
   // remains metal when it freezes. Only the liquid fraction can leave.
   for(int i=lane;i<n;i+=64){
