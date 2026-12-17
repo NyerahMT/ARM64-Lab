@@ -1409,7 +1409,7 @@ func gpu_motion_step(dt:float,amps:float,travel:float,full_region:bool=false)->i
  if not motion_attempted:
   motion_attempted=true
   motion_gpu=MotionGPU.new()
-  if not motion_gpu.initialize():
+  if not motion_gpu.initialize(Vector3i(NX,NY,NZ)):
    motion_error=motion_gpu.error;motion_gpu=null
  if motion_gpu==null:return -1
  var pad:int=4+ceili(dt*max_velocity/DX)
