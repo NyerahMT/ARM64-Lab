@@ -548,7 +548,13 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
   q.z=clampf(arc_z,lower.z+.1*DX,upper.z-.1*DX)
   append_point(q,amount,mixed,true)
   var j:int=p.size()-1
-  v[j]=momentum/(live_mass+amount) if live_mass>1e-9 else Vector3.ZERO
+  # Inelastic incorporation of a cold packet: preserve the receiving
+  # liquid's momentum, including the newly added mass.
+  var mixture_velocity:Vector3=momentum/(live_mass+amount) if live_mass>1e-9 else Vector3.ZERO
+  if live_mass>1e-9:
+   for old_j in bins[i]:
+    if v[old_j]!=Vector3.ZERO:v[old_j]*=live_mass/(live_mass+amount)
+  v[j]=mixture_velocity
   added.append(j)
   remaining-=amount;rod_pending-=amount;added_volume+=amount
  relocate(added)
@@ -966,7 +972,6 @@ func gpu_motion_step(dt:float,amps:float,travel:float)->int:
  lo=Vector3i(maxi(0,lo.x-pad),maxi(0,lo.y-pad),maxi(0,lo.z-pad))
  hi=Vector3i(mini(NX-1,hi.x+pad),mini(NY-1,hi.y+pad),mini(NZ-1,hi.z+pad))
  var dims:Vector3i=hi-lo+Vector3i.ONE
- var size:int=dims.x*dims.y*dims.z
  var pack_start:int=Time.get_ticks_usec()
  # Row copies avoid per-voxel Vector3i construction and dictionary lookups.
  # Dense thermal records are [mass, energy, zero, specific enthalpy].
@@ -1314,6 +1319,7 @@ static func validate_refinement()->bool:
  var field:PackedFloat32Array=fields[0]
  var root_y:int=floori((model.plate_bottom+.375)/DX)
  var root_z:int=floori(model.arc_z/DX)
+ @warning_ignore("integer_division")
  var middle_x:int=NX/2
  var root_left:float=field[model.idx(Vector3i(middle_x,root_y,root_z-1))]
  var root_right:float=field[model.idx(Vector3i(middle_x,root_y,root_z))]
