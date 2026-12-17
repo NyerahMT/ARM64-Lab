@@ -27,6 +27,7 @@ shared float speedmax;
 shared int iterations;
 shared int failed;
 shared int liquid_n;
+shared int normal_n;
 int idx(ivec3 c) {
  if(any(lessThan(c,ivec3(0)))||any(greaterThanEqual(c,p.dims.xyz)))return -1;
  return c.x+p.dims.x*(c.y+p.dims.y*c.z);
@@ -105,11 +106,28 @@ void main(){
   syncgrid();
   // Smooth the volume-fraction gradient at the grid scale before
   // evaluating curvature. Cold and liquid metal both occupy volume.
-  for(int i=lane;i<n;i+=64)g[i].normal.w=smooth_fraction(i);
+  // Only liquid cells and their immediate neighbors need normals.
+  // Build a unique compact list; b.w is scratch until face assembly.
+  if(lane==0)normal_n=0;
+  barrier();
+  for(int row=lane;row<liquid_n;row+=64){
+   int i=g[row].info.z;
+   if(atomicCompSwap(g[i].info.w,0,1)==0){
+    int k=atomicAdd(normal_n,1);g[k].b.w=float(i);
+   }
+   ivec3 c=coord(i);
+   for(int a=0;a<6;a++){
+    int j=idx(c+dirs[a]);if(j<0)continue;
+    if(atomicCompSwap(g[j].info.w,0,1)==0){
+     int k=atomicAdd(normal_n,1);g[k].b.w=float(j);
+    }
+   }
+  }
   syncgrid();
-  for(int i=lane;i<n;i+=64){
-   ivec3 c=coord(i);vec3 grad=vec3(0);
-   for(int a=0;a<6;a++){int k=idx(c+dirs[a]);if(k>=0)grad+=vec3(dirs[a])*g[k].normal.w;}
+  for(int row=lane;row<normal_n;row+=64){
+   int i=int(g[row].b.w);ivec3 c=coord(i);
+   vec3 grad=vec3(0);
+   for(int a=0;a<6;a++)grad+=vec3(dirs[a])*smooth_fraction(idx(c+dirs[a]));
    g[i].normal.xyz=length(grad)>1e-6?-normalize(grad):vec3(0);
   }
   syncgrid();
