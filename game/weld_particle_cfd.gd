@@ -5,6 +5,7 @@ extends RefCounted
 # grid handles thermal exchange and incompressible liquid pressure.
 # First-order PIC/FLIP reference, not a calibrated GTAW model or GPU port.
 const ThermalGPU=preload("res://weld_particle_thermal_gpu.gd")
+const MotionGPU=preload("res://weld_particle_motion_gpu.gd")
 const DX:float=.75
 const NX:int=36
 const NY:int=18
@@ -68,6 +69,13 @@ var previous_mesh_hot:=PackedFloat32Array()
 var mesh_vertices:Dictionary={}
 var mesh_dirty_cubes:int=0
 var thermal_gpu
+var motion_gpu
+var motion_error:String=""
+var motion_batches:int=0
+var motion_gpu_steps:int=0
+var motion_cpu_steps:int=0
+var motion_attempted:bool=false
+var motion_last_ms:float=0.0
 var gpu_requested:bool=false
 var gpu_attempted:bool=false
 var gpu_steps:int=0
@@ -330,6 +338,8 @@ func enable_gpu()->bool:
  return true
 
 func close_gpu():
+ if motion_gpu!=null:motion_gpu.close()
+ motion_gpu=null
  if thermal_gpu!=null:thermal_gpu.close()
  thermal_gpu=null
 
@@ -842,6 +852,95 @@ func advect(dt:float):
   if idx(cell(p[j]))!=here:changed.append(j)
  relocate(changed)
 
+# Return accepted mechanical step count, or -1 for an untouched CPU fallback.
+# Static stock contributes mass, energy and collision boundaries but never
+# participates in the moving-particle buffer.
+func gpu_motion_step(dt:float,amps:float,travel:float)->int:
+ subdivide_mobile_stock()
+ var ids:=PackedInt32Array()
+ var lo:=Vector3i(NX,NY,NZ)
+ var hi:=Vector3i(-1,-1,-1)
+ for i in near_hot:
+  for j in bins[i]:
+   if phase(h[j])<.05:continue
+   ids.append(j)
+   var c:Vector3i=cell(p[j])
+   lo=Vector3i(mini(lo.x,c.x),mini(lo.y,c.y),mini(lo.z,c.z))
+   hi=Vector3i(maxi(hi.x,c.x),maxi(hi.y,c.y),maxi(hi.z,c.z))
+ if ids.is_empty():
+  liquid_count=0;max_velocity=0.0
+  return maxi(1,ceili(dt/DT_MAX))
+ if not motion_attempted:
+  motion_attempted=true
+  motion_gpu=MotionGPU.new()
+  if not motion_gpu.initialize():
+   motion_error=motion_gpu.error;motion_gpu=null
+ if motion_gpu==null:return -1
+ var pad:int=4+ceili(dt*max_velocity/DX)
+ lo=Vector3i(maxi(0,lo.x-pad),maxi(0,lo.y-pad),maxi(0,lo.z-pad))
+ hi=Vector3i(mini(NX-1,hi.x+pad),mini(NY-1,hi.y+pad),mini(NZ-1,hi.z+pad))
+ var dims:Vector3i=hi-lo+Vector3i.ONE
+ var size:int=dims.x*dims.y*dims.z
+ var fixed64:=PackedFloat64Array();fixed64.resize(size*4)
+ for z in range(dims.z):
+  for y in range(dims.y):
+   for x in range(dims.x):
+    var c:Vector3i=lo+Vector3i(x,y,z)
+    var i:int=idx(c)
+    if not bins.has(i):continue
+    var k:int=(x+dims.x*(y+dims.y*z))*4
+    fixed64[k]=density[i];fixed64[k+1]=cell_heat[i]
+ var data:=PackedByteArray();data.resize(ids.size()*48)
+ for row in range(ids.size()):
+  var j:int=ids[row];var q:Vector3=p[j];var speed:Vector3=v[j]
+  var c:Vector3i=cell(q)-lo
+  var k:int=(c.x+dims.x*(c.y+dims.y*c.z))*4
+  fixed64[k]-=vol[j];fixed64[k+1]-=vol[j]*h[j]
+  var b:int=row*48
+  data.encode_float(b,q.x);data.encode_float(b+4,q.y);data.encode_float(b+8,q.z);data.encode_float(b+12,vol[j])
+  data.encode_float(b+16,speed.x);data.encode_float(b+20,speed.y);data.encode_float(b+24,speed.z);data.encode_float(b+28,h[j])
+ var fixed32:=PackedFloat32Array();fixed32.resize(size*4)
+ for k in range(0,fixed64.size(),4):
+  if fixed64[k]>1e-9:
+   fixed32[k]=fixed64[k];fixed32[k+1]=maxf(0.0,fixed64[k+1])
+ var output:Dictionary=motion_gpu.solve(data,fixed32,dims,lo,ids.size(),dt,DX,max_velocity,amps,arc_x,arc_z,travel,CELL_VOL,CAP,HS,HL)
+ if output.is_empty():
+  motion_error=motion_gpu.error
+  motion_gpu.close();motion_gpu=null
+  return -1
+ var bytes:PackedByteArray=output["points"]
+ var new_pos:=PackedVector3Array();new_pos.resize(ids.size())
+ var new_vel:=PackedVector3Array();new_vel.resize(ids.size())
+ for row in range(ids.size()):
+  var b:int=row*48
+  var q:=Vector3(bytes.decode_float(b),bytes.decode_float(b+4),bytes.decode_float(b+8))
+  var speed:=Vector3(bytes.decode_float(b+16),bytes.decode_float(b+20),bytes.decode_float(b+24))
+  if not q.is_finite() or not speed.is_finite() or not inside(cell(q)):
+   motion_error="Invalid mechanical result";return -1
+  var c:Vector3i=cell(q)
+  if (lo.x>0 and c.x<=lo.x) or (hi.x<NX-1 and c.x>=hi.x) or (lo.y>0 and c.y<=lo.y) or (hi.y<NY-1 and c.y>=hi.y) or (lo.z>0 and c.z<=lo.z) or (hi.z<NZ-1 and c.z>=hi.z):
+   motion_error="Active region boundary reached";return -1
+  new_pos[row]=q;new_vel[row]=speed
+ var changed:=PackedInt32Array()
+ for row in range(ids.size()):
+  var j:int=ids[row]
+  if cell(p[j])!=cell(new_pos[row]):changed.append(j)
+  p[j]=new_pos[row];v[j]=new_vel[row]
+ relocate(changed)
+ max_velocity=float(output["speed"])
+ # Refresh liquid-count telemetry without repeating the momentum gather.
+ var live_cells:Dictionary={}
+ for j in ids:
+  var i:int=idx(cell(p[j]))
+  live_cells[i]=float(live_cells.get(i,0.0))+vol[j]
+ liquid_count=0
+ for i in live_cells:
+  if float(live_cells[i])*2.0>=float(density[i])-1e-9:liquid_count+=1
+ var accepted:int=output["steps"]
+ motion_gpu_steps+=accepted;motion_batches+=1;motion_last_ms=motion_gpu.last_ms
+ motion_error=""
+ return accepted
+
 func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool,travel_mm_s:float,preheat_seconds:float):
  if not healthy:return
  var started:int=Time.get_ticks_usec()
@@ -873,14 +972,23 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   arc_x=old_x
   var mechanical_left:float=interval
   var mechanics_started:int=Time.get_ticks_usec()
+  # Feed once per bounded coupling interval. GPU retains the full
+  # mechanical CFL substeps; CPU owns mass/enthalpy accounting.
+  if (traveling and rod_ipm>0.0) or (heating and pulse_pending):
+   inject_rod(interval,rod_ipm if traveling else 0.0,diameter_mm,pulse_pending)
+  pulse_pending=false
+  var accepted:int=gpu_motion_step(interval,amps,travel_mm_s if traveling else 0.0)
+  if accepted>0:
+   if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*interval)
+   if heating:arc_elapsed+=interval
+   physical_steps+=accepted;steps+=accepted
+   mechanical_left=0.0
   # Complete the thermal interval before applying the outer budget:
   # never advance heat farther than material transport.
   while mechanical_left>1e-8 and healthy:
    var sub:float=minf(mechanical_left,minf(DT_MAX,.35*DX/maxf(max_velocity,1.0)))
-   if (traveling and rod_ipm>0.0) or (heating and pulse_pending):
-    inject_rod(sub,rod_ipm if traveling else 0.0,diameter_mm,pulse_pending)
-   pulse_pending=false
    classify();pressure_step(sub,amps);advect(sub)
+   motion_cpu_steps+=1
    if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*sub)
    if heating:arc_elapsed+=sub
    mechanical_left-=sub;steps+=1;physical_steps+=1
@@ -956,6 +1064,7 @@ func presentation():
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
  copy.gpu_requested=gpu_requested;copy.gpu_steps=gpu_steps;copy.gpu_ms=gpu_ms;copy.gpu_error=gpu_error
  copy.thermal_batches=thermal_batches;copy.thermal_steps=thermal_steps;copy.thermal_sync_ms=thermal_sync_ms;copy.mechanics_ms=mechanics_ms
+ copy.motion_batches=motion_batches;copy.motion_gpu_steps=motion_gpu_steps;copy.motion_cpu_steps=motion_cpu_steps;copy.motion_error=motion_error;copy.motion_last_ms=motion_last_ms
  copy.initial_volume=initial_volume;copy.added_volume=added_volume;copy.uncaptured_volume=uncaptured_volume
  copy.hot_cells=hot_cells;copy.thermal_cells=thermal_cells;copy.relocated_points=relocated_points
  copy.bins=bins.duplicate(true);copy.surface=surface.duplicate();copy.density=density.duplicate()
@@ -1045,6 +1154,9 @@ static func validate_root_run(use_gpu:bool=false)->bool:
  if use_gpu:
   if model.gpu_steps!=model.thermal_steps or model.thermal_batches<=0 or model.thermal_batches>=model.physical_steps or not model.gpu_error.is_empty():
    print("ROOT GPU FAIL | accepted thermal steps ",model.gpu_steps," | mechanics steps ",model.physical_steps," | batches ",model.thermal_batches," | ",model.gpu_error);model.close_gpu();return false
+  if model.motion_batches<=0 or model.motion_gpu_steps<=0 or model.motion_cpu_steps>0:
+   print("ROOT MOTION GPU FAIL | ",model.motion_error," | batches ",model.motion_batches," | fallback steps ",model.motion_cpu_steps);model.close_gpu();return false
+  print("ROOT MOTION GPU PASS | batches ",model.motion_batches," | on-device substeps ",model.motion_gpu_steps," | last ms ",model.motion_last_ms)
   print("ROOT GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
   model.close_gpu()
  print("ROOT WELD PASS | cold-start preheat, backed fusion, actual travel and deposited filler")
