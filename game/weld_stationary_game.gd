@@ -1557,6 +1557,8 @@ func capture_settings()->Dictionary:
  data["commanded_gap_mm"]=garage_gap_mm;data["arc_on"]=arc_on;data["feed_on"]=feed_on;data["travel_on"]=travel_mode
  data["trip_reason"]=particle_model.arc_trip_reason;data["trip_gap_mm"]=particle_model.arc_trip_gap_mm
  data["avc_offset_mm"]=particle_model.avc_offset_mm;data["measured_voltage_v"]=particle_model.avc_measured_voltage;data["travel_end_mm"]=particle_model.travel_end_mm
+ if "using_vof" in particle_model:
+  data["rod_tip_y_mm"]=particle_model.rod_tip_y_mm;data["rod_contact_gap_mm"]=particle_model.rod_contact_gap_mm;data["rollback_count"]=particle_model.rollback_count;data["backing_melted_mm3"]=particle_model.backing_melted_mm3
  return data
 
 func save_heightmap()->bool:
@@ -1810,6 +1812,7 @@ func update_garage_pose():
   y=(particle_model.arc_foot_y_mm-particle_model.plate_top)*.001
   var target_tip:float=(particle_model.electrode_y_mm-particle_model.plate_top)*.001
   var rod_height:float=(particle_model.height_at(clampf(particle_model.arc_x+particle_model.rod_x_mm,ParticleCFD.DX,(ParticleCFD.NX-1)*ParticleCFD.DX),particle_model.arc_z)-particle_model.plate_top+particle_model.rod_height_mm)*.001
+  if "using_vof" in particle_model:rod_height=(particle_model.rod_tip_y_mm-particle_model.plate_top)*.001
   var target_cross:float=(particle_model.arc_z-ParticleCFD.JOINT_Z)*.001
   var target:=Vector3(x,y,rod_height)
   if not particle_pose_valid:
