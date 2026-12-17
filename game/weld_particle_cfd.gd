@@ -58,6 +58,10 @@ var cached_arc:Vector2=Vector2(INF,INF)
 var cached_revision:int=-1
 var material_revision:int=0
 var stock_count:int=0
+var stock_origins:=PackedVector3Array()
+var stock_volumes:=PackedFloat64Array()
+var stock_subdivided:=PackedByteArray()
+var subdivided_count:int=0
 var initial_density:=PackedFloat32Array()
 var previous_mesh_density:=PackedFloat32Array()
 var previous_mesh_hot:=PackedFloat32Array()
@@ -195,6 +199,8 @@ func reset(use_groove:bool=true,use_backing:bool=true):
      append_point(q,volume,0.0,false,in_backing(q))
      initial_volume+=volume
  stock_count=p.size();initial_density.clear()
+ stock_origins=origin.duplicate();stock_volumes=vol.duplicate()
+ stock_subdivided.resize(stock_count);stock_subdivided.fill(0);subdivided_count=0
  previous_mesh_density.clear();previous_mesh_hot.clear();mesh_vertices.clear()
  rebuild_bins()
 
@@ -461,7 +467,7 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
   return
  var amount:float=minf(rod_pending,CELL_VOL*.5)
  var mass:float=density[best]
- var e:float=h[bins[best][0]]
+ var e:float=float(cell_heat[best])/mass
  var mixed:float=e*mass/(mass+amount)
  if mixed<HS:
   uncaptured_volume+=rod_pending;rod_pending=0.0
@@ -483,7 +489,51 @@ func normal_at(i:int)->Vector3:
 func is_wall(i:int)->bool:
  return i<0 or (bins.has(i) and not liquid.has(i))
 
+# Refine only newly mobile stock packets. Each original cell is
+# quadrature-integrated into two transverse halves and two axial halves.
+# This is material-point refinement, not a finer pressure/heat grid.
+func subdivide_mobile_stock():
+ if stock_count<=0 or p.size()<stock_count:return
+ var candidates:=PackedInt32Array()
+ for i in near_hot:
+  for j in bins[i]:
+   if j<stock_count and stock_subdivided[j]==0 and phase(h[j])>=.05 and vol[j]>.25*CELL_VOL and p[j]==stock_origins[j]:candidates.append(j)
+ var appended:=PackedInt32Array()
+ for j in candidates:
+  stock_subdivided[j]=1
+  var c:Vector3i=cell(stock_origins[j])
+  var center:Vector3=(Vector3(c)+Vector3.ONE*.5)*DX
+  var locations:=PackedVector3Array()
+  var volumes:=PackedFloat64Array()
+  for half in range(2):
+   var sum:=Vector3.ZERO;var samples:int=0
+   for sy in range(4):
+    for sz in range(half*2,half*2+2):
+     var q:Vector3=center+Vector3(0.0,(float(sy)+.5-2.0)*DX/4.0,(float(sz)+.5-2.0)*DX/4.0)
+     if in_stock(q):sum+=q;samples+=1
+   if samples<=0:continue
+   for sign_x in [-1.0,1.0]:
+    locations.append(sum/float(samples)+Vector3(sign_x*DX*.25,0,0))
+    volumes.append(CELL_VOL*float(samples)/32.0)
+  if locations.size()<2:
+   stock_subdivided[j]=0;continue
+  var mass:float=0.0
+  for volume in volumes:mass+=volume
+  if absf(mass-vol[j])>1e-9:
+   stock_subdivided[j]=0;continue
+  var energy:float=h[j];var speed:Vector3=v[j];var strip:bool=backing[j]!=0
+  var was_melted:int=ever_molten[j]
+  p[j]=locations[0];origin[j]=locations[0];vol[j]=volumes[0]
+  for k in range(1,locations.size()):
+   append_point(locations[k],volumes[k],energy,false,strip)
+   var last:int=p.size()-1
+   v[last]=speed;ever_molten[last]=was_melted
+   appended.append(last)
+  subdivided_count+=1
+ relocate(appended)
+
 func classify():
+ subdivide_mobile_stock()
  liquid.clear();solid.clear();old_velocity.clear();velocity.clear();weights.clear()
  moving_ids.clear()
  hot_cells=near_hot.size()
@@ -556,13 +606,13 @@ func density_field()->Array:
  if count>0:
   if initial_density.size()!=N:
    initial_density.resize(N);initial_density.fill(0.0)
-   for j in range(count):splat_field(initial_density,origin[j],vol[j]/CELL_VOL)
+   for j in range(count):splat_field(initial_density,stock_origins[j],stock_volumes[j]/CELL_VOL)
   f=initial_density.duplicate()
  for j in range(p.size()):
   var amount:float=vol[j]/CELL_VOL
   if j>=count:splat_field(f,p[j],amount)
-  elif p[j]!=origin[j]:
-   splat_field(f,origin[j],-amount);splat_field(f,p[j],amount)
+  elif stock_subdivided[j]!=0 or p[j]!=stock_origins[j]:
+   splat_field(f,stock_origins[j],-stock_volumes[j]/CELL_VOL);splat_field(f,p[j],amount)
   var live:float=phase(h[j])
   if live>0.0:splat_field(hot,p[j],amount*live)
  return [f,hot]
@@ -651,11 +701,12 @@ func pressure_step(dt:float,amps:float):
  for i in liquid:
   var u:Vector3=old_velocity[i]
   # Gravity and nominal phase-dependent mushy resistance.
-  var f:float=phase(h[bins[i][0]])
+  var cell_e:float=float(cell_heat[i])/maxf(float(density[i]),1e-12)
+  var f:float=phase(cell_e)
   var drag:float=1e4*(1.0-f)*(1.0-f)/(f*f*f+.001)/RHO
   var lap:=Vector3.ZERO
   var grad:=Vector3.ZERO
-  var t:float=temperature(h[bins[i][0]])
+  var t:float=temperature(cell_e)
   var exposed:bool=false
   for axis in range(6):
    var j:int=adjacent(i,axis)
@@ -693,7 +744,7 @@ func pressure_step(dt:float,amps:float):
     speed=u.dot(direction)
     if liquid.has(j):speed=.5*(u+Vector3(velocity[j])).dot(direction)
     else:
-     var gamma:float=maxf(.6,GAMMA+DGAMMA_DT*(temperature(h[bins[i][0]])-LIQUIDUS))
+     var gamma:float=maxf(.6,GAMMA+DGAMMA_DT*(float(cell_temp[i])-LIQUIDUS))
      external[key]=gamma*curvature+(arc*maxf(norm.y,0.0) if axis==2 else 0.0)
    face_velocity[key]=speed
  # Assemble the identical oriented-face Jacobi system once, then
@@ -901,6 +952,7 @@ func presentation():
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
  copy.max_velocity=max_velocity;copy.divergence=divergence;copy.mesh_dirty_cubes=mesh_dirty_cubes
+ copy.subdivided_count=subdivided_count
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
  copy.gpu_requested=gpu_requested;copy.gpu_steps=gpu_steps;copy.gpu_ms=gpu_ms;copy.gpu_error=gpu_error
  copy.thermal_batches=thermal_batches;copy.thermal_steps=thermal_steps;copy.thermal_sync_ms=thermal_sync_ms;copy.mechanics_ms=mechanics_ms
