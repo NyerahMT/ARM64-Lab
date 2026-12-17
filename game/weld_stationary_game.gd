@@ -1538,6 +1538,7 @@ func collect_particle(block:bool=false,discard:bool=false):
   particle_mesh.mesh=mesh
   particle_blend=0.0
   particle_material.set_shader_parameter("snapshot_mix",particle_blend)
+  particle_material.set_shader_parameter("interpolate_normals","using_vof" in particle_model and particle_model.column_path_active)
   particle_last_mesh_ms=float(result["mesh_ms"])
   particle_mesh_average_ms=lerpf(particle_mesh_average_ms,particle_last_mesh_ms,.2)
   rate_meshes+=1
