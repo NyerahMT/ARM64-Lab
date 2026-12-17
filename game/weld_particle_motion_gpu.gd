@@ -369,6 +369,31 @@ void main(){
    localmax=max(localmax,length(speed));
   }
   syncgrid();
+  // Conservative subcell particle regularization: only separate
+  // overlapping, substantially liquid packets still sharing their old
+  // cell. Each pair preserves its volume-weighted centroid exactly.
+  // No position is moved into a neighboring cell or solid stock.
+  for(int row=lane;row<liquid_n;row+=64){
+   int i=g[row].info.z;
+   if(phase(g[i].mass.z/max(g[i].mass.x,1e-12))<.5)continue;
+   for(int a=g[i].info.x;a>=0;a=pt[a].info.y){
+    if(cell(pt[a].pv.xyz)!=i||phase(pt[a].vh.w)<.5)continue;
+    int count=0;
+    for(int b=pt[a].info.y;b>=0&&count<12;b=pt[b].info.y,count++){
+     if(cell(pt[b].pv.xyz)!=i||phase(pt[b].vh.w)<.5)continue;
+     float ma=pt[a].pv.w,mb=pt[b].pv.w;
+     vec3 d=pt[a].pv.xyz-pt[b].pv.xyz;
+     float dist=length(d),spacing=.65*.5*(pow(ma,1./3.)+pow(mb,1./3.));
+     if(dist>=spacing)continue;
+     vec3 dir=dist>1e-7?d/dist:vec3(1,0,0);
+     vec3 shift=dir*min(.025*dx,.25*(spacing-dist));
+     vec3 qa=pt[a].pv.xyz+shift*(mb/(ma+mb));
+     vec3 qb=pt[b].pv.xyz-shift*(ma/(ma+mb));
+     if(cell(qa)==i&&cell(qb)==i){pt[a].pv.xyz=qa;pt[b].pv.xyz=qb;}
+    }
+   }
+  }
+  syncgrid();
   vmax[lane]=localmax;barrier();
   for(int stride=32;stride>0;stride/=2){if(lane<stride)vmax[lane]=max(vmax[lane],vmax[lane+stride]);barrier();}
   if(lane==0){speedmax=vmax[0];remaining=max(0.,remaining-dt);iterations++;}
