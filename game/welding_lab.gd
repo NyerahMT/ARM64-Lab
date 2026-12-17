@@ -250,16 +250,17 @@ func check_game_fluid():
   push_error("GAME FLUID DEVICE FAIL: heightmap fixture");get_tree().quit(1);return
  if not preload("res://weld_vof_surface.gd").validate():
   push_error("GAME FLUID DEVICE FAIL: VOF surface conservation");get_tree().quit(1);return
+ # Run the known failing production root gate first; no validation removed.
+ if not preload("res://weld_particle_cfd.gd").validate_electrode():
+  push_error("GAME FLUID DEVICE FAIL: electrode geometry");get_tree().quit(1);return
+ if not preload("res://weld_particle_cfd.gd").validate_root_run(true):
+  push_error("GAME FLUID DEVICE FAIL: production GPU root welding");get_tree().quit(1);return
  # New free-surface candidate must pass its own invariants before any
  # promotion. Keep the existing production routes under regression.
  if not preload("res://weld_vof_validation.gd").validate():
   push_error("GAME FLUID DEVICE FAIL: VOF reference invariants");get_tree().quit(1);return
  if not preload("res://weld_vof_qualification.gd").validate():
   push_error("GAME FLUID DEVICE FAIL: long-coupon VOF qualification");get_tree().quit(1);return
- if not preload("res://weld_particle_cfd.gd").validate_electrode():
-  push_error("GAME FLUID DEVICE FAIL: electrode geometry");get_tree().quit(1);return
- if not preload("res://weld_particle_cfd.gd").validate_root_run(true):
-  push_error("GAME FLUID DEVICE FAIL: production GPU root welding");get_tree().quit(1);return
  if not preload("res://weld_particle_cfd.gd").validate_root_run(true,false):
   push_error("GAME FLUID DEVICE FAIL: production GPU flat welding");get_tree().quit(1);return
  if not preload("res://weld_particle_cfd.gd").validate_root_run(true,false,true):
