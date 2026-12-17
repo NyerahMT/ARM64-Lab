@@ -75,6 +75,7 @@ var backing_historical_peak:float=20.0
 var peak_cell_fill:float=0.0
 var peak_cell_index:int=-1
 var cached_arc:Vector2=Vector2(INF,INF)
+var cached_electrode_y:float=-INF
 var cached_revision:int=-1
 var material_revision:int=0
 var stock_count:int=0
@@ -178,6 +179,13 @@ var arc_elapsed:float=0.0
 var physical_steps:int=0
 const JOINT_Z:float=NZ*DX*.5
 var arc_z:float=JOINT_Z
+# Fixed machine Y datum: the cold backing surface or plate face.
+var gap_command_mm:float=2.0
+var electrode_y_mm:float=8.75
+var arc_foot_y_mm:float=6.75
+var arc_gap_mm:float=2.0
+var arc_sigma_mm:float=1.4
+var arc_contact:bool=false
 var cross_center_mm:float=0.0
 var rod_x_mm:float=-.9
 var rod_height_mm:float=0.0
@@ -283,7 +291,10 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  stock_subdivided.resize(stock_count);stock_subdivided.fill(0);subdivided_count=0
  previous_mesh_density.clear();previous_mesh_hot.clear();mesh_vertices.clear()
  mesh_reference_volume=-1.0;mesh_volume_residual=0.0;mesh_volume_shift_mm=0.0
+ arc_z=JOINT_Z;arc_contact=false
+ electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm
  rebuild_bins()
+ update_electrode_geometry()
 
 func rebuild_bins():
  material_revision+=1
@@ -427,71 +438,93 @@ func stock_ray_mask(i:int)->int:
  if j>=stock_count or stock_subdivided[j]!=0 or p[j]!=stock_origins[j] or absf(vol[j]-stock_volumes[j])>1e-10:return -1
  return cold_ray_mask[i]
 
+# Provisional conical current/heat footprint. At the original nominal
+# 2 mm arc length the Gaussian sigma is 1.4 mm. Shorter/longer arcs
+# concentrate/spread the same incident power. Not a plasma-MHD solve.
+static func footprint_sigma(gap:float)->float:
+ return .2+.6*maxf(gap,.25)
+
+func update_electrode_geometry():
+ electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm
+ arc_foot_y_mm=height_at(arc_x,arc_z)
+ # In an unchanged groove, the exact axis ray can reach the backing
+ # even if neighboring beveled cells appear filled in a bilinear slice.
+ if groove:
+  var ix:int=floori(arc_x/DX)
+  var iz:int=floori(arc_z/DX)
+  if ix>=0 and ix<NX and iz>=0 and iz<NZ:
+   var unchanged:bool=true
+   for y in range(NY):
+    var i:int=idx(Vector3i(ix,y,iz))
+    if bins.has(i) and stock_ray_mask(i)<0:unchanged=false;break
+   if unchanged:
+    arc_foot_y_mm=plate_bottom-BACKING_THICKNESS if backing_enabled else 0.0
+    for sy in range(NY*4-1,-1,-1):
+     var h_y:float=(float(sy)+.5)*DX*.25
+     if in_stock(Vector3(arc_x,h_y,arc_z)):
+      arc_foot_y_mm=(float(sy)+1.0)*DX*.25;break
+ arc_gap_mm=electrode_y_mm-arc_foot_y_mm
+ arc_sigma_mm=footprint_sigma(arc_gap_mm)
+ arc_contact=arc_gap_mm<=.25
+
 func source_weights(power:float)->Dictionary:
  if power<=0.0:
   arc_exposed.clear()
   return {}
+ update_electrode_geometry()
  var current_arc:=Vector2(arc_x,arc_z)
- if cached_revision==material_revision and cached_arc==current_arc:
+ if cached_revision==material_revision and cached_arc==current_arc and cached_electrode_y==electrode_y_mm:
   arc_exposed=cached_interception.duplicate()
   return cached_exposure
  var exposure:Dictionary={}
  var weight_sum:float=0.0
  var incident_sum:float=0.0
  var interception:Dictionary={}
- var sigma:float=1.4
- var radius:float=8.0
- var xlo:int=maxi(0,floori((arc_x-radius)/DX))
- var xhi:int=mini(NX-1,ceili((arc_x+radius)/DX))
- var zlo:int=maxi(0,floori((arc_z-radius)/DX))
- var zhi:int=mini(NZ-1,ceili((arc_z+radius)/DX))
- for z in range(zlo,zhi+1):
-  for x in range(xlo,xhi+1):
-   var col:int=x+NX*z
-   var r2:float=Vector2((x+.5)*DX-arc_x,(z+.5)*DX-arc_z).length_squared()
-   if r2>=radius*radius:continue
-   var beam:float=exp(-r2/(2.0*sigma*sigma))
+ # Gaussian angular quadrature starts at the physical tungsten tip.
+ # Trace each ray down through the actual cold cut or dynamic metal.
+ # The incident sum includes rays escaping the coupon: no reallocation.
+ # Half-sigma ray spacing, +/- 3 sigma. A finite cathode footprint
+ # avoids a singular source at the electrode apex.
+ for rz in range(-6,7):
+  for rx in range(-6,7):
+   var direction:=Vector2(float(rx),float(rz))*.5
+   var beam:float=exp(-.5*direction.length_squared())
    incident_sum+=beam
-   if not surface.has(col):continue
-   var c:Vector3i=coord(int(surface[col]))
-   if groove:
-    # Maintain each sub-ray independently: a bevel edge cannot block
-    # radiation already intercepted on the very same side of the cut.
-    var rays:=Vector4.ONE
-    for y in range(c.y,-1,-1):
-     var i:int=x+NX*(y+NY*z)
-     if not bins.has(i):continue
-     var mask:int=stock_ray_mask(i)
-     var coverage:float=fraction(i)
-     var intercepted:float=0.0
-     for ray in range(4):
-      var occlusion:float=(1.0 if (mask&(1<<ray))!=0 else 0.0) if mask>=0 else coverage
-      intercepted+=rays[ray]*occlusion*.25
-      rays[ray]*=1.0-occlusion
-     if intercepted>1e-6:
-      var w:float=beam*intercepted
-      exposure[i]=w;weight_sum+=w;interception[i]=intercepted
-     if rays.length_squared()<1e-12:break
-    continue
+   if arc_contact:continue
    var transmission:float=1.0
-   for y in range(c.y,-1,-1):
-    var i:int=x+NX*(y+NY*z)
+   var prior:int=-1
+   var sy_start:int=mini(NY*2-1,floori(electrode_y_mm/(DX*.5)))
+   for sy in range(sy_start,-1,-1):
+    var y:float=(float(sy)+.5)*DX*.5
+    if y>=electrode_y_mm:continue
+    var lateral:Vector2=current_arc+direction*footprint_sigma(electrode_y_mm-y)
+    var q:=Vector3(lateral.x,y,lateral.y)
+    var c:Vector3i=cell(q)
+    if not inside(c):break
+    var i:int=idx(c)
     if not bins.has(i):continue
-    var coverage:float=fraction(i)
+    var mask:int=stock_ray_mask(i)
+    var coverage:float=0.0
+    if mask>=0:
+     coverage=1.0 if in_stock(q) else 0.0
+    else:
+     if i==prior:continue
+     coverage=fraction(i)
+    prior=i
     var intercepted:float=transmission*coverage
     if intercepted>1e-6:
      var w:float=beam*intercepted
-     exposure[i]=w;weight_sum+=w;interception[i]=intercepted
+     exposure[i]=float(exposure.get(i,0.0))+w
+     weight_sum+=w
+     interception[i]=maxf(float(interception.get(i,0.0)),intercepted)
     transmission*=1.0-coverage
     if transmission<1e-6:break
  cached_exposure=exposure;cached_interception=interception
- # Normalize to the entire incident beam, not surviving metal. Escaped
- # flux is never concentrated into the remaining exposed particles.
- cached_incident_sum=maxf(incident_sum,2.0*PI*sigma*sigma/(DX*DX))
+ cached_incident_sum=maxf(incident_sum,1e-12)
  cached_backing_share=0.0
  if groove and backing_enabled and weight_sum>1e-12:
   for i in exposure:cached_backing_share+=float(exposure[i])*float(dense_joint[i*2])/weight_sum
- cached_weight_sum=weight_sum;cached_revision=material_revision;cached_arc=current_arc
+ cached_weight_sum=weight_sum;cached_revision=material_revision;cached_arc=current_arc;cached_electrode_y=electrode_y_mm
  arc_exposed=interception.duplicate()
  return cached_exposure
 
@@ -1133,7 +1166,8 @@ func pressure_step(dt:float,amps:float):
   curvature=clampf(curvature/(2.0*DX*.001),-2.0/(DX*.001),2.0/(DX*.001))
   var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
   var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
-  var arc:float=1.25663706212e-6*amps*amps/(8.0*PI*PI*.0014*.0014)*exp(-r2/(2.0*1.4*1.4))
+  var sigma:float=footprint_sigma(electrode_y_mm-q.y-DX*.5)
+  var arc:float=1.25663706212e-6*amps*amps/(8.0*PI*PI*pow(sigma*.001,2.0))*exp(-r2/(2.0*sigma*sigma)) if electrode_y_mm>q.y+DX*.5 and not arc_contact else 0.0
   for axis in range(6):
    var j:int=adjacent(i,axis)
    var direction:Vector3=Vector3(DIRS[axis])
@@ -1363,7 +1397,7 @@ func gpu_motion_step(dt:float,amps:float,travel:float,full_region:bool=false)->i
   fixed32[k]=maxf(0.0,remaining) if remaining>1e-9 else 0.0
   fixed32[k+1]=maxf(0.0,dense_energy[i]-float(moving_energy[k])) if remaining>1e-9 else 0.0
  motion_pack_ms+=float(Time.get_ticks_usec()-pack_start)*.001
- var output:Dictionary=motion_gpu.solve(data,fixed32,dims,lo,ids.size(),dt,DX,max_velocity,amps,arc_x,arc_z,travel,CELL_VOL,CAP,HS,HL,contact_angle)
+ var output:Dictionary=motion_gpu.solve(data,fixed32,dims,lo,ids.size(),dt,DX,max_velocity,amps,arc_x,arc_z,travel,CELL_VOL,CAP,HS,HL,contact_angle,electrode_y_mm,arc_contact)
  if output.is_empty():
   motion_error=motion_gpu.error
   motion_last_failure=motion_error
@@ -1429,6 +1463,7 @@ static func weave_position(seconds:float,width:float,speed:float,left:float,righ
  return width*.5-width*(t-right)/traverse
 
 func configure_operator(c:Dictionary):
+ gap_command_mm=clampf(float(c.get("gap_mm",2.0)),.25,8.0)
  cross_center_mm=float(c.get("cross",0.0))
  rod_x_mm=float(c.get("rod_x",-.9));rod_height_mm=float(c.get("rod_y",0.0))
  pulse_enabled=bool(c.get("pulse",false));pulse_background=float(c.get("background",70.0))
@@ -1479,6 +1514,9 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   # accounted for on the same interval as the subsequent transport.
   var old_x:float=arc_x
   if traveling:arc_x=minf((NX-3)*DX,old_x+travel_mm_s*interval*.5)
+  update_electrode_geometry()
+  if heating and arc_contact:
+   heating=false;traveling=false;amps=0.0;actual_amps=0.0;volts=0.0;rod_ipm=0.0;pulse_pending=false
   var ok:bool=gpu_heat_step(heat_dt,.60*actual_amps*volts,count)
   if not ok:
    for k in range(count):heat_step(heat_dt,.60*actual_amps*volts)
@@ -1566,6 +1604,9 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
    if until>1e-8:sub=minf(sub,until)
   if heating and oscillation_enabled:
    arc_z=clampf(JOINT_Z+cross_center_mm+weave_position(weave_time+sub*.5,oscillation_width_mm,oscillation_speed_mm_s,left_dwell,right_dwell),2.0*DX,(NZ-2)*DX)
+  update_electrode_geometry()
+  if heating and arc_contact:
+   heating=false;traveling=false;amps=0.0;actual_amps=0.0;volts=0.0;rod_ipm=0.0;pulse=false
   # With cold geometry and a stationary source, multiple GPU thermal
   # substeps are exactly separable. A batch crossing melting is discarded
   # and replayed one coupled step at a time.
@@ -1599,6 +1640,7 @@ func presentation():
  copy.groove=groove;copy.backing_enabled=backing_enabled
  copy.arc_x=arc_x;copy.arc_z=arc_z;copy.plate_top=plate_top;copy.plate_bottom=plate_bottom
  copy.actual_amps=actual_amps;copy.rod_x_mm=rod_x_mm;copy.rod_height_mm=rod_height_mm
+ copy.gap_command_mm=gap_command_mm;copy.electrode_y_mm=electrode_y_mm;copy.arc_foot_y_mm=arc_foot_y_mm;copy.arc_gap_mm=arc_gap_mm;copy.arc_sigma_mm=arc_sigma_mm;copy.arc_contact=arc_contact
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy;copy.failure_reason=failure_reason
  copy.max_velocity=max_velocity;copy.divergence=divergence;copy.mesh_dirty_cubes=mesh_dirty_cubes
@@ -1744,7 +1786,7 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
  var travel_ipm:float=7.1 if use_groove else (5.1 if user_settings else 4.0)
  var current:float=test_current if test_current>0.0 else (70.0 if user_settings else 120.0)
  var feed:float=15.0 if user_settings else 30.0
- print(label+" SETTINGS | A ",current," | V 10 | travel IPM ",travel_ipm," | filler IPM ",feed)
+ print(label+" SETTINGS | A ",current," | V 10 | travel IPM ",travel_ipm," | filler IPM ",feed," | electrode Y mm ",model.electrode_y_mm," | measured gap mm ",model.arc_gap_mm)
  var endpoint_time:float=-1.0
  var preheat_logged:bool=false
  for frame in range(frames):
@@ -1796,6 +1838,7 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
    var root_height:float=model.height_at((float(x)+.5)*DX,JOINT_Z)
    if root_height<=model.plate_bottom+.25*DX:open_root+=1
   print("ROOT GAP TRACE | low centerline samples ",open_root," / ",root_samples," | final backing peak C ",backing_peak," | historical backing peak C ",model.backing_historical_peak," | direct backing J ",model.backing_direct_j," | backing molten particles ",fused_backing)
+ print(label+" ARC TRACE | electrode Y mm ",model.electrode_y_mm," | foot Y mm ",model.arc_foot_y_mm," | gap mm ",model.arc_gap_mm," | sigma mm ",model.arc_sigma_mm," | contact ",model.arc_contact)
  print(label+" THERMAL TRACE | peak C ",max_peak," | peak cell fill ",peak_fill," | peak cell ",peak_at," | absorbed J ",model.supplied_j," | lost J ",model.lost_j)
  print(label+" WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | base fused ",fused_base," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error," | refined stock ",model.subdivided_count," | thermal batches ",model.thermal_batches)
  if not model.healthy or (use_groove and fused_backing<=0) or (not use_groove and (backing_points!=0 or fused_base<=0)) or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:
@@ -1927,7 +1970,23 @@ static func validate_viscosity()->bool:
  print("VISCOUS FACE PASS | nominal viscosity Pa s ",cold," / ",middle," / ",hot," | equal opposite shared face traction")
  return true
 
+static func validate_electrode()->bool:
+ var s:=new()
+ s.reset(true,true)
+ if absf(s.electrode_y_mm-s.plate_bottom-2.0)>.0001 or absf(s.arc_gap_mm-2.0)>.0001:return false
+ var a:Dictionary=s.source_weights(720.0).duplicate()
+ if a.is_empty():return false
+ var original:float=s.arc_sigma_mm
+ s.configure_operator({"gap_mm":3.0})
+ var b:Dictionary=s.source_weights(720.0)
+ if b.is_empty() or b==a or s.arc_sigma_mm<=original or absf(s.electrode_y_mm-s.plate_bottom-3.0)>.0001:return false
+ s.reset(false,false)
+ if absf(s.electrode_y_mm-s.plate_top-3.0)>.0001:return false
+ print("ELECTRODE GEOMETRY PASS | backing and plate datum, gap-dependent physical interception")
+ return true
+
 static func validate_cpu()->bool:
+ if not validate_electrode():return false
  if not validate_viscosity():return false
  if not validate_particle_remap():return false
  if not validate_projected_transport():return false
