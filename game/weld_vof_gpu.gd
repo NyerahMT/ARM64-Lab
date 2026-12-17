@@ -203,12 +203,23 @@ void heat_cell(int i,float dt,float dx,float ax){
     // Provisional dry thermal contact conductance 3000 W/m2/K;
     // resistance disappears as the two sides melt together.
     float resistance=mismatch*(1.-clamp(bonded,0.,1.))/max(.003*contact_area,1e-12);
-    float conduct=min(1./(1./max(bulk,1e-12)+resistance),.12*min(f,fj)*cv*cap/dt);
+    // Homogeneous stock uses the original harmonic face conductance.
+    // Apply contact resistance only across a material-provenance boundary.
+    float effective= mismatch>1e-7 ? bulk/(1.+bulk*resistance) : bulk;
+    float conduct=min(effective,.12*min(f,fj)*cv*cap/dt);
     delta+=conduct*(temp(j)-t)*dt/cv;
    }
    if(p.options.z<.5){
     float tk=t+273.15;
-    loss=min(max(0.,u.y+delta),max(0.,(.35*5.670374419e-8*(pow(tk,4.)-pow(293.15,4.))+15.*(t-20.))*dx*dx*1e-6*area*dt/cv));
+    // Compute SI radiation/convection directly in W/mm2, then integrate
+    // the exposed face area and timestep exactly once. Factor the fourth
+    // power difference to avoid driver-dependent pow evaluation.
+    float ambient=293.15;
+    float radiation=.35*5.670374419e-14*(tk-ambient)*(tk+ambient)*(tk*tk+ambient*ambient);
+    float convection=15.e-6*(t-20.);
+    float exposed_mm2=dx*dx*area;
+    float surface_j=max(0.,radiation+convection)*exposed_mm2*dt;
+    loss=min(max(0.,u.y+delta),surface_j/cv);
     delta-=loss;
    }
    if(p.options.y>.5){
