@@ -168,7 +168,9 @@ void main(){
   sync_field();
   if(lane==0)mobile_count=0;
   barrier();
-  for(int i=lane;i<n;i+=64){c[i].state=c[i].next;if(fluid(i))atomicAdd(mobile_count,1);}
+  for(int i=lane;i<n;i+=64)c[i].state=c[i].next;
+  sync_field();
+  for(int i=lane;i<n;i+=64)if(fluid(i)){int row=atomicAdd(mobile_count,1);c[row].work.w=float(i);}
   sync_field();
   if(mobile_count==0){
    for(int i=lane;i<n;i+=64){c[i].face=vec4(0.);c[i].flux=vec4(0.);}
@@ -177,8 +179,11 @@ void main(){
   // A separate phase field controls porous resistance; occupied metal
   // remains metal when it freezes. Only the liquid fraction can leave.
   for(int i=lane;i<n;i+=64){
+   bool near=fill(i)>1e-6;
+   for(int a=0;a<6;a++)near=near||fill(nb(i,a))>1e-6;
+   if(!near){c[i].normal=vec4(0.);continue;}
    vec3 g=gradient(i);vec3 nrm=length(g)>1e-8?-normalize(g):vec3(0);
-   float f=fill(i);float offset=f>1e-6&&f<1.-1e-6?plane_offset(nrm,f):0.;
+   float f=fill(i);float offset=fluid(i)&&f<1.-1e-6?plane_offset(nrm,f):0.;
    c[i].normal=vec4(nrm,offset);
   }
   sync_field();
@@ -218,7 +223,8 @@ void main(){
   // pressure jump and projection use the identical face coefficient.
   float alpha=dt*1e6/(rho*dx);
   float scale=0.;
-  for(int i=lane;i<n;i+=64)if(fluid(i)){
+  for(int row=lane;row<mobile_count;row+=64){
+   int i=int(c[row].work.w);
    float div=0.,diag=0.,boundary=0.;
    for(int a=0;a<6;a++){
     int j=nb(i,a);float mob=face_mob(i,j);diag+=mob;div+=F(i,a);
@@ -232,7 +238,8 @@ void main(){
   if(lane==0){rhs_scale=max(residual[0],1.);converged=0;}barrier();
   for(int sweep=0;sweep<96;sweep++){
    for(int parity=0;parity<2;parity++){
-    for(int i=lane;i<n;i+=64)if(fluid(i)){
+    for(int row=lane;row<mobile_count;row+=64){
+     int i=int(c[row].work.w);
      ivec3 q=xyz(i);if(((q.x+q.y+q.z)&1)!=parity)continue;
      float sum=c[i].pressure.y;
      for(int a=0;a<6;a++){int j=nb(i,a);if(fluid(j))sum+=face_mob(i,j)*c[j].pressure.x;}
@@ -241,7 +248,8 @@ void main(){
    }
    if((sweep&7)==7){
     float err=0.;
-    for(int i=lane;i<n;i+=64)if(fluid(i)&&c[i].pressure.z>0.){
+    for(int row=lane;row<mobile_count;row+=64){
+     int i=int(c[row].work.w);if(c[i].pressure.z<=0.)continue;
      float sum=c[i].pressure.y;
      for(int a=0;a<6;a++){int j=nb(i,a);if(fluid(j))sum+=face_mob(i,j)*c[j].pressure.x;}
      err=max(err,abs(sum-c[i].pressure.x/c[i].pressure.z)/rhs_scale);
