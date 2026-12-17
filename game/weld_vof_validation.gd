@@ -96,6 +96,31 @@ static func plate(dims:Vector3i)->PackedFloat32Array:
    for x in range(1,dims.x-1):data[(x+dims.x*(y+dims.y*z))*4]=1.0
  return data
 
+# Independent boundary-energy fixture: a uniform solid coupon has no
+# conductive exchange, no arc and no flow. For one thermal interval
+# its ledger must equal the analytical exposed-area heat loss.
+static func cooling_boundary()->bool:
+ var dims:=Vector3i(14,10,12)
+ var initial:PackedFloat32Array=plate(dims)
+ var temperature:float=1000.0
+ for i in range(dims.x*dims.y*dims.z):
+  initial[i*4+1]=initial[i*4]*(temperature-20.0)*.00506666667
+ var before:Dictionary=initial_measure(initial,dims)
+ var solver:=VOF.new()
+ if not solver.initialize(dims,initial):print("VOF COOLING DEVICE FAIL | ",solver.error);return false
+ if not solver.step(DT,DX,0.0,8,0.0,0.0,0.0,0.0,0.0,0.0,0.0,-1.0,false,false):
+  solver.close();return false
+ var after:Dictionary=measure(solver.read(),dims)
+ solver.close()
+ if not after.get("valid",false):return false
+ var area:float=2.0*(12.0*3.0+12.0*10.0+3.0*10.0)*DX*DX
+ var kelvin:float=temperature+273.15
+ var expected:float=(.35*5.670374419e-14*(pow(kelvin,4.0)-pow(293.15,4.0))+15.e-6*(temperature-20.0))*area*DT*8.0
+ var actual:float=float(after["loss"])
+ var ok:bool=absf(actual-expected)<maxf(expected*.01,.00001) and conserved(before,after)
+ print("VOF COOLING BOUNDARY ", "PASS" if ok else "FAIL"," | expected J ",expected," | actual J ",actual)
+ return ok
+
 static func weld()->bool:
  var dims:=Vector3i(14,10,12)
  var initial:PackedFloat32Array=plate(dims)
@@ -138,6 +163,7 @@ static func weld()->bool:
 static func validate()->bool:
  if not droplet(1.0):return false
  if not droplet(1.15):return false
+ if not cooling_boundary():return false
  if not weld():return false
  print("VOF REFERENCE INVARIANTS PASS | diagnostic physics traces above; production backend not promoted")
  return true
