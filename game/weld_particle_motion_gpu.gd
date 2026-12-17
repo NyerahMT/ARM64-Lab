@@ -20,6 +20,8 @@ layout(push_constant,std430) uniform Params {
 } p;
 const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
 const float rho=7000.0, mu=.0067, dg=-.00049, gamma0=1.5;
+// Effective mushy permeability closure, provisional at the resolved scale.
+const float mushy_constant=5e6;
 shared float vmax[64];
 shared float remaining;
 shared float stepdt;
@@ -77,6 +79,13 @@ vec3 contact_normal(int i,vec3 n){
 float trilinear(vec3 q,ivec3 c){
  vec3 r=abs(q/p.timing.x-.5-vec3(c+p.offset.xyz));
  vec3 w=max(vec3(0),vec3(1)-r);return w.x*w.y*w.z;
+}
+float mobility(int i,int j){
+ float mi=g[i].normal.w;
+ if(wall(j))return 0.;
+ if(!liquid(j))return mi;
+ float mj=g[j].normal.w;
+ return 2.*mi*mj/max(mi+mj,1e-12);
 }
 float face(int i,int a){return a<4?g[i].a[a]:g[i].b[a-4];}
 float ext(int i,int a){return a<4?g[i].pa[a]:g[i].pb[a-4];}
@@ -167,15 +176,18 @@ void main(){
    bool exposed=false;ivec3 c=coord(i);
    for(int a=0;a<6;a++){
     int j=idx(c+dirs[a]);
-    if(liquid(j))lap+=g[j].oldv.xyz-u;else if(!wall(j))exposed=true;
+    if(liquid(j))lap+=g[j].oldv.xyz-u;
+    else if(wall(j))lap-=2.*u;
+    else exposed=true;
     float tj=j>=0&&g[j].mass.x>0.?g[j].mass.w:t;
     grad+=vec3(dirs[a])*(tj-t)/(2.*dx);
    }
    vec3 normal=g[i].normal.xyz;
    vec3 shear=exposed?(grad-normal*dot(grad,normal))*(dg*1000.):vec3(0);
-   float drag=1e4*(1.-f)*(1.-f)/(f*f*f+.001)/rho;
+   float drag=mushy_constant*(1.-f)*(1.-f)/(f*f*f+.001)/rho;
+   g[i].normal.w=1./(1.+drag*dt);
    vec3 accel=vec3(0,-9806.65,0)+lap*(mu/rho*1e6/(dx*dx))+shear*(1e6/(rho*dx));
-   g[i].vel=vec4((u+accel*dt)/(1.+drag*dt),0);
+   g[i].vel=vec4((u+accel*dt)*g[i].normal.w,0);
   }
   syncgrid();
   float alpha=dt*1e6/(rho*dx);
@@ -192,9 +204,9 @@ void main(){
    for(int a=0;a<6;a++){
     int j=idx(c+dirs[a]);float speed=0.,boundary_pressure=0.;
     if(!wall(j)){
-     count+=1.;speed=dot(u,vec3(dirs[a]));
+     float mob=mobility(i,j);count+=mob;speed=dot(u,vec3(dirs[a]));
      if(liquid(j))speed=.5*dot(u+g[j].vel.xyz,vec3(dirs[a]));
-     else {boundary_pressure=max(.6,gamma0+dg*(g[i].mass.w-1450.))*curvature+(a==2?arcpressure*max(norm.y,0.):0.);boundary+=boundary_pressure;}
+     else {boundary_pressure=max(.6,gamma0+dg*(g[i].mass.w-1450.))*curvature+(a==2?arcpressure*max(norm.y,0.):0.);boundary+=mob*boundary_pressure;}
     }
     div+=speed;
     if(a<4){g[i].a[a]=speed;g[i].pa[a]=boundary_pressure;}
@@ -210,7 +222,7 @@ void main(){
    for(int row=lane;row<liquid_n;row+=64){
     int i=g[row].info.z;
     float sum=g[i].eq.x;ivec3 c=coord(i);
-    for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(liquid(j))sum+=g[j].eq[src];}
+    for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(liquid(j))sum+=mobility(i,j)*g[j].eq[src];}
     g[i].eq[dst]=sum*g[i].eq.y;
    }
    syncgrid();
@@ -221,7 +233,7 @@ void main(){
    for(int a=0;a<6;a++){
     int j=idx(c+dirs[a]);if(wall(j))continue;
     float pj=liquid(j)?g[j].eq.z:ext(i,a);
-    float speed=face(i,a)-alpha*(pj-g[i].eq.z);
+    float speed=face(i,a)-alpha*mobility(i,j)*(pj-g[i].eq.z);
     u+=vec3(dirs[a])*speed*.5;
    }
    g[i].vel.xyz=u;
@@ -244,6 +256,9 @@ void main(){
    float blend=.75;
    ivec3 hc=coord(here);
    for(int a=0;a<6;a++)if(!wall(idx(hc+dirs[a]))&&!liquid(idx(hc+dirs[a])))blend=.25;
+   // As material solidifies, suppress the FLIP residual, not the projected
+   // velocity. The pressure solve already includes implicit porous drag.
+   blend*=g[here].normal.w;
    vec3 speed=mix(pic,pt[j].vh.xyz+pic-old,blend);
    vec3 next=q+speed*dt;
    for(int a=0;a<3;a++){
