@@ -149,6 +149,7 @@ var max_velocity:float=0.0
 var cost_ms:float=0.0
 var ticks:int=0
 var healthy:bool=true
+var failure_reason:String=""
 var groove:bool=true
 var backing_enabled:bool=true
 const BACKING_WIDTH:float=6.0
@@ -218,7 +219,7 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  p.clear();origin.clear();v.clear();vol.clear();h.clear();filler.clear();ever_molten.clear();backing.clear()
  initial_volume=0.0;added_volume=0.0;supplied_j=0.0;lost_j=0.0;rod_pending=0.0;uncaptured_volume=0.0
  energy_error=0.0;mass_error=0.0;peak_temp=AMBIENT;liquid_count=0;divergence=0.0
- max_velocity=0.0;ticks=0;healthy=true;arc_x=4.5;cost_ms=0.0;dropped_time=0.0;arc_elapsed=0.0;physical_steps=0
+ max_velocity=0.0;ticks=0;healthy=true;failure_reason="";arc_x=4.5;cost_ms=0.0;dropped_time=0.0;arc_elapsed=0.0;physical_steps=0
  # Integrate partial bevel cells by quadrature, never fill the cut with
  # cold stock. Boundary packets carry fractional physical volume.
  for z in range(1,NZ-1):
@@ -1317,7 +1318,12 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   # Heat diffusion uses its own <=6 ms stable explicit substeps.
   interval=minf(interval,MAX_THERMAL_DISPLACEMENT_CELLS*DX/maxf(max_velocity,1.0))
   if heating and not traveling:interval=minf(interval,preheat_seconds-arc_elapsed)
-  if traveling and travel_mm_s>0.0:interval=minf(interval,.25*DX/travel_mm_s)
+  if traveling and travel_mm_s>0.0:
+   var remaining_travel:float=maxf(0.0,(NX-3)*DX-arc_x)
+   if remaining_travel<1e-7:
+    # Stop heat and feed at the programmed endpoint, even inside a job.
+    heating=false;traveling=false;amps=0.0;volts=0.0;rod_ipm=0.0;pulse_pending=false
+   else:interval=minf(interval,minf(.25*DX,remaining_travel)/travel_mm_s)
   if interval<=1e-8:break
   var count:int=maxi(1,ceili(interval/THERMAL_DT_MAX))
   var heat_dt:float=interval/count
@@ -1368,10 +1374,17 @@ func check_conservation(start:int):
  var total:float=0.0;var energy:float=0.0
  for j in range(p.size()):
   total+=vol[j];energy+=vol[j]*h[j]
-  if not p[j].is_finite() or not v[j].is_finite():healthy=false
+  if not p[j].is_finite() or not v[j].is_finite() or not is_finite(h[j]):
+   healthy=false;failure_reason="Nonfinite particle %d"%j
  mass_error=absf(total-initial_volume-added_volume)
  energy_error=absf(energy-(supplied_j-lost_j))
- if mass_error>1e-5 or energy_error>.02:healthy=false
+ if not is_finite(mass_error) or mass_error>1e-5:
+  healthy=false;failure_reason="Material volume error %.9f mm3"%mass_error
+ if not is_finite(energy_error) or energy_error>.02:
+  healthy=false;failure_reason="Enthalpy error %.9f J"%energy_error
+ if not healthy:
+  if failure_reason.is_empty():failure_reason="Numerical state rejected"
+  print("WELD STATE FAIL | ",failure_reason," | mass mm3 ",mass_error," | heat J ",energy_error," | arc x ",arc_x," | GPU heat ",gpu_error," | GPU motion ",motion_last_failure)
  cost_ms=(Time.get_ticks_usec()-start)*.001
 
 func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool,travel_mm_s:float=0.0,preheat_seconds:float=0.0):
@@ -1423,7 +1436,7 @@ func presentation():
  copy.groove=groove;copy.backing_enabled=backing_enabled
  copy.arc_x=arc_x;copy.arc_z=arc_z;copy.plate_top=plate_top;copy.plate_bottom=plate_bottom
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
- copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
+ copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy;copy.failure_reason=failure_reason
  copy.max_velocity=max_velocity;copy.divergence=divergence;copy.mesh_dirty_cubes=mesh_dirty_cubes
  copy.subdivided_count=subdivided_count;copy.mesh_support_volume_error=mesh_support_volume_error
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
@@ -1532,10 +1545,10 @@ func plate_geometry_metrics(x_start:float,x_end:float)->Dictionary:
   signed_volume=absf(signed_volume)/pow(.08/1.5,3.0)
  return {"samples":samples,"deep_void_voxels":deep_voids,"empty_columns":gaps,"max_depression_mm":max_drop,"max_reinforcement_mm":max_rise,"max_adjacent_step_mm":max_step,"mesh_volume_mm3":signed_volume,"material_volume_mm3":initial_volume+added_volume,"cold_mesh_volume_mm3":mesh_reference_volume,"mesh_delta_volume_error_mm3":mesh_volume_residual,"max_mesh_shift_mm":mesh_volume_shift_mm}
 
-static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
+static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_settings:bool=false)->bool:
  var model:=new()
  model.reset(use_groove,use_groove)
- var label:String="ROOT" if use_groove else "PLATE"
+ var label:String="ROOT" if use_groove else ("PLATE LOW INPUT" if user_settings else "PLATE")
  var initial_height:float=model.height_at(model.arc_x,model.arc_z)
  if not use_groove and absf(initial_height-model.plate_top)>.001:return false
  if use_gpu and not model.enable_gpu():
@@ -1557,12 +1570,18 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
  # Long, slower flat run exercises accumulated heat and the complete
  # bead track rather than only the first few millimeters.
  var frames:int=(720 if not use_groove else 180) if use_gpu else 84
- var travel_ipm:float=7.1 if use_groove else 4.0
+ var travel_ipm:float=7.1 if use_groove else (5.1 if user_settings else 4.0)
+ var current:float=70.0 if user_settings else 120.0
+ var feed:float=15.0 if user_settings else 30.0
+ print(label+" SETTINGS | A ",current," | V 10 | travel IPM ",travel_ipm," | filler IPM ",feed)
+ var endpoint_time:float=-1.0
  for frame in range(frames):
   var before_drop:float=model.dropped_time
   var was_hot:bool=model.arc_elapsed>=preheat
   var tick_start:int=Time.get_ticks_usec()
-  model.advance(1.0/60.0,120.0,10.0,30.0,.889,false,travel_ipm*25.4/60.0,preheat)
+  var at_end:bool=model.arc_x>=(NX-3)*DX-1e-7
+  if at_end and endpoint_time<0.0:endpoint_time=requested
+  model.advance(1.0/60.0,0.0 if at_end else current,10.0,0.0 if at_end else feed,.889,false,travel_ipm*25.4/60.0,preheat)
   if use_gpu and was_hot:
    heat_pack+=model.thermal_pack_ms;heat_apply+=model.thermal_apply_ms;heat_gpu+=model.thermal_sync_ms
    motion_pack+=model.motion_pack_ms;motion_apply+=model.motion_apply_ms;motion_total+=model.mechanics_ms
@@ -1605,9 +1624,9 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
   print(label+" GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
   if not use_groove:
    var metrics:Dictionary=model.plate_geometry_metrics(original_x,model.arc_x)
-   print("PLATE GEOMETRY TRACE | ",metrics)
+   print(label+" GEOMETRY TRACE | ",metrics," | endpoint time ",endpoint_time)
    var quality:bool=int(metrics["deep_void_voxels"])==0 and int(metrics["empty_columns"])==0 and float(metrics["max_adjacent_step_mm"])<=DX
-   print("PLATE GEOMETRY ", "PASS" if quality else "FAIL", " | provisional coherence criterion; no manufactured filling or forced bead profile")
+   print(label+" GEOMETRY ", "PASS" if quality else "FAIL", " | provisional coherence criterion; no manufactured filling or forced bead profile")
   model.close_gpu()
  print(label+" WELD PASS | cold-start preheat, base fusion, actual travel and deposited filler")
  return true
