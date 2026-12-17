@@ -4,6 +4,7 @@ extends RefCounted
 # physical evolution law. Reject disconnected or unsupported topology
 # and let the full three-dimensional interface renderer handle it.
 var history:Dictionary={}
+var normal_history:Dictionary={}
 var last_volume:float=0.0
 var last_error:float=0.0
 
@@ -60,7 +61,7 @@ static func axis_points(n:int,dx:float)->PackedFloat32Array:
  return a
 
 func build(data:Dictionary,nx:int,nz:int,dx:float,plate_top:float,bottom:float)->Array:
- if not data["valid"]:history.clear();return []
+ if not data["valid"]:history.clear();normal_history.clear();return []
  var heights:PackedFloat32Array=data["height"]
  var live:PackedFloat32Array=data["live"]
  var xs:PackedFloat32Array=axis_points(nx,dx)
@@ -113,12 +114,16 @@ func build(data:Dictionary,nx:int,nz:int,dx:float,plate_top:float,bottom:float)-
   var v:Vector3=verts[id]
   verts.append(Vector3(v.x,bottom_y,v.z));normals.append(Vector3.DOWN);colors.append(Color(.43,.45,.47,0.0))
  indices.append_array(PackedInt32Array([k,k+2,k+1,k+1,k+2,k+3]))
- var next:Dictionary={}
+ var next:Dictionary={};var next_normals:Dictionary={}
  for i in range(verts.size()):
   var current:=Vector4(verts[i].x,verts[i].y,verts[i].z,colors[i].a)
   var prior:Vector4=history.get(i,current)
   uv.append(Vector2(prior.x,prior.y));uv2.append(Vector2(prior.z,prior.w));next[i]=current
- history=next
+  var prior_normal:Vector3=normal_history.get(i,normals[i])
+  var encoded:Vector3=prior_normal*.5+Vector3.ONE*.5
+  colors[i]=Color(encoded.x,encoded.y,encoded.z,colors[i].a)
+  next_normals[i]=normals[i]
+ history=next;normal_history=next_normals
  last_volume=integrated;last_error=absf(integrated-float(data["volume"]))
  var arrays:Array=[];arrays.resize(Mesh.ARRAY_MAX)
  arrays[Mesh.ARRAY_VERTEX]=verts;arrays[Mesh.ARRAY_NORMAL]=normals;arrays[Mesh.ARRAY_COLOR]=colors
