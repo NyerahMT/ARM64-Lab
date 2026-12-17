@@ -244,11 +244,23 @@ void main(){
   int i=int(gl_GlobalInvocationID.x);
   if(i>=p.dims.w)return;
   if(p.schedule.x==0)heat_cell(i,p.step.x,p.step.y,p.heat.z+.5*p.process.y*p.step.x);
-  else if(p.schedule.x==1){c[i].state=c[i].next;joint[i].y=max(joint[i].y,joint[i].x*phase(i));}
+  else if(p.schedule.x==1){
+   c[i].state=c[i].next;joint[i].y=max(joint[i].y,joint[i].x*phase(i));
+   if(fluid(i)){
+    ivec3 q=xyz(i);int n=p.dims.w;
+    for(int k=0;k<3;k++){atomicMin(active_ids[3*n+2+2*k],q[k]);atomicMax(active_ids[3*n+3+2*k],q[k]);}
+   }
+  }
   else if(p.schedule.x==3){
    float f=fill(i);
    if(f>1e-7&&f<1.-1e-6){vec3 g=gradient(i);vec3 nrm=length(g)>1e-8?-normalize(g):vec3(0.);c[i].normal=vec4(nrm,plane_offset(nrm,f));}
    else c[i].normal=vec4(0.);
+  }else if(p.schedule.x==4&&i==0){
+   for(int k=0;k<3;k++){active_ids[3*p.dims.w+2+2*k]=p.dims[k];active_ids[3*p.dims.w+3+2*k]=-1;}
+  }else if(p.schedule.x==5){
+   active_ids[2*p.dims.w+i]=0;
+   bool near=fluid(i);for(int a=0;a<6;a++)near=near||fluid(nb(i,a));
+   if(!near){c[i].face=vec4(0.);c[i].flux=vec4(0.);}
   }
   return;
  }
@@ -256,20 +268,29 @@ void main(){
  float dt=p.step.x,dx=p.step.y,cv=dx*dx*dx;
  for(int iteration=0;iteration<int(p.step.w);iteration++){
   float ax=p.heat.z+p.process.y*(float(iteration)+.5)*dt;
-  // Build the liquid list and a deduplicated one-ring stencil. Only
-  // this membership pass scans the whole coupon per mechanical step.
+  // Thermal commit computes the actual molten bounding box in
+  // parallel. During a heat/mechanics split, material can move at
+  // most one face per geometric substep. Expand the box accordingly.
+  // This is an active computational stencil, not a moving workpiece.
+  int previous_count=iteration==0?0:active_count;
+  for(int row=lane;row<previous_count;row+=64){
+   int i=active_ids[n+row];active_ids[2*n+i]=0;
+   active_ids[3*n+8+row]=i;
+  }
+  sync_field();
   if(lane==0){mobile_count=0;active_count=0;}
   barrier();
-  for(int i=lane;i<n;i+=64){
-   active_ids[2*n+i]=0;
+  ivec3 low=ivec3(active_ids[3*n+2],active_ids[3*n+4],active_ids[3*n+6]);
+  ivec3 high=ivec3(active_ids[3*n+3],active_ids[3*n+5],active_ids[3*n+7]);
+  if(any(greaterThan(low,high)))break;
+  low=max(ivec3(0),low-ivec3(iteration+1));
+  high=min(p.dims.xyz-1,high+ivec3(iteration+1));
+  ivec3 width=high-low+1;int region=width.x*width.y*width.z;
+  for(int k=lane;k<region;k+=64){
+   int i=at(low+ivec3(k%width.x,(k/width.x)%width.y,k/(width.x*width.y)));
    if(fluid(i)){int row=atomicAdd(mobile_count,1);active_ids[row]=i;}
   }
   sync_field();
-  if(mobile_count==0){
-   // Clear stale momentum once after a previously molten domain.
-   for(int i=lane;i<n;i+=64){c[i].face=vec4(0.);c[i].flux=vec4(0.);}
-   sync_field();break;
-  }
   for(int row=lane;row<mobile_count;row+=64){
    int i=active_ids[row];mark_active(i,n);
    for(int d=0;d<6;d++){int j=nb(i,d);if(j>=0)mark_active(j,n);}
@@ -277,10 +298,12 @@ void main(){
   sync_field();
   for(int row=lane;row<mobile_count;row+=64)active_ids[2*n+active_ids[row]]=2;
   sync_field();
-  // Never sample a previous step's velocity or flux outside the active
-  // stencil. Geometry normals for liquid and all face neighbors follow.
-  for(int i=lane;i<n;i+=64)if(active_ids[2*n+i]==0){c[i].face=vec4(0.);c[i].flux=vec4(0.);}
+  for(int row=lane;row<previous_count;row+=64){
+   int i=active_ids[3*n+8+row];
+   if(active_ids[2*n+i]==0){c[i].face=vec4(0.);c[i].flux=vec4(0.);}
+  }
   sync_field();
+  if(mobile_count==0)break;
   // A separate phase field controls porous resistance; occupied metal
   // remains metal when it freezes. Only the liquid fraction can leave.
   for(int row=lane;row<active_count;row+=64){
@@ -538,7 +561,7 @@ func initialize(size:Vector3i,initial:PackedFloat32Array,backing_initial:PackedF
  buffer=rd.storage_buffer_create(packed.size()*4,packed.to_byte_array())
  checkpoint=rd.storage_buffer_create(packed.size()*4)
  var u:=RDUniform.new();u.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;u.binding=0;u.add_id(buffer)
- var active_zero:=PackedByteArray();active_zero.resize((cells*3+2)*4)
+ var active_zero:=PackedByteArray();active_zero.resize((cells*4+8)*4)
  active_buffer=rd.storage_buffer_create(active_zero.size(),active_zero)
  var active_uniform:=RDUniform.new();active_uniform.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;active_uniform.binding=1;active_uniform.add_id(active_buffer)
  var joints:=PackedFloat32Array();joints.resize(cells*4)
@@ -601,7 +624,11 @@ func dispatch_interval(dt:float,dx:float,gravity:float,steps:int,amps:float,volt
    rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
   constants.encode_s32(80,0)
   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
+  constants.encode_s32(80,4)
+  rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,1,1,1);rd.compute_list_add_barrier(list)
   constants.encode_s32(80,1)
+  rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
+  constants.encode_s32(80,5)
   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
   constants.encode_float(16,dt);constants.encode_float(28,float(count));constants.encode_s32(80,2)
   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,1,1,1);rd.compute_list_add_barrier(list)
