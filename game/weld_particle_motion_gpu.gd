@@ -17,6 +17,7 @@ layout(push_constant,std430) uniform Params {
  vec4 timing; // dx, elapsed interval, initial max speed, amps
  vec4 arc; // x,z, travel mm/s, start preheat flag unused
  vec4 mat; // cell volume, CAP, HS, HL
+ vec4 electrode; // authoritative tip y (mm), contact flag, reserved, reserved
 } p;
 const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
 const float rho=7000.0, dg=-.00049, gamma0=1.5;
@@ -294,7 +295,9 @@ void main(){
    curvature=clamp(curvature/(2.*dx*.001),-2./(dx*.001),2./(dx*.001));
    float ax=p.arc.x+p.arc.z*(p.timing.y-remaining+dt*.5);
    vec2 q=center(i).xz-vec2(ax,p.arc.y);
-   float arcpressure=1.25663706212e-6*p.timing.w*p.timing.w/(8.*3.14159265*3.14159265*.0014*.0014)*exp(-dot(q,q)/(2.*1.4*1.4));
+   float gap=p.electrode.x-center(i).y-.5*dx;
+   float sigma=.2+.6*max(gap,.25);
+   float arcpressure=(gap>0.&&p.electrode.y<.5)?1.25663706212e-6*p.timing.w*p.timing.w/(8.*3.14159265*3.14159265*pow(sigma*.001,2.))*exp(-dot(q,q)/(2.*sigma*sigma)):0.;
    float boundary=0.,div=0.,count=0.;
    for(int a=0;a<6;a++){
     int j=idx(c+dirs[a]);float speed=0.,boundary_pressure=0.;
@@ -487,7 +490,7 @@ func allocate(n:int,m:int)->bool:
  if not bindings.is_valid():error="Mechanical uniform binding";release_buffers();return false
  return true
 
-func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,offset:Vector3i,m:int,dt:float,dx:float,max_speed:float,amps:float,arc_x:float,arc_z:float,travel:float,cv:float,cap:float,hs:float,hl:float,contact_angle:float)->Dictionary:
+func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,offset:Vector3i,m:int,dt:float,dx:float,max_speed:float,amps:float,arc_x:float,arc_z:float,travel:float,cv:float,cap:float,hs:float,hl:float,contact_angle:float,electrode_y:float=8.75,arc_contact:bool=false)->Dictionary:
  error=""
  if rd==null or OS.get_thread_caller_id()!=owner_thread:
   error="Mechanical GPU ownership";return {}
@@ -503,7 +506,7 @@ func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,o
  if rd.buffer_update(buffers[0],0,points.size(),points)!=OK or rd.buffer_update(buffers[1],0,data.size(),data)!=OK:
   error="Mechanical upload";return {}
  var constants:PackedByteArray=PackedInt32Array([dimensions.x,dimensions.y,dimensions.z,n,offset.x,offset.y,offset.z,m]).to_byte_array()
- constants.append_array(PackedFloat32Array([dx,dt,max_speed,amps,arc_x,arc_z,travel,contact_angle,cv,cap,hs,hl]).to_byte_array())
+ constants.append_array(PackedFloat32Array([dx,dt,max_speed,amps,arc_x,arc_z,travel,contact_angle,cv,cap,hs,hl,electrode_y,1.0 if arc_contact else 0.0,0.0,0.0]).to_byte_array())
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipeline)
  rd.compute_list_bind_uniform_set(list,bindings,0)
