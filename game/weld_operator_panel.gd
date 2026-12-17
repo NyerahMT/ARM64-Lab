@@ -110,6 +110,7 @@ var knobs:Array[AxisKnob]=[]
 var meters:Dictionary={}
 var sequence:Label
 var axes:Label
+var avc_key:Button
 var start_key:Button
 var stop_key:Button
 var hold_key:Button
@@ -179,7 +180,7 @@ func initialize(owner,view:Control):
  stop_key=key(run,"STOP",stop,Color("#743538"))
  estop_key=key(left,"E-STOP",emergency_stop,Color("#743538"))
  hold_key=key(left,"TRAVEL HOLD",func():station.toggle_travel())
- var avc_key:=key(left,"AVC: PENDING",func():pass);avc_key.disabled=true
+ avc_key=key(left,"AVC: ON",func():station.operator_settings["avc"]=not bool(station.operator_settings["avc"]);station.operator_dirty=true)
  pulse_key=key(left,"PULSE",func():station.operator_settings["pulse"]=not bool(station.operator_settings["pulse"]))
  osc_key=key(left,"OSCILLATION",func():station.operator_settings["osc"]=not bool(station.operator_settings["osc"]))
  feed_key=key(left,"FILLER",func():station.toggle_feed())
@@ -218,13 +219,14 @@ func refresh(dt:float):
  var model=station.particle_model
  sequence.text=("E-STOP" if emergency else ("PREHEAT" if station.arc_on and model.arc_elapsed<station.particle_preheat else ("WELD" if station.arc_on and station.travel_mode else ("HOLD" if station.arc_on else "READY"))))+"  |  "+("V-GROOVE" if station.initial_groove else "PLATE")
  meters["current"].text="%.0f A"%(model.actual_amps if station.arc_on else 0.0)
- meters["voltage"].text="CMD %.1f"%station.volume.volts
+ meters["voltage"].text=("%.1f / %.1f"%(model.avc_measured_voltage,station.volume.volts)) if station.arc_on else ("CMD %.1f"%station.volume.volts)
+ avc_key.text="AVC: ON" if station.operator_settings["avc"] else "AVC: OFF"
  meters["travel"].text="CMD %.1f"%station.operator_value("travel")
  meters["feed"].text="CMD %.1f"%station.volume.rod_ipm
  meters["width"].text="%.3f"%station.operator_value("width")
  meters["osc_speed"].text="%.3f"%station.operator_value("osc_speed")
  axes.text="TORCH %+.3f / %.3f in\nARC GAP %.3f in\nWIRE %+.3f / %+.3f in"%[float(station.operator_settings["cross"])/25.4,station.garage_gap_mm/25.4,model.arc_gap_mm/25.4,station.operator_value("rod_x"),station.operator_value("rod_y")]
- start_key.disabled=emergency or station.arc_on or not station.particle_ready or not model.healthy or model.arc_contact
+ start_key.disabled=emergency or station.arc_on or not station.particle_ready or not model.healthy or model.arc_contact or model.arc_x>=model.travel_end_mm-.0001
  stop_key.disabled=not station.arc_on
  hold_key.text="TRAVEL HOLD" if station.travel_mode else "RESUME"
  pulse_key.text="PULSE: ON" if station.operator_settings["pulse"] else "PULSE: OFF"
