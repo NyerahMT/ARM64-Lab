@@ -107,6 +107,7 @@ func open_weld():
  station=Station.new()
  station.garage=lab;station.production_mode=true;station.initial_groove=selected_groove
  station.use_vof=vof_enabled and not selected_groove
+ station.capture_enabled=not testing
  station.initial_amps=current.value;station.initial_volts=voltage.value
  station.initial_travel_ipm=travel.value;station.initial_rod_ipm=feed.value
  add_child(station)
