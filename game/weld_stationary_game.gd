@@ -1049,6 +1049,10 @@ var particle_result:Dictionary={}
 var particle_new_arc:bool=false
 var particle_preheat:float=.8
 var particle_wall_clock:float=0.0
+var particle_pose_valid:bool=false
+var particle_pose:=Vector3.ZERO
+var particle_pose_dt:float=1.0/60.0
+var particle_mesh_average_ms:float=0.0
 var particle_generation:int=0
 var particle_needs_reset:bool=false
 var particle_ready:bool=false
@@ -1452,6 +1456,7 @@ func collect_particle(block:bool=false,discard:bool=false):
   if not data.is_empty():mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,data)
   particle_mesh.mesh=mesh
   particle_last_mesh_ms=float(result["mesh_ms"])
+  particle_mesh_average_ms=lerpf(particle_mesh_average_ms,particle_last_mesh_ms,.2)
   rate_meshes+=1
   particle_mesh_due=0.0
 
@@ -1461,6 +1466,7 @@ func queue_particle_reset():
  particle_requested_x=4.5 if travel_mode or production_mode else ParticleCFD.NX*ParticleCFD.DX*.5
  particle_mesh.mesh=null
  particle_mesh_due=.10
+ particle_pose_valid=false;particle_mesh_average_ms=0.0
  particle_sim_seconds=0.0;particle_realtime=0.0;particle_wall_clock=0.0;particle_new_arc=false
 
 func schedule_particle(dt:float)->int:
@@ -1476,7 +1482,10 @@ func schedule_particle(dt:float)->int:
  # One persistent owner thread, bounded time debt, unchanged
  # physical substep limits. No new OS thread per simulation batch.
  var step:float=0.0 if reset else minf(maxf(particle_wall_clock,dt),SIM_DT*2.0)
- var run_mesh:bool=reset or particle_mesh_due>=.10
+ # Aim for 20 Hz geometry when affordable; keep meshing below ~15%
+ # of wall time rather than consuming the entire simulation budget.
+ var mesh_interval:float=clampf(particle_mesh_average_ms*.001/.15,.05,.15)
+ var run_mesh:bool=reset or particle_mesh_due>=mesh_interval
  var work:=particle_job.bind(particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh,particle_new_arc,particle_preheat if production_mode else 0.0)
  particle_result={}
  particle_work=work
@@ -1682,6 +1691,14 @@ func update_garage_pose():
  if particle_mode and particle_ready:
   x=(particle_model.arc_x-ParticleCFD.NX*ParticleCFD.DX*.5)*.001
   y=(particle_model.height_at(particle_model.arc_x,particle_model.arc_z)-particle_model.plate_top)*.001
+  var rod_height:float=(particle_model.height_at(particle_model.arc_x-.9,particle_model.arc_z)-particle_model.plate_top)*.001
+  var target:=Vector3(x,y,rod_height)
+  if not particle_pose_valid:
+   particle_pose=target;particle_pose_valid=true
+  else:
+   # Causal presentation filter, never extrapolate torch or weld state.
+   particle_pose=particle_pose.lerp(target,1.0-exp(-particle_pose_dt/.045))
+  x=particle_pose.x;y=particle_pose.y
  var gap:float=garage_gap_mm*.001
  var tip_y:float=garage.ELECTRODE_TIP
  var p:Vector3=garage_scene.position+Vector3(x,y+gap-tip_y,0.0)
@@ -1696,13 +1713,13 @@ func update_garage_pose():
  garage.arc_shell.scale=Vector3(width,gap,width)
  garage.arc_light.position=(foot+tip)*.5
  garage.arc_light.light_energy=.018*strength
- garage.plasma_mat.set_shader_parameter("phase_time",float(particle_model.ticks if particle_mode else volume.ticks)*SIM_DT)
+ garage.plasma_mat.set_shader_parameter("phase_time",float(Time.get_ticks_msec()%100000)*.001)
  garage.plasma_mat.set_shader_parameter("strength",3.6*strength)
  var feed_x:float=maxf(1.0,volume.source_x-.65)
  var feed_height:float=volume.column_sample(volume.column_height,feed_x,z)
  var rod_end:=Vector3((feed_x-volume.source_x)*VolumeFluid.MM_PER_CELL*.001,foot.y+(feed_height-h)*VolumeFluid.MM_PER_CELL*.001,0.0)
  if particle_mode and particle_ready:
-  var rod_y:float=(particle_model.height_at(particle_model.arc_x-.9,particle_model.arc_z)-particle_model.plate_top)*.001
+  var rod_y:float=particle_pose.z
   rod_end=Vector3(-.0009,foot.y+rod_y-y,0.0)
  garage.aim_segment(garage.wire,rod_end,garage.wire_base)
  garage.wire.visible=feed_on
@@ -1798,6 +1815,7 @@ func advance_clock(dt:float)->int:
  return steps
 
 func _process(dt:float):
+ particle_pose_dt=clampf(dt,0.0,.1)
  collect_mesh()
  collect_particle()
  advance_clock(dt)
