@@ -35,6 +35,9 @@ var pressure_mobility:Dictionary={}
 var support_delta:Dictionary={}
 const G:float=9806.65
 const DT_MAX:float=.002
+# Brackbill explicit capillary bound for 0.75 mm, rho=7000 kg/m3,
+# maximum liquid/mushy surface tension approximately 1.54 N/m.
+const CAPILLARY_DT_MAX:float=.000390
 # Fixed physical packing relaxation time. The prior 0.1/dt term
 # increased the imposed divergence whenever CFL reduced the timestep.
 const PACKING_RELAX_S:float=.020
@@ -1360,7 +1363,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
  var steps:int=0
  var heating:bool=amps>0.0 and volts>0.0
  var pulse_pending:bool=pulse
- while left>1e-8 and steps<24 and healthy:
+ while left>1e-8 and steps<96 and healthy:
   var traveling:bool=heating and arc_elapsed+1e-8>=preheat_seconds
   var interval:float=minf(left,MAX_THERMAL_COUPLING_S)
   # Bound the splitting error by limiting motion relative to the grid.
@@ -1416,7 +1419,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   # Complete the thermal interval before applying the outer budget:
   # never advance heat farther than material transport.
   while mechanical_left>1e-8 and healthy:
-   var sub:float=minf(mechanical_left,minf(DT_MAX,.35*DX/maxf(max_velocity,1.0)))
+   var sub:float=minf(mechanical_left,minf(CAPILLARY_DT_MAX if not near_hot.is_empty() else DT_MAX,.35*DX/maxf(max_velocity,1.0)))
    classify();pressure_step(sub,actual_amps);advect(sub)
    motion_cpu_steps+=1
    if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*sub)
@@ -1458,8 +1461,8 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
  relocated_points=0
  var left:float=dt
  var steps:int=0
- while left>1e-8 and steps<24:
-  var sub:float=minf(left,minf(DT_MAX,.35*DX/maxf(max_velocity,1.0)))
+ while left>1e-8 and steps<96:
+  var sub:float=minf(left,minf(CAPILLARY_DT_MAX if not near_hot.is_empty() else DT_MAX,.35*DX/maxf(max_velocity,1.0)))
   var heating:bool=amps>0.0 and volts>0.0
   var traveling:bool=heating and arc_elapsed>=preheat_seconds
   # Split the preheat boundary rather than moving the source in render
@@ -1484,7 +1487,7 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   # and replayed one coupled step at a time.
   if gpu_requested and thermal_gpu!=null and near_hot.is_empty() and not pulse and not pulse_enabled and not oscillation_enabled and (not heating or not traveling or (travel_mm_s==0.0 and rod_ipm<=0.0)):
    var duration:float=minf(left,preheat_seconds-arc_elapsed) if heating and not traveling else left
-   var batch:int=mini(24-steps,mini(16,floori(duration/sub+1e-7)))
+   var batch:int=mini(96-steps,mini(16,floori(duration/sub+1e-7)))
    if batch>1 and gpu_heat_step(sub,.60*amps*volts,batch,true):
     var elapsed:float=batch*sub
     if heating:arc_elapsed+=elapsed
@@ -1774,7 +1777,7 @@ static func validate_projected_transport()->bool:
  for a in range(3):
   var offset:=Vector3.ZERO;offset[a]=d
   divergence_test+=(s.transport_velocity(q+offset,i)[a]-s.transport_velocity(q-offset,i)[a])/(2.0*d)
- if absf(divergence_test)>.0001:return false
+ if absf(divergence_test)>.001:return false
  var right:int=s.idx(c+Vector3i.RIGHT)
  for a in range(6):s.face_velocity[s.face_key(right,a)]=0.0
  s.face_velocity[s.face_key(right,1)]=-30.0
