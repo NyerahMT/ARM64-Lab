@@ -28,7 +28,9 @@ layout(push_constant,std430) uniform Params {
  vec4 heat; // current A, voltage V, arc x, arc z
  vec4 process; // electrode y, travel mm/s, rod mm3/s, constant curvature (-1: estimated)
  vec4 options; // rod height relative to contact, heat on, adiabatic, wire x
- ivec4 schedule; // 0 heat, 1 commit heat, 2 mechanics; remaining reserved
+ ivec4 schedule; // 0 heat, 1 commit heat, 2 mechanics, 3 reconstruct; gap bits in y
+ vec4 groove; // bottom, top, root gap, land
+ vec4 shape; // bevel tangent, backing width, backing thickness, joint z
 } p;
 const float hs=6.84,hl=9.26014815,cap=.00506666667,rho=7000.,latent=2.014814815;
 const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
@@ -130,7 +132,31 @@ vec3 center_velocity(int i){
  if(i<0)return vec3(0);
  return vec3(.5*(F(i,0)-F(i,1)),.5*(F(i,2)-F(i,3)),.5*(F(i,4)-F(i,5)));
 }
-float gas_p(int i,float ax){vec3 q=(vec3(xyz(i))+.5)*p.step.y;float gap=p.process.x-q.y-.5*p.step.y;float sig=.2+.6*max(gap,.25);vec2 r=q.xz-vec2(ax,p.heat.w);float arc=p.options.y>.5&&gap>0.?1.25663706212e-6*p.heat.x*p.heat.x/(8.*3.14159265*3.14159265*pow(sig*.001,2.))*exp(-dot(r,r)/(2.*sig*sig))*max(c[i].normal.y,0.):0.;return gamma(temp(i))*c[i].pressure.w+arc;}
+// Current PLIC intersection with a vertical subcell ray. Untouched
+// groove stock uses the exact manufactured bevel and backing geometry.
+float ray_surface(int i,vec2 uv){
+ if(i<0||fill(i)<1e-7)return -1.;
+ ivec3 q=xyz(i);float dx=p.step.y,y0=float(q.y)*dx;
+ float f=fill(i);
+ if(p.groove.z>0.&&c[i].state.w<1e-7&&c[i].state.z<1e-7){
+  float az=abs((float(q.z)+uv.y)*dx-p.shape.w);
+  float top=0.,bottom=0.;
+  if(y0>=p.groove.x-1e-6){
+   bottom=p.groove.x;
+   if(az>=p.groove.z*.5)top=min(p.groove.y,p.groove.x+p.groove.w+(az-p.groove.z*.5)/max(p.shape.x,1e-6));
+  }else if(p.shape.y>0.&&az<p.shape.y*.5){top=p.groove.x;bottom=p.groove.x-p.shape.z;}
+  return top>max(y0,bottom)+1e-7?min(top,y0+dx):-1.;
+ }
+ if(f>1.-1e-6)return y0+dx;
+ vec3 n=c[i].normal.xyz;
+ if(length(n)<1e-6)return y0+f*dx;
+ vec3 a=abs(n);
+ float b=c[i].normal.w-a.x*(n.x>=0.?uv.x:1.-uv.x)-a.z*(n.z>=0.?uv.y:1.-uv.y);
+ if(b<0.)return -1.;
+ return n.y<=0.||a.y<1e-8?y0+dx:y0+clamp(b/a.y,0.,1.)*dx;
+}
+float arc_sigma(float gap){float command=intBitsToFloat(p.schedule.y);return .2+.6*max(command>0.?command:gap,.25);}
+float gas_p(int i,float ax){vec3 q=(vec3(xyz(i))+.5)*p.step.y;float gap=p.process.x-q.y-.5*p.step.y;float sig=arc_sigma(gap);vec2 r=q.xz-vec2(ax,p.heat.w);float arc=p.options.y>.5&&gap>0.?1.25663706212e-6*p.heat.x*p.heat.x/(8.*3.14159265*3.14159265*pow(sig*.001,2.))*exp(-dot(r,r)/(2.*sig*sig))*max(c[i].normal.y,0.):0.;return gamma(temp(i))*c[i].pressure.w+arc;}
 // Marangoni traction acts on the metal/gas interface, not exclusively
 // on cells with fractional occupancy. A full top cell can be exposed.
 vec3 surface_acceleration(int i){
@@ -186,17 +212,27 @@ void heat_cell(int i,float dt,float dx,float ax){
     delta-=loss;
    }
    if(p.options.y>.5){
-    ivec3 q=xyz(i);float y=(float(q.y)+1.)*dx;
-    if(y<p.process.x){
-     float coverage=f;float transmission=1.;
-     for(int h=q.y+1;h<p.dims.y;h++){
-      if((float(h)+.5)*dx>=p.process.x)break;
-      transmission*=1.-fill(at(ivec3(q.x,h,q.z)));
+    ivec3 q=xyz(i);
+    vec2 center=(vec2(q.x,q.z)+.5)*dx-vec2(ax,p.heat.w);
+    float sg=arc_sigma(max(p.process.x-(float(q.y)+1.)*dx,.25));
+    if(length(center)<5.*sg+dx){
+     float weight=0.;
+     for(int iz=0;iz<2;iz++)for(int ix=0;ix<2;ix++){
+      vec2 uv=(vec2(ix,iz)+.5)*.5;
+      float y=ray_surface(i,uv);
+      if(y<0.||y>=p.process.x)continue;
+      bool shadow=false;
+      for(int h=q.y+1;h<p.dims.y;h++){
+       if(float(h)*dx>=p.process.x)break;
+       float upper=ray_surface(at(ivec3(q.x,h,q.z)),uv);
+       if(upper>=0.&&upper>y){shadow=true;break;}
+      }
+      if(shadow)continue;
+      float sig=arc_sigma(p.process.x-y);
+      vec2 r=(vec2(q.x,q.z)+uv)*dx-vec2(ax,p.heat.w);
+      weight+=.25*dx*dx/(6.28318530718*sig*sig)*exp(-dot(r,r)/(2.*sig*sig));
      }
-     float sig=.2+.6*max(p.process.x-y,.25);
-     vec2 r=(vec2(q.x,q.z)+.5)*dx-vec2(ax,p.heat.w);
-     float w=dx*dx/(6.28318530718*sig*sig)*exp(-dot(r,r)/(2.*sig*sig));
-     source=.60*p.heat.x*p.heat.y*w*transmission*coverage*dt/cv;
+     source=.60*p.heat.x*p.heat.y*weight*dt/cv;
      delta+=source;
     }
    }
@@ -208,7 +244,12 @@ void main(){
   int i=int(gl_GlobalInvocationID.x);
   if(i>=p.dims.w)return;
   if(p.schedule.x==0)heat_cell(i,p.step.x,p.step.y,p.heat.z+.5*p.process.y*p.step.x);
-  else {c[i].state=c[i].next;joint[i].y=max(joint[i].y,joint[i].x*phase(i));}
+  else if(p.schedule.x==1){c[i].state=c[i].next;joint[i].y=max(joint[i].y,joint[i].x*phase(i));}
+  else if(p.schedule.x==3){
+   float f=fill(i);
+   if(f>1e-7&&f<1.-1e-6){vec3 g=gradient(i);vec3 nrm=length(g)>1e-8?-normalize(g):vec3(0.);c[i].normal=vec4(nrm,plane_offset(nrm,f));}
+   else c[i].normal=vec4(0.);
+  }
   return;
  }
  int lane=int(gl_LocalInvocationID.x),n=p.dims.w;
@@ -515,7 +556,7 @@ func initialize(size:Vector3i,initial:PackedFloat32Array,backing_initial:PackedF
  if not pipeline.is_valid() or not buffer.is_valid() or not active_buffer.is_valid() or not checkpoint.is_valid() or not joint_buffer.is_valid() or not joint_checkpoint.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
  return true
 
-func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0.0,arc_x:float=0.0,arc_z:float=0.0,electrode_y:float=0.0,travel:float=0.0,feed:float=0.0,curvature:float=-1.0,heat:bool=false,adiabatic:bool=true,rod_x:float=-.9,rod_y:float=0.0)->bool:
+func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0.0,arc_x:float=0.0,arc_z:float=0.0,electrode_y:float=0.0,travel:float=0.0,feed:float=0.0,curvature:float=-1.0,heat:bool=false,adiabatic:bool=true,rod_x:float=-.9,rod_y:float=0.0,gap_mm:float=-1.0,geometry:PackedFloat32Array=PackedFloat32Array())->bool:
  if rd==null or OS.get_thread_caller_id()!=owner_thread or steps<1 or steps>32 or dt<=0.0:error="VOF dispatch arguments";return false
  var start:int=Time.get_ticks_usec()
  var bytes:int=cells*32*4
@@ -528,7 +569,7 @@ func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0
    retries+=1
   if rd.buffer_clear(active_buffer,cells*3*4,8)!=OK:error="VOF diagnostic clear";return false
   var subdivisions:int=1<<attempt
-  dispatch_interval(dt/float(subdivisions),dx,gravity,steps*subdivisions,amps,volts,arc_x,arc_z,electrode_y,travel,feed,curvature,heat,adiabatic,rod_x,rod_y)
+  dispatch_interval(dt/float(subdivisions),dx,gravity,steps*subdivisions,amps,volts,arc_x,arc_z,electrode_y,travel,feed,curvature,heat,adiabatic,rod_x,rod_y,gap_mm,geometry)
   var diagnostics:PackedByteArray=rd.buffer_get_data(active_buffer,cells*3*4,8)
   if diagnostics.size()!=8:error="VOF diagnostic readback";return false
   last_cfl=diagnostics.decode_float(0)
@@ -542,7 +583,7 @@ func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0
  error="VOF adaptive step rejected after five attempts (CFL %.5f)"%last_cfl
  return false
 
-func dispatch_interval(dt:float,dx:float,gravity:float,steps:int,amps:float,volts:float,arc_x:float,arc_z:float,electrode_y:float,travel:float,feed:float,curvature:float,heat:bool,adiabatic:bool,rod_x:float,rod_y:float):
+func dispatch_interval(dt:float,dx:float,gravity:float,steps:int,amps:float,volts:float,arc_x:float,arc_z:float,electrode_y:float,travel:float,feed:float,curvature:float,heat:bool,adiabatic:bool,rod_x:float,rod_y:float,gap_mm:float,geometry:PackedFloat32Array):
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipeline);rd.compute_list_bind_uniform_set(list,bindings,0)
  # Thermal diffusion has a separate stability limit. Couple every
@@ -555,7 +596,13 @@ func dispatch_interval(dt:float,dx:float,gravity:float,steps:int,amps:float,volt
   var x:float=arc_x+travel*done*dt
   var constants:PackedByteArray=PackedInt32Array([dims.x,dims.y,dims.z,cells]).to_byte_array()
   constants.append_array(PackedFloat32Array([dt*count,dx,gravity,1.0,amps,volts,x,arc_z,electrode_y,travel,feed,curvature,rod_y,1.0 if heat else 0.0,1.0 if adiabatic else 0.0,rod_x]).to_byte_array())
-  constants.append_array(PackedInt32Array([0,0,0,0]).to_byte_array())
+  constants.append_array(PackedInt32Array([3,0,0,0]).to_byte_array())
+  constants.encode_float(84,gap_mm)
+  var geom:PackedFloat32Array=geometry if geometry.size()==8 else PackedFloat32Array([0,0,0,0,0,0,0,0])
+  constants.append_array(geom.to_byte_array())
+  if heat:
+   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
+  constants.encode_s32(80,0)
   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
   constants.encode_s32(80,1)
   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
