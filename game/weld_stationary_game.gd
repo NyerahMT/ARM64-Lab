@@ -1493,7 +1493,9 @@ func particle_job(gen:int,reset:bool,step:float,amps:float,volts:float,feed:floa
   particle_worker_model.reset(use_groove,use_groove)
   particle_worker_model.enable_gpu()
  var model=particle_worker_model
- if new_arc:model.arc_elapsed=0.0;model.weave_time=0.0
+ if new_arc:
+  model.arc_elapsed=0.0;model.weave_time=0.0
+  model.arc_trip_reason="";model.arc_trip_gap_mm=0.0
  model.configure_operator(commands)
  if requested_x>=0.0:model.arc_x=requested_x
  model.update_electrode_geometry()
@@ -1526,7 +1528,8 @@ func collect_particle(block:bool=false,discard:bool=false):
  particle_sim_seconds+=float(result["simulated"])
  capture_seconds+=float(result["simulated"])
  particle_ready=true
- if particle_model.arc_x>=(ParticleCFD.NX-3)*ParticleCFD.DX or not particle_model.healthy or particle_model.arc_contact:arc_on=false
+ var interrupted:bool=arc_on and (not particle_model.healthy or particle_model.arc_contact or not particle_model.arc_trip_reason.is_empty())
+ if particle_model.arc_x>=(ParticleCFD.NX-3)*ParticleCFD.DX or interrupted:arc_on=false
  if result["has_mesh"]:
   var mesh:=ArrayMesh.new()
   var data:Array=result["arrays"]
@@ -1541,6 +1544,9 @@ func collect_particle(block:bool=false,discard:bool=false):
   capture_mesh_tick=particle_model.ticks
  if capture_enabled and (arc_on or particle_model.peak_temp>25.0):
   heightmap_capture.record(particle_model,capture_seconds,capture_settings(),capture_mesh_tick,false,particle_mesh.mesh,particle_blend)
+ if interrupted:
+  print("WELD AUTOMATIC STOP | ",particle_model.arc_trip_reason," | trip gap mm ",particle_model.arc_trip_gap_mm," | current gap mm ",particle_model.arc_gap_mm," | ",particle_model.failure_reason)
+  if capture_enabled:save_heightmap()
 
 func capture_settings()->Dictionary:
  var data:Dictionary=operator_settings.duplicate(true)
@@ -1548,6 +1554,7 @@ func capture_settings()->Dictionary:
  data["travel_ipm"]=travel_speed*VolumeFluid.MM_PER_CELL*60.0/25.4
  data["filler_ipm"]=volume.rod_ipm;data["wire_diameter_in"]=volume.rod_in
  data["commanded_gap_mm"]=garage_gap_mm;data["arc_on"]=arc_on;data["feed_on"]=feed_on;data["travel_on"]=travel_mode
+ data["trip_reason"]=particle_model.arc_trip_reason;data["trip_gap_mm"]=particle_model.arc_trip_gap_mm
  return data
 
 func save_heightmap()->bool:
@@ -1894,7 +1901,8 @@ func refresh():
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
  if particle_mode:
   if particle_worker_error:status.text="3D worker failed; reset to retry"
-  elif particle_ready and particle_model.arc_contact:status.text="TUNGSTEN CONTACT | Raise torch Y before restart"
+  elif particle_ready and particle_model.arc_contact:status.text="TUNGSTEN CONTACT | Gap %.3f mm | Raise torch Y before restart"%particle_model.arc_gap_mm
+  elif particle_ready and not arc_on and particle_model.healthy and not particle_model.arc_trip_reason.is_empty():status.text="%s at %.3f mm | Current gap %.3f mm | Check torch Y, restart manually"%[particle_model.arc_trip_reason,particle_model.arc_trip_gap_mm,particle_model.arc_gap_mm]
   elif not particle_ready:status.text="Preparing 3D bevel on worker..."
   else:
    var thermal_mode_text:String="VOF GPU" if use_vof else ("GPU HEAT" if particle_model.gpu_steps>0 and particle_model.gpu_error.is_empty() else ("CPU HEAT / "+particle_model.gpu_error if not particle_model.gpu_error.is_empty() else "GPU HEAT READY"))
