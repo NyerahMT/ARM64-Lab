@@ -27,7 +27,7 @@ layout(push_constant,std430) uniform Params {
  vec4 options; // rod height relative to contact, heat on, adiabatic, wire x
  ivec4 schedule; // 0 heat, 1 commit heat, 2 mechanics; remaining reserved
 } p;
-const float hs=6.84,hl=9.26014815,cap=.00506666667,rho=7000.;
+const float hs=6.84,hl=9.26014815,cap=.00506666667,rho=7000.,latent=2.014814815;
 const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
 shared float residual[64];
 shared float rhs_scale;
@@ -253,14 +253,8 @@ void main(){
     float lap=0.;for(int d=0;d<6;d++){int kidx=nb(i,d);lap+=(kidx>=0?c[kidx].face[a]:0.)-c[i].face[a];}
     float t=fluid(i)?temp(i):temp(j);
     float mu=.0076*exp(5500.*(1./(max(t,1435.)+273.15)-1./1708.15));
-    vec3 adv=.5*(center_velocity(i)+center_velocity(j));adv[a]=c[i].face[a];
-    float convection=0.;
-    for(int axis=0;axis<3;axis++){
-     int upwind=nb(i,axis*2+(adv[axis]>=0.?1:0));
-     float upstream=upwind>=0?c[upwind].face[a]:0.;
-     convection+=abs(adv[axis])*(c[i].face[a]-upstream)/dx;
-    }
-    float force=(a==1?-p.step.z:0.)+mu/rho*1e6*lap/(dx*dx)-convection;
+    // Advection is performed with the accepted geometric metal flux below.
+    float force=(a==1?-p.step.z:0.)+mu/rho*1e6*lap/(dx*dx);
     // Interpolate cell-centered surface traction to the shared MAC
     // face; use the liquid side on a metal/gas face.
     float wi=fluid(i)?1.:0.,wj=fluid(j)?1.:0.;
@@ -324,7 +318,9 @@ void main(){
    int donor=u>=0.?i:j;
    // PLIC swept slab through the donor cell. All subsequent limiters
    // operate on the shared signed flux, not independent cell values.
-   float distance=min(abs(u)*dt/dx,.35);
+   float courant=abs(u)*dt/dx;
+   atomicMax(active_ids[3*n],floatBitsToInt(isnan(courant)||isinf(courant)?1e10:courant));
+   float distance=min(courant,.35);
    c[i].flux[a]=fluid(donor)?sign(u)*swept_volume(donor,a,u,distance):0.;
   }
   sync_field();
@@ -377,17 +373,37 @@ void main(){
   for(int row=lane;row<active_count;row+=64){
    int i=active_ids[n+row];
    vec4 u=c[i].state;
+   vec3 momentum=fill(i)*center_velocity(i);
    for(int a=0;a<6;a++){
     int j=nb(i,a);float f=signed_flux(i,a);
     if(abs(f)<1e-14||j<0)continue;
     int donor=f>=0.?i:j;
     vec4 d=c[donor].state/max(c[donor].state.x,1e-12);
+    // Transfer liquid enthalpy, not a homogeneous solid/liquid mixture.
+    d.y+=latent*(1.-phase(donor));
     u-=f*d;
+    momentum-=f*center_velocity(donor);
    }
    c[i].next=u;
+   c[i].pressure.xyz=momentum;
+   if(any(isnan(u))||any(isinf(u))||u.x<-.0001||u.x>1.0001||u.y<-.0001)atomicOr(active_ids[3*n+1],1);
   }
   sync_field();
   for(int row=lane;row<active_count;row+=64){int i=active_ids[n+row];c[i].state=c[i].next;}
+  sync_field();
+  // Map flux-transported cell momentum to staggered velocity DOFs.
+  // This is a collocated-to-MAC approximation, not a fully conservative
+  // staggered dual-volume momentum discretization.
+  for(int row=lane;row<active_count;row+=64){
+   int i=active_ids[n+row];
+   for(int a=0;a<3;a++){
+    int j=nb(i,2*a);
+    if(j<0||active_ids[2*n+j]==0||face_mob(i,j)<=0.){c[i].face[a]=0.;continue;}
+    float fi=fluid(i)?fill(i):0.,fj=fluid(j)?fill(j):0.;
+    float mi=fi>0.?c[i].pressure[a]:0.,mj=fj>0.?c[j].pressure[a]:0.;
+    c[i].face[a]=(mi+mj)/max(fi+fj,1e-8);
+   }
+  }
   sync_field();
   // One rod, one volume budget. A completely filled molten surface
   // cell must grow into the void above it, not reject all filler.
@@ -440,6 +456,9 @@ var shader:RID
 var pipeline:RID
 var buffer:RID
 var active_buffer:RID
+var checkpoint:RID
+var retries:int=0
+var last_cfl:float=0.0
 var bindings:RID
 var dims:Vector3i
 var cells:int=0
@@ -463,18 +482,41 @@ func initialize(size:Vector3i,initial:PackedFloat32Array)->bool:
  for i in range(cells):
   for j in range(4):packed[i*32+j]=initial[i*4+j]
  buffer=rd.storage_buffer_create(packed.size()*4,packed.to_byte_array())
+ checkpoint=rd.storage_buffer_create(packed.size()*4)
  var u:=RDUniform.new();u.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;u.binding=0;u.add_id(buffer)
- var active_zero:=PackedByteArray();active_zero.resize(cells*3*4)
+ var active_zero:=PackedByteArray();active_zero.resize((cells*3+2)*4)
  active_buffer=rd.storage_buffer_create(active_zero.size(),active_zero)
  var active_uniform:=RDUniform.new();active_uniform.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;active_uniform.binding=1;active_uniform.add_id(active_buffer)
  var uniforms:Array[RDUniform]=[u,active_uniform]
  bindings=rd.uniform_set_create(uniforms,shader,0)
- if not pipeline.is_valid() or not buffer.is_valid() or not active_buffer.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
+ if not pipeline.is_valid() or not buffer.is_valid() or not active_buffer.is_valid() or not checkpoint.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
  return true
 
 func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0.0,arc_x:float=0.0,arc_z:float=0.0,electrode_y:float=0.0,travel:float=0.0,feed:float=0.0,curvature:float=-1.0,heat:bool=false,adiabatic:bool=true,rod_x:float=-.9,rod_y:float=0.0)->bool:
- if rd==null or OS.get_thread_caller_id()!=owner_thread or steps<1 or steps>32:error="VOF dispatch arguments";return false
+ if rd==null or OS.get_thread_caller_id()!=owner_thread or steps<1 or steps>32 or dt<=0.0:error="VOF dispatch arguments";return false
  var start:int=Time.get_ticks_usec()
+ var bytes:int=cells*32*4
+ if rd.buffer_copy(buffer,checkpoint,0,0,bytes)!=OK:error="VOF checkpoint copy";return false
+ for attempt in range(5):
+  if attempt>0:
+   if rd.buffer_copy(checkpoint,buffer,0,0,bytes)!=OK:error="VOF rollback copy";return false
+   retries+=1
+  if rd.buffer_clear(active_buffer,cells*3*4,8)!=OK:error="VOF diagnostic clear";return false
+  var subdivisions:int=1<<attempt
+  dispatch_interval(dt/float(subdivisions),dx,gravity,steps*subdivisions,amps,volts,arc_x,arc_z,electrode_y,travel,feed,curvature,heat,adiabatic,rod_x,rod_y)
+  var diagnostics:PackedByteArray=rd.buffer_get_data(active_buffer,cells*3*4,8)
+  if diagnostics.size()!=8:error="VOF diagnostic readback";return false
+  last_cfl=diagnostics.decode_float(0)
+  if diagnostics.decode_s32(4)==0 and is_finite(last_cfl) and last_cfl<=.35:
+   last_ms=float(Time.get_ticks_usec()-start)*.001
+   error="";return true
+  print("VOF ROLLBACK | attempt ",attempt+1," | CFL ",last_cfl," | bounds flag ",diagnostics.decode_s32(4))
+ if rd.buffer_copy(checkpoint,buffer,0,0,bytes)!=OK:error="VOF terminal rollback copy";return false
+ rd.submit();rd.sync()
+ error="VOF adaptive step rejected after five attempts (CFL %.5f)"%last_cfl
+ return false
+
+func dispatch_interval(dt:float,dx:float,gravity:float,steps:int,amps:float,volts:float,arc_x:float,arc_z:float,electrode_y:float,travel:float,feed:float,curvature:float,heat:bool,adiabatic:bool,rod_x:float,rod_y:float):
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipeline);rd.compute_list_bind_uniform_set(list,bindings,0)
  # Thermal diffusion has a separate stability limit. Couple every
@@ -495,8 +537,6 @@ func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0
   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,1,1,1);rd.compute_list_add_barrier(list)
   done+=count
  rd.compute_list_end();rd.submit();rd.sync()
- last_ms=float(Time.get_ticks_usec()-start)*.001
- return true
 
 func read()->PackedFloat32Array:
  if rd==null:return PackedFloat32Array()
@@ -507,6 +547,7 @@ func close():
  if bindings.is_valid():rd.free_rid(bindings)
  if buffer.is_valid():rd.free_rid(buffer)
  if active_buffer.is_valid():rd.free_rid(active_buffer)
+ if checkpoint.is_valid():rd.free_rid(checkpoint)
  if pipeline.is_valid():rd.free_rid(pipeline)
  if shader.is_valid():rd.free_rid(shader)
  rd.free();rd=null
