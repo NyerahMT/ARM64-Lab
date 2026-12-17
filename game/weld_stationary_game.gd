@@ -1763,7 +1763,8 @@ func refresh():
   elif not particle_ready:status.text="Preparing 3D bevel on worker..."
   else:
    var thermal_mode_text:String="GPU HEAT" if particle_model.gpu_steps>0 and particle_model.gpu_error.is_empty() else ("CPU HEAT / "+particle_model.gpu_error if not particle_model.gpu_error.is_empty() else "GPU HEAT READY")
-   status.text=("%.0f FPS | %.1f%% RT | %s | heat sync %.1f / motion %.1f / mesh %.1f ms | %.0f C | liquid %d"%[fps,particle_realtime*100.0,thermal_mode_text,particle_model.thermal_sync_ms,particle_model.mechanics_ms,particle_last_mesh_ms,particle_model.peak_temp,particle_model.liquid_count]) if ok else "3D particle conservation check failed"
+   var motion_text:String="GPU MOTION" if particle_model.motion_gpu_steps>0 and particle_model.motion_error.is_empty() else ("CPU MOTION / "+particle_model.motion_error if not particle_model.motion_error.is_empty() else "MOTION READY")
+   status.text=("%.0f FPS | %.1f%% RT | %s | %s | heat %.1f / motion %.1f / mesh %.1f ms | %.0f C | liquid %d"%[fps,particle_realtime*100.0,thermal_mode_text,motion_text,particle_model.thermal_sync_ms,particle_model.mechanics_ms,particle_last_mesh_ms,particle_model.peak_temp,particle_model.liquid_count]) if ok else "3D particle conservation check failed"
   return
  if volume_mode:
   if volume.thermal_mode:
