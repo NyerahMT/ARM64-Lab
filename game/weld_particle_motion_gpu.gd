@@ -7,9 +7,9 @@ const SOURCE:String="""#version 450
 layout(local_size_x=64) in;
 struct Point { vec4 pv; vec4 vh; ivec4 info; };
 struct Cell { vec4 mass; vec4 oldv; vec4 vel; vec4 normal; vec4 a; vec4 b; vec4 pa; vec4 pb; vec4 eq; ivec4 info; };
-layout(set=0,binding=0,std430) buffer Points { Point pt[]; };
+layout(set=0,binding=0,std430) coherent buffer Points { Point pt[]; };
 layout(set=0,binding=1,std430) readonly buffer Fixed { vec4 stock[]; };
-layout(set=0,binding=2,std430) buffer Grid { Cell g[]; };
+layout(set=0,binding=2,std430) coherent buffer Grid { Cell g[]; };
 layout(set=0,binding=3,std430) buffer Result { vec4 result; };
 layout(push_constant,std430) uniform Params {
  ivec4 dims; // local grid nx,ny,nz, cell count
@@ -26,6 +26,7 @@ shared float stepdt;
 shared float speedmax;
 shared int iterations;
 shared int failed;
+shared int liquid_n;
 int idx(ivec3 c) {
  if(any(lessThan(c,ivec3(0)))||any(greaterThanEqual(c,p.dims.xyz)))return -1;
  return c.x+p.dims.x*(c.y+p.dims.y*c.z);
@@ -69,21 +70,28 @@ void main(){
   }
   syncgrid();
   for(int i=lane;i<n;i+=64){
-   vec4 fixed=stock[i];float movable=0.,energy=fixed.y;
+   vec4 base_stock=stock[i];float movable=0.,energy=base_stock.y;
    vec3 momentum=vec3(0);
    for(int j=g[i].info.x;j>=0;j=pt[j].info.y){
     float w=pt[j].pv.w;movable+=w;energy+=w*pt[j].vh.w;
     momentum+=w*pt[j].vh.xyz;
    }
-   float total=fixed.x+movable;
+   float total=base_stock.x+movable;
    g[i].mass=vec4(total,movable,energy,total>1e-12?temp(energy/total):20.);
-   g[i].info.y=movable>1e-9&&movable>=fixed.x?1:0;
+   g[i].info.y=movable>1e-9&&movable>=base_stock.x?1:0;
    g[i].oldv=vec4(movable>1e-12?momentum/movable:vec3(0),0);
   }
   syncgrid();
+  // Compact liquid rows once; pressure sweeps skip all cold/air cells.
+  if(lane==0)liquid_n=0;
+  barrier();
+  for(int i=lane;i<n;i+=64)if(liquid(i)){
+   int row=atomicAdd(liquid_n,1);g[row].info.z=i;
+  }
+  syncgrid();
   // Gather trilinear momentum from adjacent bins. No float atomics.
-  for(int i=lane;i<n;i+=64){
-   if(!liquid(i))continue;
+  for(int row=lane;row<liquid_n;row+=64){
+   int i=g[row].info.z;
    ivec3 c=coord(i);vec3 u=vec3(0);float total=0.;
    for(int z=-1;z<=1;z++)for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
     int k=idx(c+ivec3(x,y,z));if(!liquid(k))continue;
@@ -97,16 +105,16 @@ void main(){
   syncgrid();
   // Smooth the volume-fraction gradient at the grid scale before
   // evaluating curvature. Cold and liquid metal both occupy volume.
-  for(int i=lane;i<n;i+=64){
-   ivec3 c=coord(i);
-   vec3 grad=vec3(smooth_fraction(idx(c+dirs[0]))-smooth_fraction(idx(c+dirs[1])),
-    smooth_fraction(idx(c+dirs[2]))-smooth_fraction(idx(c+dirs[3])),
-    smooth_fraction(idx(c+dirs[4]))-smooth_fraction(idx(c+dirs[5])));
-   g[i].normal=vec4(length(grad)>1e-6?-normalize(grad):vec3(0),0);
-  }
+  for(int i=lane;i<n;i+=64)g[i].normal.w=smooth_fraction(i);
   syncgrid();
   for(int i=lane;i<n;i+=64){
-   if(!liquid(i))continue;
+   ivec3 c=coord(i);vec3 grad=vec3(0);
+   for(int a=0;a<6;a++){int k=idx(c+dirs[a]);if(k>=0)grad+=vec3(dirs[a])*g[k].normal.w;}
+   g[i].normal.xyz=length(grad)>1e-6?-normalize(grad):vec3(0);
+  }
+  syncgrid();
+  for(int row=lane;row<liquid_n;row+=64){
+   int i=g[row].info.z;
    vec3 u=g[i].oldv.xyz,lap=vec3(0),grad=vec3(0);
    float t=g[i].mass.w,f=phase(g[i].mass.z/max(g[i].mass.x,1e-12));
    bool exposed=false;ivec3 c=coord(i);
@@ -124,8 +132,8 @@ void main(){
   }
   syncgrid();
   float alpha=dt*1e6/(rho*dx);
-  for(int i=lane;i<n;i+=64){
-   if(!liquid(i))continue;
+  for(int row=lane;row<liquid_n;row+=64){
+   int i=g[row].info.z;
    ivec3 c=coord(i);vec3 u=g[i].vel.xyz,norm=g[i].normal.xyz;
    float curvature=0.;
    for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(j>=0)curvature+=dot(g[j].normal.xyz,vec3(dirs[a]));}
@@ -135,15 +143,15 @@ void main(){
    float arcpressure=1.25663706212e-6*p.timing.w*p.timing.w/(8.*3.14159265*3.14159265*.0014*.0014)*exp(-dot(q,q)/(2.*1.4*1.4));
    float boundary=0.,div=0.,count=0.;
    for(int a=0;a<6;a++){
-    int j=idx(c+dirs[a]);float speed=0.,external=0.;
+    int j=idx(c+dirs[a]);float speed=0.,boundary_pressure=0.;
     if(!wall(j)){
      count+=1.;speed=dot(u,vec3(dirs[a]));
      if(liquid(j))speed=.5*dot(u+g[j].vel.xyz,vec3(dirs[a]));
-     else {external=max(.6,gamma0+dg*(g[i].mass.w-1450.))*curvature+(a==2?arcpressure*max(norm.y,0.):0.);boundary+=external;}
+     else {boundary_pressure=max(.6,gamma0+dg*(g[i].mass.w-1450.))*curvature+(a==2?arcpressure*max(norm.y,0.):0.);boundary+=boundary_pressure;}
     }
     div+=speed;
-    if(a<4){g[i].a[a]=speed;g[i].pa[a]=external;}
-    else{g[i].b[a-4]=speed;g[i].pb[a-4]=external;}
+    if(a<4){g[i].a[a]=speed;g[i].pa[a]=boundary_pressure;}
+    else{g[i].b[a-4]=speed;g[i].pb[a-4]=boundary_pressure;}
    }
    float target=max(0.,g[i].mass.x/p.mat.x-1.)*dx/.020;
    g[i].eq=vec4(boundary-(div-target)/alpha,count>0.?1./count:0.,0.,0.);
@@ -152,16 +160,16 @@ void main(){
   // Same 24 Jacobi sweeps as CPU reference, executed on the device.
   for(int k=0;k<24;k++){
    int src=2+(k&1),dst=3-(k&1);
-   for(int i=lane;i<n;i+=64){
-    if(!liquid(i))continue;
+   for(int row=lane;row<liquid_n;row+=64){
+    int i=g[row].info.z;
     float sum=g[i].eq.x;ivec3 c=coord(i);
     for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(liquid(j))sum+=g[j].eq[src];}
     g[i].eq[dst]=sum*g[i].eq.y;
    }
    syncgrid();
   }
-  for(int i=lane;i<n;i+=64){
-   if(!liquid(i))continue;
+  for(int row=lane;row<liquid_n;row+=64){
+   int i=g[row].info.z;
    vec3 u=vec3(0);ivec3 c=coord(i);
    for(int a=0;a<6;a++){
     int j=idx(c+dirs[a]);if(wall(j))continue;
