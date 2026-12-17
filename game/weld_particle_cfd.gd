@@ -67,6 +67,7 @@ var initial_density:=PackedFloat32Array()
 var previous_mesh_density:=PackedFloat32Array()
 var previous_mesh_hot:=PackedFloat32Array()
 var mesh_vertices:Dictionary={}
+var mesh_support_volume_error:float=0.0
 var mesh_dirty_cubes:int=0
 var thermal_gpu
 var motion_gpu
@@ -625,18 +626,36 @@ const CORNERS:Array[Vector3i]=[Vector3i(0,0,0),Vector3i(1,0,0),Vector3i(1,1,0),V
 const EDGES:Array[Vector2i]=[Vector2i(0,1),Vector2i(1,2),Vector2i(2,3),Vector2i(3,0),Vector2i(4,5),Vector2i(5,6),Vector2i(6,7),Vector2i(7,4),Vector2i(0,4),Vector2i(1,5),Vector2i(2,6),Vector2i(3,7)]
 func local_pos(q:Vector3)->Vector3:
  return (q-Vector3(NX*DX*.5,plate_top,NZ*DX*.5))*(.08/1.5)
+# Quadratic B-spline particle reconstruction. Three sample nodes per
+# axis give continuous first derivatives and partition of unity.
+# Normalize clipped boundary support to preserve material volume.
 func splat_field(field:PackedFloat32Array,q_mm:Vector3,amount:float):
  var q:Vector3=q_mm/DX-Vector3.ONE*.5
- var b:=Vector3i(floori(q.x),floori(q.y),floori(q.z))
- var t:Vector3=q-Vector3(b)
- for z in range(2):
-  for y in range(2):
-   for x in range(2):
-    var c:Vector3i=b+Vector3i(x,y,z)
-    if not inside(c):continue
-    var i:int=idx(c)
-    var w:float=(t.x if x==1 else 1.0-t.x)*(t.y if y==1 else 1.0-t.y)*(t.z if z==1 else 1.0-t.z)*amount
-    field[i]+=w
+ var b:=Vector3i(floori(q.x+.5),floori(q.y+.5),floori(q.z+.5))
+ var f:Vector3=q-Vector3(b)
+ var wx:=Vector3(.5*pow(.5-f.x,2),.75-f.x*f.x,.5*pow(.5+f.x,2))
+ var wy:=Vector3(.5*pow(.5-f.y,2),.75-f.y*f.y,.5*pow(.5+f.y,2))
+ var wz:=Vector3(.5*pow(.5-f.z,2),.75-f.z*f.z,.5*pow(.5+f.z,2))
+ var norm:float=1.0
+ if b.x<1 or b.x>=NX-1 or b.y<1 or b.y>=NY-1 or b.z<1 or b.z>=NZ-1:
+  var sx:float=0.0;var sy:float=0.0;var sz:float=0.0
+  for k in range(3):
+   if b.x+k-1>=0 and b.x+k-1<NX:sx+=wx[k]
+   if b.y+k-1>=0 and b.y+k-1<NY:sy+=wy[k]
+   if b.z+k-1>=0 and b.z+k-1<NZ:sz+=wz[k]
+  norm=maxf(sx*sy*sz,1e-12)
+ var scale:float=amount/norm
+ for z in range(3):
+  var iz:int=b.z+z-1
+  if iz<0 or iz>=NZ:continue
+  for y in range(3):
+   var iy:int=b.y+y-1
+   if iy<0 or iy>=NY:continue
+   var base:int=NX*(iy+NY*iz)
+   var yz:float=wy[y]*wz[z]*scale
+   for x in range(3):
+    var ix:int=b.x+x-1
+    if ix>=0 and ix<NX:field[base+ix]+=wx[x]*yz
 
 func density_field()->Array:
  var f:=PackedFloat32Array();f.resize(N)
@@ -654,6 +673,9 @@ func density_field()->Array:
    splat_field(f,stock_origins[j],-stock_volumes[j]/CELL_VOL);splat_field(f,p[j],amount)
   var live:float=phase(h[j])
   if live>0.0:splat_field(hot,p[j],amount*live)
+ var total:float=0.0
+ for value in f:total+=value
+ mesh_support_volume_error=absf(total*CELL_VOL-(initial_volume+added_volume))
  return [f,hot]
 
 func emit_quad(indices:PackedInt32Array,verts:PackedVector3Array,a:int,b:int,c:int,d:int,outward:Vector3):
@@ -1107,7 +1129,7 @@ func presentation():
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
  copy.max_velocity=max_velocity;copy.divergence=divergence;copy.mesh_dirty_cubes=mesh_dirty_cubes
- copy.subdivided_count=subdivided_count
+ copy.subdivided_count=subdivided_count;copy.mesh_support_volume_error=mesh_support_volume_error
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
  copy.gpu_requested=gpu_requested;copy.gpu_steps=gpu_steps;copy.gpu_ms=gpu_ms;copy.gpu_error=gpu_error
  copy.thermal_batches=thermal_batches;copy.thermal_steps=thermal_steps;copy.thermal_sync_ms=thermal_sync_ms;copy.mechanics_ms=mechanics_ms
@@ -1234,6 +1256,18 @@ static func validate_refinement()->bool:
   mass+=model.vol[j];moment+=model.p[j]*model.vol[j];energy+=model.vol[j]*model.h[j]
  if absf(mass-total)>1e-10 or (moment/mass-pos).length()>1e-6 or absf(energy-total*HL)>1e-9:return false
  var cached:Array=model.mesh_arrays()
+ if model.mesh_support_volume_error>.005:return false
+ # The reconstruction may smooth a boundary but must not close the
+ # actual cold groove at the root. Sample the centerline occupancy.
+ var fields:Array=model.density_field()
+ var field:PackedFloat32Array=fields[0]
+ var root_y:int=floori((model.plate_bottom+.375)/DX)
+ var root_z:int=floori(model.arc_z/DX)
+ var middle_x:int=NX/2
+ var root_left:float=field[model.idx(Vector3i(middle_x,root_y,root_z-1))]
+ var root_right:float=field[model.idx(Vector3i(middle_x,root_y,root_z))]
+ if .5*(root_left+root_right)>=.5:
+  print("SURFACE ROOT FAIL | ",root_left," ",root_right);return false
  var dirty:int=model.mesh_dirty_cubes
  model.previous_mesh_density.clear()
  var rebuilt:Array=model.mesh_arrays()
