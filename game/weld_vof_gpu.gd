@@ -19,6 +19,9 @@ struct Cell {
 };
 layout(set=0,binding=0,std430) coherent buffer Field { Cell c[]; };
 layout(set=0,binding=1,std430) coherent buffer Active { int active_ids[]; };
+// Separate transported backing provenance; never infer backing fusion
+// merely from a hot nearby base-metal cell.
+layout(set=0,binding=2,std430) coherent buffer Joint { vec4 joint[]; };
 layout(push_constant,std430) uniform Params {
  ivec4 dims; // xyz, n
  vec4 step; // dt, dx, gravity, substeps
@@ -167,7 +170,14 @@ void heat_cell(int i,float dt,float dx,float ax){
     int j=nb(i,a);float fj=fill(j);area+=max(0.,pow(f,2./3.)-pow(fj,2./3.));
     if(fj<1e-8)continue;
     float k=conductivity(t),kj=conductivity(temp(j));
-    float conduct=min(2.*k*kj/(k+kj)*dx*pow(min(f,fj),2./3.),.12*min(f,fj)*cv*cap/dt);
+    float contact_area=dx*dx*pow(min(f,fj),2./3.);
+    float bulk=2.*k*kj/(k+kj)*contact_area/dx;
+    float mismatch=abs(joint[i].x/f-joint[j].x/fj);
+    float bonded=max(min(c[i].state.w/f,c[j].state.w/fj),min(phase(i),phase(j)));
+    // Provisional dry thermal contact conductance 3000 W/m2/K;
+    // resistance disappears as the two sides melt together.
+    float resistance=mismatch*(1.-clamp(bonded,0.,1.))/max(.003*contact_area,1e-12);
+    float conduct=min(1./(1./max(bulk,1e-12)+resistance),.12*min(f,fj)*cv*cap/dt);
     delta+=conduct*(temp(j)-t)*dt/cv;
    }
    if(p.options.z<.5){
@@ -198,7 +208,7 @@ void main(){
   int i=int(gl_GlobalInvocationID.x);
   if(i>=p.dims.w)return;
   if(p.schedule.x==0)heat_cell(i,p.step.x,p.step.y,p.heat.z+.5*p.process.y*p.step.x);
-  else c[i].state=c[i].next;
+  else {c[i].state=c[i].next;joint[i].y=max(joint[i].y,joint[i].x*phase(i));}
   return;
  }
  int lane=int(gl_LocalInvocationID.x),n=p.dims.w;
@@ -374,6 +384,7 @@ void main(){
    int i=active_ids[n+row];
    vec4 u=c[i].state;
    vec3 momentum=fill(i)*center_velocity(i);
+   vec2 backing=joint[i].xy;
    for(int a=0;a<6;a++){
     int j=nb(i,a);float f=signed_flux(i,a);
     if(abs(f)<1e-14||j<0)continue;
@@ -383,13 +394,15 @@ void main(){
     d.y+=latent*(1.-phase(donor));
     u-=f*d;
     momentum-=f*center_velocity(donor);
+    backing-=f*joint[donor].xy/max(c[donor].state.x,1e-12);
    }
    c[i].next=u;
    c[i].pressure.xyz=momentum;
+   joint[i].zw=backing;
    if(any(isnan(u))||any(isinf(u))||u.x<-.0001||u.x>1.0001||u.y<-.0001)atomicOr(active_ids[3*n+1],1);
   }
   sync_field();
-  for(int row=lane;row<active_count;row+=64){int i=active_ids[n+row];c[i].state=c[i].next;}
+  for(int row=lane;row<active_count;row+=64){int i=active_ids[n+row];c[i].state=c[i].next;joint[i].xy=joint[i].zw;}
   sync_field();
   // Map flux-transported cell momentum to staggered velocity DOFs.
   // This is a collocated-to-MAC approximation, not a fully conservative
@@ -457,6 +470,9 @@ var pipeline:RID
 var buffer:RID
 var active_buffer:RID
 var checkpoint:RID
+var joint_buffer:RID
+var joint_checkpoint:RID
+var has_backing:bool=false
 var retries:int=0
 var last_cfl:float=0.0
 var bindings:RID
@@ -466,7 +482,7 @@ var error:String=""
 var last_ms:float=0.0
 var owner_thread:int=0
 
-func initialize(size:Vector3i,initial:PackedFloat32Array)->bool:
+func initialize(size:Vector3i,initial:PackedFloat32Array,backing_initial:PackedFloat32Array=PackedFloat32Array())->bool:
  dims=size;cells=size.x*size.y*size.z;owner_thread=OS.get_thread_caller_id()
  if initial.size()!=cells*4:error="VOF initial state size";return false
  rd=RenderingServer.create_local_rendering_device()
@@ -487,9 +503,16 @@ func initialize(size:Vector3i,initial:PackedFloat32Array)->bool:
  var active_zero:=PackedByteArray();active_zero.resize((cells*3+2)*4)
  active_buffer=rd.storage_buffer_create(active_zero.size(),active_zero)
  var active_uniform:=RDUniform.new();active_uniform.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;active_uniform.binding=1;active_uniform.add_id(active_buffer)
- var uniforms:Array[RDUniform]=[u,active_uniform]
+ var joints:=PackedFloat32Array();joints.resize(cells*4)
+ has_backing=backing_initial.size()==cells
+ if has_backing:
+  for i in range(cells):joints[i*4]=backing_initial[i]
+ joint_buffer=rd.storage_buffer_create(joints.size()*4,joints.to_byte_array())
+ joint_checkpoint=rd.storage_buffer_create(joints.size()*4)
+ var ju:=RDUniform.new();ju.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;ju.binding=2;ju.add_id(joint_buffer)
+ var uniforms:Array[RDUniform]=[u,active_uniform,ju]
  bindings=rd.uniform_set_create(uniforms,shader,0)
- if not pipeline.is_valid() or not buffer.is_valid() or not active_buffer.is_valid() or not checkpoint.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
+ if not pipeline.is_valid() or not buffer.is_valid() or not active_buffer.is_valid() or not checkpoint.is_valid() or not joint_buffer.is_valid() or not joint_checkpoint.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
  return true
 
 func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0.0,arc_x:float=0.0,arc_z:float=0.0,electrode_y:float=0.0,travel:float=0.0,feed:float=0.0,curvature:float=-1.0,heat:bool=false,adiabatic:bool=true,rod_x:float=-.9,rod_y:float=0.0)->bool:
@@ -497,9 +520,11 @@ func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0
  var start:int=Time.get_ticks_usec()
  var bytes:int=cells*32*4
  if rd.buffer_copy(buffer,checkpoint,0,0,bytes)!=OK:error="VOF checkpoint copy";return false
+ if rd.buffer_copy(joint_buffer,joint_checkpoint,0,0,cells*16)!=OK:error="VOF joint checkpoint";return false
  for attempt in range(5):
   if attempt>0:
    if rd.buffer_copy(checkpoint,buffer,0,0,bytes)!=OK:error="VOF rollback copy";return false
+   if rd.buffer_copy(joint_checkpoint,joint_buffer,0,0,cells*16)!=OK:error="VOF joint rollback";return false
    retries+=1
   if rd.buffer_clear(active_buffer,cells*3*4,8)!=OK:error="VOF diagnostic clear";return false
   var subdivisions:int=1<<attempt
@@ -512,6 +537,7 @@ func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0
    error="";return true
   print("VOF ROLLBACK | attempt ",attempt+1," | CFL ",last_cfl," | bounds flag ",diagnostics.decode_s32(4))
  if rd.buffer_copy(checkpoint,buffer,0,0,bytes)!=OK:error="VOF terminal rollback copy";return false
+ if rd.buffer_copy(joint_checkpoint,joint_buffer,0,0,cells*16)!=OK:error="VOF terminal joint rollback";return false
  rd.submit();rd.sync()
  error="VOF adaptive step rejected after five attempts (CFL %.5f)"%last_cfl
  return false
@@ -542,12 +568,17 @@ func read()->PackedFloat32Array:
  if rd==null:return PackedFloat32Array()
  return rd.buffer_get_data(buffer).to_float32_array()
 
+func read_joint()->PackedFloat32Array:
+ return rd.buffer_get_data(joint_buffer).to_float32_array() if rd!=null and has_backing else PackedFloat32Array()
+
 func close():
  if rd==null:return
  if bindings.is_valid():rd.free_rid(bindings)
  if buffer.is_valid():rd.free_rid(buffer)
  if active_buffer.is_valid():rd.free_rid(active_buffer)
  if checkpoint.is_valid():rd.free_rid(checkpoint)
+ if joint_buffer.is_valid():rd.free_rid(joint_buffer)
+ if joint_checkpoint.is_valid():rd.free_rid(joint_checkpoint)
  if pipeline.is_valid():rd.free_rid(pipeline)
  if shader.is_valid():rd.free_rid(shader)
  rd.free();rd=null
