@@ -152,6 +152,52 @@ static func coupled_cooling_boundary()->bool:
   if not ok:return false
  return true
 
+# Recompute the exact explicit boundary flux on the CPU from the old
+# cell field, independent of the GPU ledger and without sampling gaps.
+static func boundary_energy(data:PackedFloat32Array,dims:Vector3i,cell:int,dt:float)->float:
+ var f:float=clampf(data[cell*32],0.0,1.0)
+ if f<1e-8:return 0.0
+ var h:float=float(data[cell*32+1])/maxf(float(data[cell*32]),1e-12)
+ var t:float=20.0+h/.00506666667 if h<HS else (1370.0+80.0*clampf((h-HS)/(HL-HS),0.0,1.0) if h<HL else 1450.0+(h-HL)/.00506666667)
+ @warning_ignore("integer_division")
+ var q:=Vector3i(cell%dims.x,(cell/dims.x)%dims.y,cell/(dims.x*dims.y))
+ var area:float=0.0
+ for d:Vector3i in [Vector3i(1,0,0),Vector3i(-1,0,0),Vector3i(0,1,0),Vector3i(0,-1,0),Vector3i(0,0,1),Vector3i(0,0,-1)]:
+  var p:Vector3i=q+d
+  var neighbor:float=0.0
+  if p.x>=0 and p.y>=0 and p.z>=0 and p.x<dims.x and p.y<dims.y and p.z<dims.z:
+   neighbor=clampf(data[(p.x+dims.x*(p.y+dims.y*p.z))*32],0.0,1.0)
+  area+=maxf(0.0,pow(f,2.0/3.0)-pow(neighbor,2.0/3.0))
+ var kelvin:float=t+273.15
+ var flux:float=maxf(0.0,.35*5.670374419e-14*(pow(kelvin,4.0)-pow(293.15,4.0))+15.e-6*(t-20.0))
+ return flux*area*DX*DX*dt
+
+static func audit_boundary(before:PackedFloat32Array,after:PackedFloat32Array,dims:Vector3i,dt:float,stage:int,batch:int)->bool:
+ var n:int=dims.x*dims.y*dims.z
+ var expected_total:float=0.0
+ var actual_total:float=0.0
+ var worst:float=0.0
+ var worst_cell:int=-1
+ var worst_expected:float=0.0
+ var worst_actual:float=0.0
+ for i in range(n):
+  var expected:float=boundary_energy(before,dims,i,dt)
+  var actual:float=(float(after[i*32+29])-float(before[i*32+29]))*CV
+  expected_total+=expected
+  actual_total+=actual
+  var excess:float=actual-expected
+  if excess>worst:
+   worst=excess;worst_cell=i;worst_expected=expected;worst_actual=actual
+ # The GPU may cap cooling by available energy; it cannot exceed the
+ # flux computed from the old state. CFL subdivision uses intermediate
+ # states, so the caller audits unsplit intervals only.
+ if worst>maxf(.00001,worst_expected*.01) or actual_total>expected_total+maxf(.00005,expected_total*.01):
+  var old_cell:PackedFloat32Array=before.slice(worst_cell*32,worst_cell*32+32)
+  var new_cell:PackedFloat32Array=after.slice(worst_cell*32,worst_cell*32+32)
+  print("VOF BOUNDARY AUDIT FAIL | stage ",stage," batch ",batch," | total expected ",expected_total," actual ",actual_total," | cell ",worst_cell," expected ",worst_expected," actual ",worst_actual," | old ",old_cell," | new ",new_cell)
+  return false
+ return true
+
 static func weld()->bool:
  var dims:=Vector3i(14,10,12)
  var initial:PackedFloat32Array=plate(dims)
@@ -162,6 +208,9 @@ static func weld()->bool:
  var stage_name:Array[String]=["STATIONARY","AUTOGENOUS","FILLER","COOLING"]
  var stage_steps:Array[int]=[2048,512,512,512]
  var previous:Dictionary=before
+ var old_field:PackedFloat32Array=solver.read()
+ var audited:int=0
+ var skipped:int=0
  var ok:bool=true
  for stage in range(4):
   var started:int=Time.get_ticks_usec()
@@ -171,11 +220,20 @@ static func weld()->bool:
   var feed:float=4.0 if stage==2 else 0.0
   var hot:bool=stage!=3
   for batch in range(stage_steps[stage]/8):
+   var retries_before:int=solver.retries
    if not solver.step(DT,DX,9806.65,8,120.0 if hot else 0.0,10.0,x,z,tip,travel,feed,-1.0,hot,false):
+    print("VOF STEP FAIL | stage ",stage," batch ",batch," | ",solver.error)
     solver.close();return false
    x+=travel*8.0*DT
+   var new_field:PackedFloat32Array=solver.read()
+   if solver.retries==retries_before:
+    audited+=1
+    if not audit_boundary(old_field,new_field,dims,DT*8.0,stage,batch):
+     solver.close();return false
+   else:skipped+=1
+   old_field=new_field
    if batch%16==0 or batch==stage_steps[stage]/8-1:
-    previous=measure(solver.read(),dims)
+    previous=measure(new_field,dims)
     if not previous.get("valid",false):ok=false;break
     peak_molten=maxf(peak_molten,float(previous["molten"]))
     maximum_temp=maxf(maximum_temp,float(previous["peak"]))
@@ -186,6 +244,7 @@ static func weld()->bool:
    var captured:float=float(previous["injected"])
    print("VOF FILLER CAPTURE | requested mm3 ",requested," | captured mm3 ",captured," | fraction ",captured/requested)
    if captured<requested*.10:ok=false;break
+ print("VOF BOUNDARY AUDIT PASS | intervals ",audited," | subdivided intervals ",skipped)
  solver.close()
  # Require meaningful nonzero filler transfer; full bead calibration
  # remains a separate acceptance criterion.
