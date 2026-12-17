@@ -1077,6 +1077,22 @@ func sample(q:Vector3,field:Dictionary,fallback:Vector3)->Vector3:
     value+=Vector3(field[i])*w;weight+=w
  return value/weight if weight>1e-8 else fallback
 
+# Conservative numerical remap, not a physical repulsion force.
+# Pair corrections preserve volume-weighted centroid and leave energy,
+# momentum, material identity, and bin membership untouched.
+func regularize_pair(a:int,b:int,i:int):
+ if idx(cell(p[a]))!=i or idx(cell(p[b]))!=i or phase(h[a])<.5 or phase(h[b])<.5:return
+ var ma:float=vol[a];var mb:float=vol[b]
+ var d:Vector3=p[a]-p[b]
+ var dist:float=d.length()
+ var spacing:float=.325*(pow(ma,1.0/3.0)+pow(mb,1.0/3.0))
+ if dist>=spacing:return
+ var shift:Vector3=(d/dist if dist>1e-7 else Vector3.RIGHT)*minf(.025*DX,.25*(spacing-dist))
+ var qa:Vector3=p[a]+shift*(mb/(ma+mb))
+ var qb:Vector3=p[b]-shift*(ma/(ma+mb))
+ if inside(cell(qa)) and inside(cell(qb)) and idx(cell(qa))==i and idx(cell(qb))==i:
+  p[a]=qa;p[b]=qb
+
 func advect(dt:float):
  max_velocity=0.0
  var changed:=PackedInt32Array()
@@ -1105,6 +1121,11 @@ func advect(dt:float):
   # CFL is based on accepted particle velocity, not a rejected collision.
   max_velocity=maxf(max_velocity,speed.length())
   if idx(cell(p[j]))!=here:changed.append(j)
+ for i in liquid:
+  if phase(float(cell_heat[i])/float(density[i]))<.5:continue
+  var ids:Array=bins[i]
+  for a in range(ids.size()):
+   for b in range(a+1,mini(ids.size(),a+13)):regularize_pair(ids[a],ids[b],i)
  relocate(changed)
 
 # Return accepted mechanical step count, or -1 for an untouched CPU fallback.
@@ -1587,6 +1608,19 @@ static func validate_wetting()->bool:
  print("WETTING NORMAL PASS | 12 planar and inclined wall angle fixtures")
  return true
 
+static func validate_particle_remap()->bool:
+ var s:=new()
+ var q:=Vector3(7.8,6.3,7.8)
+ s.append_point(q,CELL_VOL*.25,HL,false)
+ s.append_point(q+Vector3(.005,0,0),CELL_VOL*.5,HL+1.0,true)
+ var before:Vector3=s.p[0]*s.vol[0]+s.p[1]*s.vol[1]
+ var energy:float=s.h[0]*s.vol[0]+s.h[1]*s.vol[1]
+ var distance:float=s.p[0].distance_to(s.p[1])
+ s.regularize_pair(0,1,s.idx(s.cell(q)))
+ if s.p[0].distance_to(s.p[1])<=distance or (s.p[0]*s.vol[0]+s.p[1]*s.vol[1]-before).length()>1e-6 or s.h[0]*s.vol[0]+s.h[1]*s.vol[1]!=energy:return false
+ print("PARTICLE REMAP PASS | pair spacing improved without changing centroid or enthalpy")
+ return true
+
 static func validate_viscosity()->bool:
  var cold:float=liquid_viscosity(1435.0)
  var middle:float=liquid_viscosity(1835.0)
@@ -1607,6 +1641,7 @@ static func validate_viscosity()->bool:
 
 static func validate_cpu()->bool:
  if not validate_viscosity():return false
+ if not validate_particle_remap():return false
  if not validate_wetting():return false
  if not validate_sparse():return false
  if not validate_refinement():return false
