@@ -1348,8 +1348,8 @@ void fragment(){
   if garage!=null:
    button(settings,"SOUND",func():garage.audio_muted=not garage.audio_muted)
    parameter(settings,"SHADE",0,6,1,0,func(value:float):garage.shade_level=int(value);garage.apply_shade())
-  if initial_groove:
-   particle_mode=true;volume_mesh.hide();particle_mesh.show();queue_particle_reset()
+  # Production workpiece shape is an initial condition, never a solver choice.
+  particle_mode=true;volume_mesh.hide();particle_mesh.show();queue_particle_reset()
  status=Label.new();layout.add_child(status);refresh()
 
 func parameter(parent:Control,name:String,lo:float,hi:float,increment:float,value:float,change:Callable)->SpinBox:
@@ -1413,11 +1413,11 @@ func stop_particle_worker():
  particle_shutdown=false
  particle_work=Callable()
 
-func particle_job(gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool,new_arc:bool,preheat:float):
+func particle_job(gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool,new_arc:bool,preheat:float,use_groove:bool):
  if reset or particle_worker_model==null:
   if particle_worker_model!=null:particle_worker_model.close_gpu()
   particle_worker_model=ParticleCFD.new()
-  particle_worker_model.reset(true)
+  particle_worker_model.reset(use_groove,use_groove)
   particle_worker_model.enable_gpu()
  var model=particle_worker_model
  if new_arc:model.arc_elapsed=0.0
@@ -1486,7 +1486,7 @@ func schedule_particle(dt:float)->int:
  # of wall time rather than consuming the entire simulation budget.
  var mesh_interval:float=clampf(particle_mesh_average_ms*.001/.15,.05,.15)
  var run_mesh:bool=reset or particle_mesh_due>=mesh_interval
- var work:=particle_job.bind(particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh,particle_new_arc,particle_preheat if production_mode else 0.0)
+ var work:=particle_job.bind(particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh,particle_new_arc,particle_preheat if production_mode else 0.0,initial_groove if production_mode else true)
  particle_result={}
  particle_work=work
  particle_busy=true
@@ -1684,6 +1684,9 @@ func orbit_input(event:InputEvent):
 # The visual arc gap follows the material surface; no AVC controller yet.
 func update_garage_pose():
  if garage==null or garage_closed:return
+ # A production scene has no legacy torch pose while its CFD initializes.
+ if particle_mode and not particle_ready:
+  garage.arc.hide();garage.arc_light.hide();return
  var z:float=(VolumeFluid.D-1)*.5
  var h:float=volume.column_sample(volume.column_height,volume.source_x,z)
  var x:float=(volume.source_x-(VolumeFluid.W-1)*.5)*VolumeFluid.MM_PER_CELL*.001
