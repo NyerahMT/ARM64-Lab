@@ -71,7 +71,15 @@ func publish_field():
   added_volume+=vof_data[b+30]*CELL_VOL
   total+=f*CELL_VOL;energy+=e*CELL_VOL
   if not is_finite(f) or not is_finite(e) or f<-.0001 or f>1.0001 or e<-.0001:
-   healthy=false;failure_reason="VOF unbounded cell %d"%i;return
+   healthy=false
+   failure_reason="VOF unbounded cell %d at %s: fill %.9f enthalpy density %.9f"%( [i,str(coord(i)),f,e] )
+   print("VOF BAD CELL | tick ",ticks," | x ",arc_x," | z ",arc_z," | cell ",i," | data ",vof_data.slice(b,b+32))
+   for direction in DIRS:
+    var q:Vector3i=coord(i)+direction
+    if inside(q):
+     var j:int=idx(q)*32
+     print("VOF BAD NEIGHBOR | ",q," | ",vof_data.slice(j,j+32))
+   return
   vof_fill[i]=clampf(f,0.0,1.0);vof_hot[i]=0.0
   if f<=1e-7:continue
   var c:Vector3i=coord(i)
