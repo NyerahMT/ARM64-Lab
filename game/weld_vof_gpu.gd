@@ -128,6 +128,32 @@ vec3 center_velocity(int i){
  return vec3(.5*(F(i,0)-F(i,1)),.5*(F(i,2)-F(i,3)),.5*(F(i,4)-F(i,5)));
 }
 float gas_p(int i,float ax){vec3 q=(vec3(xyz(i))+.5)*p.step.y;float gap=p.process.x-q.y-.5*p.step.y;float sig=.2+.6*max(gap,.25);vec2 r=q.xz-vec2(ax,p.heat.w);float arc=p.options.y>.5&&gap>0.?1.25663706212e-6*p.heat.x*p.heat.x/(8.*3.14159265*3.14159265*pow(sig*.001,2.))*exp(-dot(r,r)/(2.*sig*sig))*max(c[i].normal.y,0.):0.;return gamma(temp(i))*c[i].pressure.w+arc;}
+// Marangoni traction acts on the metal/gas interface, not exclusively
+// on cells with fractional occupancy. A full top cell can be exposed.
+vec3 surface_acceleration(int i){
+ if(!fluid(i))return vec3(0.);
+ float t=temp(i),dx=p.step.y;
+ vec3 grad=vec3(0.),exposure=vec3(0.);
+ float area=0.,f=fill(i);
+ for(int d=0;d<6;d++){
+  int j=nb(i,d);
+  if(j<0)continue; // closed outer computational boundary
+  float fj=fill(j);
+  float exposed=max(f-fj,0.);
+  exposure+=vec3(dirs[d])*exposed;
+  area+=exposed;
+  float tj=fj>1e-6?temp(j):t;
+  grad+=vec3(dirs[d])*(tj-t)/(2.*dx);
+ }
+ if(area<1e-6)return vec3(0.);
+ vec3 n=c[i].normal.xyz;
+ if(length(n)<1e-5)n=length(exposure)>1e-6?normalize(exposure):vec3(0,1,0);
+ vec3 tangential=grad-n*dot(grad,n);
+ // The liquid surface stress is applied over the resolved occupied
+ // control volume. The area proxy is bounded for small cut cells.
+ float area_per_volume=min(area/max(f,.25),3.);
+ return (-.00049*1000.)*tangential*area_per_volume*1e6/(rho*dx);
+}
 float signed_flux(int i,int a){return flux_at(i,a);}
 void mark_active(int i,int n){
  if(atomicCompSwap(active_ids[2*n+i],0,1)==0){int row=atomicAdd(active_count,1);active_ids[n+row]=i;}
@@ -235,11 +261,10 @@ void main(){
      convection+=abs(adv[axis])*(c[i].face[a]-upstream)/dx;
     }
     float force=(a==1?-p.step.z:0.)+mu/rho*1e6*lap/(dx*dx)-convection;
-    int l=fluid(i)?i:j;
-    vec3 gt=vec3(0);
-    for(int d=0;d<6;d++){int m=nb(l,d);gt+=vec3(dirs[d])*((fill(m)>1e-6?temp(m):t)-t)/(2.*dx);}
-    vec3 normal=c[l].normal.xyz;
-    if(fill(l)<.999)force+=(-.00049*1000.)*(gt-normal*dot(gt,normal))[a]*1e6/(rho*dx);
+    // Interpolate cell-centered surface traction to the shared MAC
+    // face; use the liquid side on a metal/gas face.
+    float wi=fluid(i)?1.:0.,wj=fluid(j)?1.:0.;
+    force+=(surface_acceleration(i)[a]+surface_acceleration(j)[a])/max(wi+wj,1.);
     v[a]=(v[a]+dt*force)*mob;
    }
    c[i].next=vec4(v,0.);
