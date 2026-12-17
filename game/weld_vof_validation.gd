@@ -121,6 +121,37 @@ static func cooling_boundary()->bool:
  print("VOF COOLING BOUNDARY ", "PASS" if ok else "FAIL"," | expected J ",expected," | actual J ",actual)
  return ok
 
+# A nonuniform solid coupon isolates the coupled arc/thermal boundary
+# before phase motion can change exposed area. Match the same analytical
+# loss whether the arc is on or off.
+static func coupled_cooling_boundary()->bool:
+ var dims:=Vector3i(14,10,12)
+ var initial:PackedFloat32Array=plate(dims)
+ var expected:float=0.0
+ for z in range(1,11):
+  for y in range(1,4):
+   for x in range(1,13):
+    var temperature:float=200.0+900.0*exp(-.15*(pow(float(x)-5.0,2.0)+pow(float(z)-5.0,2.0)))*float(y)/3.0
+    var index:int=(x+dims.x*(y+dims.y*z))*4
+    initial[index+1]=(temperature-20.0)*.00506666667
+    var faces:int=int(x==1)+int(x==12)+int(y==1)+int(y==3)+int(z==1)+int(z==10)
+    var kelvin:float=temperature+273.15
+    expected+=(.35*5.670374419e-14*(pow(kelvin,4.0)-pow(293.15,4.0))+15.e-6*(temperature-20.0))*float(faces)*DX*DX*DT*8.0
+ var before:Dictionary=initial_measure(initial,dims)
+ for hot in [false,true]:
+  var solver:=VOF.new()
+  if not solver.initialize(dims,initial):print("VOF COUPLED BOUNDARY DEVICE FAIL | ",solver.error);return false
+  if not solver.step(DT,DX,0.0,8,120.0 if hot else 0.0,10.0,3.75,4.5,5.0,0.0,0.0,-1.0,hot,false):
+   solver.close();return false
+  var after:Dictionary=measure(solver.read(),dims)
+  solver.close()
+  if not after.get("valid",false):return false
+  var actual:float=float(after["loss"])
+  var ok:bool=absf(actual-expected)<maxf(expected*.01,.00001) and conserved(before,after)
+  print("VOF COUPLED COOLING ", "PASS" if ok else "FAIL"," | arc ",hot," | expected J ",expected," | actual J ",actual)
+  if not ok:return false
+ return true
+
 static func weld()->bool:
  var dims:=Vector3i(14,10,12)
  var initial:PackedFloat32Array=plate(dims)
@@ -164,6 +195,7 @@ static func validate()->bool:
  if not droplet(1.0):return false
  if not droplet(1.15):return false
  if not cooling_boundary():return false
+ if not coupled_cooling_boundary():return false
  if not weld():return false
  print("VOF REFERENCE INVARIANTS PASS | diagnostic physics traces above; production backend not promoted")
  return true
