@@ -254,6 +254,8 @@ func check_game_fluid():
  # promotion. Keep the existing production routes under regression.
  if not preload("res://weld_vof_validation.gd").validate():
   push_error("GAME FLUID DEVICE FAIL: VOF reference invariants");get_tree().quit(1);return
+ if not preload("res://weld_vof_qualification.gd").validate():
+  push_error("GAME FLUID DEVICE FAIL: long-coupon VOF qualification");get_tree().quit(1);return
  if not preload("res://weld_particle_cfd.gd").validate_electrode():
   push_error("GAME FLUID DEVICE FAIL: electrode geometry");get_tree().quit(1);return
  if not preload("res://weld_particle_cfd.gd").validate_root_run(true):
