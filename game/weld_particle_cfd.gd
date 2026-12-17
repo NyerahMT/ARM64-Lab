@@ -7,7 +7,7 @@ extends RefCounted
 const ThermalGPU=preload("res://weld_particle_thermal_gpu.gd")
 const MotionGPU=preload("res://weld_particle_motion_gpu.gd")
 const DX:float=.75
-const NX:int=36
+const NX:int=84
 const NY:int=18
 const NZ:int=20
 const N:int=NX*NY*NZ
@@ -189,6 +189,12 @@ var arc_sigma_mm:float=1.4
 var arc_contact:bool=false
 var arc_trip_reason:String=""
 var arc_trip_gap_mm:float=0.0
+var avc_enabled:bool=false
+var avc_offset_mm:float=0.0
+var avc_filtered_gap_mm:float=2.0
+var avc_measured_voltage:float=0.0
+var avc_reference_voltage:float=0.0
+var travel_end_mm:float=(NX-3)*DX
 var cross_center_mm:float=0.0
 var rod_x_mm:float=-.9
 var rod_height_mm:float=0.0
@@ -295,6 +301,7 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  previous_mesh_density.clear();previous_mesh_hot.clear();mesh_vertices.clear();mesh_pose_cache.clear()
  mesh_reference_volume=-1.0;mesh_volume_residual=0.0;mesh_volume_shift_mm=0.0
  arc_z=JOINT_Z;arc_contact=false;arc_trip_reason="";arc_trip_gap_mm=0.0
+ avc_offset_mm=0.0;avc_filtered_gap_mm=gap_command_mm;avc_measured_voltage=0.0;avc_reference_voltage=0.0
  electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm
  rebuild_bins()
  update_electrode_geometry()
@@ -447,8 +454,21 @@ func stock_ray_mask(i:int)->int:
 static func footprint_sigma(gap:float)->float:
  return .2+.6*maxf(gap,.25)
 
+# Provisional voltage/gap response. Adjust the physical torch datum
+# with a finite actuator speed, never displace the metal.
+func advance_avc(dt:float,volts:float,heating:bool):
+ if not heating or dt<=0.0:return
+ avc_reference_voltage=volts
+ avc_filtered_gap_mm=lerpf(avc_filtered_gap_mm,arc_gap_mm,1.0-exp(-dt/.035))
+ avc_measured_voltage=maxf(0.0,volts+.8*(avc_filtered_gap_mm-gap_command_mm))
+ if not avc_enabled or arc_contact:return
+ var error_mm:float=(avc_reference_voltage-avc_measured_voltage)/.8
+ var speed:float=clampf(18.0*error_mm,-5.0,5.0)
+ avc_offset_mm=clampf(avc_offset_mm+speed*dt,-3.0,8.0)
+ update_electrode_geometry()
+
 func update_electrode_geometry():
- electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm
+ electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm+avc_offset_mm
  arc_foot_y_mm=height_at(arc_x,arc_z)
  # In an unchanged groove, the exact axis ray can reach the backing
  # even if neighboring beveled cells appear filled in a bilinear slice.
@@ -1479,6 +1499,7 @@ static func weave_position(seconds:float,width:float,speed:float,left:float,righ
  return width*.5-width*(t-right)/traverse
 
 func configure_operator(c:Dictionary):
+ avc_enabled=bool(c.get("avc",false))
  gap_command_mm=clampf(float(c.get("gap_mm",2.0)),.25,8.0)
  cross_center_mm=float(c.get("cross",0.0))
  rod_x_mm=float(c.get("rod_x",-.9));rod_height_mm=float(c.get("rod_y",0.0))
@@ -1506,7 +1527,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   interval=minf(interval,MAX_THERMAL_DISPLACEMENT_CELLS*DX/maxf(max_velocity,1.0))
   if heating and not traveling:interval=minf(interval,preheat_seconds-arc_elapsed)
   if traveling and travel_mm_s>0.0:
-   var remaining_travel:float=maxf(0.0,(NX-3)*DX-arc_x)
+   var remaining_travel:float=maxf(0.0,travel_end_mm-arc_x)
    if remaining_travel<1e-7:
     # Stop heat and feed at the programmed endpoint, even inside a job.
     heating=false;traveling=false;amps=0.0;volts=0.0;rod_ipm=0.0;pulse_pending=false
@@ -1529,8 +1550,9 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   # state before its heat has been applied. All deposited energy is
   # accounted for on the same interval as the subsequent transport.
   var old_x:float=arc_x
-  if traveling:arc_x=minf((NX-3)*DX,old_x+travel_mm_s*interval*.5)
+  if traveling:arc_x=minf(travel_end_mm,old_x+travel_mm_s*interval*.5)
   update_electrode_geometry()
+  advance_avc(interval,volts,heating)
   if heating and arc_contact:
    arc_trip_reason="TUNGSTEN CONTACT";arc_trip_gap_mm=arc_gap_mm
    heating=false;traveling=false;amps=0.0;actual_amps=0.0;volts=0.0;rod_ipm=0.0;pulse_pending=false
@@ -1547,7 +1569,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   pulse_pending=false
   var accepted:int=gpu_motion_step(interval,actual_amps,travel_mm_s if traveling else 0.0)
   if accepted>0:
-   if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*interval)
+   if traveling:arc_x=minf(travel_end_mm,arc_x+travel_mm_s*interval)
    if heating:arc_elapsed+=interval
    physical_steps+=accepted;steps+=accepted
    mechanical_left=0.0
@@ -1561,7 +1583,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
    var sub:float=minf(mechanical_left,minf(CAPILLARY_DT_MAX if not near_hot.is_empty() else DT_MAX,.35*DX/maxf(max_velocity,1.0)))
    classify();pressure_step(sub,actual_amps);advect(sub)
    motion_cpu_steps+=1
-   if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*sub)
+   if traveling:arc_x=minf(travel_end_mm,arc_x+travel_mm_s*sub)
    if heating:arc_elapsed+=sub
    mechanical_left-=sub;steps+=1;physical_steps+=1
    # Reject a numerically runaway state rather than hanging the worker.
@@ -1608,7 +1630,7 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   # frame jumps. Each physical step sees its correct continuous X.
   if heating and not traveling:sub=minf(sub,preheat_seconds-arc_elapsed)
   if traveling and travel_mm_s>0.0:
-   var remaining:float=maxf(0.0,(NX-3)*DX-arc_x)
+   var remaining:float=maxf(0.0,travel_end_mm-arc_x)
    if remaining<1e-7:
     heating=false;traveling=false;amps=0.0;volts=0.0;rod_ipm=0.0;pulse=false
    else:sub=minf(sub,remaining/travel_mm_s)
@@ -1622,6 +1644,7 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   if heating and oscillation_enabled:
    arc_z=clampf(JOINT_Z+cross_center_mm+weave_position(weave_time+sub*.5,oscillation_width_mm,oscillation_speed_mm_s,left_dwell,right_dwell),2.0*DX,(NZ-2)*DX)
   update_electrode_geometry()
+  advance_avc(sub,volts,heating)
   if heating and arc_contact:
    arc_trip_reason="TUNGSTEN CONTACT";arc_trip_gap_mm=arc_gap_mm
    heating=false;traveling=false;amps=0.0;actual_amps=0.0;volts=0.0;rod_ipm=0.0;pulse=false
@@ -1641,7 +1664,7 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   classify()
   pressure_step(sub,actual_amps)
   advect(sub)
-  if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*sub)
+  if traveling:arc_x=minf(travel_end_mm,arc_x+travel_mm_s*sub)
   if heating:arc_elapsed+=sub
   if heating and oscillation_enabled:weave_time+=sub
   left-=sub;steps+=1;physical_steps+=1
@@ -1662,6 +1685,7 @@ func presentation():
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy;copy.failure_reason=failure_reason
  copy.arc_trip_reason=arc_trip_reason;copy.arc_trip_gap_mm=arc_trip_gap_mm
+ copy.avc_enabled=avc_enabled;copy.avc_offset_mm=avc_offset_mm;copy.avc_filtered_gap_mm=avc_filtered_gap_mm;copy.avc_measured_voltage=avc_measured_voltage;copy.avc_reference_voltage=avc_reference_voltage;copy.travel_end_mm=travel_end_mm
  copy.max_velocity=max_velocity;copy.divergence=divergence;copy.mesh_dirty_cubes=mesh_dirty_cubes
  copy.subdivided_count=subdivided_count;copy.mesh_support_volume_error=mesh_support_volume_error
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
@@ -1778,6 +1802,9 @@ func plate_geometry_metrics(x_start:float,x_end:float)->Dictionary:
 static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_settings:bool=false,test_current:float=-1.0)->bool:
  var model:=new()
  model.reset(use_groove,use_groove)
+ # Preserve the former short-coupon travel target in legacy regression.
+ model.travel_end_mm=24.75
+ model.avc_enabled=use_groove
  var label:String="ROOT" if use_groove else ("PLATE MID INPUT" if test_current>0.0 else ("PLATE LOW INPUT" if user_settings else "PLATE"))
  var initial_height:float=model.height_at(model.arc_x,model.arc_z)
  if not use_groove and absf(initial_height-model.plate_top)>.001:return false
@@ -1812,7 +1839,7 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
   var before_drop:float=model.dropped_time
   var was_hot:bool=model.arc_elapsed>=preheat
   var tick_start:int=Time.get_ticks_usec()
-  var at_end:bool=model.arc_x>=(NX-3)*DX-1e-7
+  var at_end:bool=model.arc_x>=model.travel_end_mm-1e-7
   if at_end and endpoint_time<0.0:endpoint_time=requested
   model.advance(1.0/60.0,0.0 if at_end else current,10.0,0.0 if at_end else feed,.889,false,travel_ipm*25.4/60.0,preheat)
   if use_gpu and was_hot:
