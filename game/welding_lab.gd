@@ -252,6 +252,8 @@ func check_game_fluid():
   push_error("GAME FLUID DEVICE FAIL: production GPU flat welding");get_tree().quit(1);return
  if not preload("res://weld_particle_cfd.gd").validate_root_run(true,false,true):
   push_error("GAME FLUID DEVICE FAIL: low heat input flat welding and endpoint cooldown");get_tree().quit(1);return
+ if not preload("res://weld_particle_cfd.gd").validate_root_run(true,false,true,100.0):
+  push_error("GAME FLUID DEVICE FAIL: controlled 100A plate comparison");get_tree().quit(1);return
  var fixture=preload("res://game_fluid.gd").new()
  add_child(fixture)
  if not fixture.ready_gpu:
@@ -623,10 +625,18 @@ func check_game_fluid():
  if station.particle_model.motion_gpu_steps<12 or station.particle_model.motion_cpu_steps>0:
   push_error("GAME FLUID DEVICE FAIL: flat GPU motion did not execute");get_tree().quit(1);return
  print("PRODUCTION PLATE GPU WORKER PASS | heat ",station.particle_model.gpu_steps," | motion ",station.particle_model.motion_gpu_steps)
+ if not is_instance_valid(station.operator_panel) or station.operator_panel.knobs.size()!=2:
+  push_error("GAME FLUID DEVICE FAIL: operator pendant not mounted");get_tree().quit(1);return
  station.toggle_travel()
  if station.travel_mode or not station.arc_on:
   push_error("GAME FLUID DEVICE FAIL: production hold must preserve arc");get_tree().quit(1);return
  station.arc_on=false
+ station.set_operator_value("rod_x",-.05);station.set_operator_value("rod_y",.02)
+ station.apply_operator_jog(Vector2(1,0),Vector2.ZERO,.05)
+ station.schedule_particle(0.0);station.collect_particle(true)
+ if absf(station.particle_model.rod_x_mm+1.27)>.0001 or absf(station.particle_model.rod_height_mm-.508)>.0001 or absf(station.particle_model.arc_z-7.6)>.0001:
+  push_error("GAME FLUID DEVICE FAIL: physical pendant commands");get_tree().quit(1);return
+ print("PRODUCTION OPERATOR PASS | independent torch and wire commands delivered to shared CFD")
  station.close_garage();menu.return_home()
  menu.select_joint(true);menu.open_weld()
  station=menu.station;station.set_process(false)
