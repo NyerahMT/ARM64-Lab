@@ -1,0 +1,277 @@
+extends RefCounted
+# Persistent GPU finite-volume reference for metal/void free-surface flow.
+# State: occupied fraction, enthalpy per full cell volume, filler fraction,
+# ever-molten material fraction. Momentum lives on positive cell faces.
+# First-order bounded donor flux reference, NOT geometric PLIC or a
+# calibrated production welding model. All fields remain device-resident
+# between batches; only the diagnostic readback is exposed.
+const SOURCE:String="""#version 450
+layout(local_size_x=64) in;
+struct Cell {
+ vec4 state; // occupied fraction, energy J/mm3(cell), filler, fused
+ vec4 face;  // u at +x,+y,+z faces, mm/s
+ vec4 next;
+ vec4 normal;
+ vec4 flux;
+ vec4 work; // donor/receiver factors
+ vec4 pressure; // p, rhs, inverse diag, curvature
+};
+layout(set=0,binding=0,std430) coherent buffer Field { Cell c[]; };
+layout(push_constant,std430) uniform Params {
+ ivec4 dims; // xyz, n
+ vec4 step; // dt, dx, gravity, substeps
+ vec4 heat; // current A, voltage V, arc x, arc z
+ vec4 process; // electrode y, travel mm/s, rod mm3/s, constant curvature (-1: estimated)
+ vec4 options; // elapsed, heat on, closed adiabatic, wire x offset
+} p;
+const float hs=6.84,hl=9.25955556,cap=.00506666667,rho=7000.;
+const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
+shared float residual[64];
+shared float rhs_scale;
+shared int converged;
+int at(ivec3 q){if(any(lessThan(q,ivec3(0)))||any(greaterThanEqual(q,p.dims.xyz)))return -1;return q.x+p.dims.x*(q.y+p.dims.y*q.z);}
+ivec3 xyz(int i){return ivec3(i%p.dims.x,(i/p.dims.x)%p.dims.y,i/(p.dims.x*p.dims.y));}
+int nb(int i,int a){return at(xyz(i)+dirs[a]);}
+float fill(int i){return i<0?0.:clamp(c[i].state.x,0.,1.);}
+float enthalpy(int i){return i<0?0.:c[i].state.y/max(c[i].state.x,1e-12);}
+float phase(int i){return clamp((enthalpy(i)-hs)/(hl-hs),0.,1.);}
+float temp(int i){float e=enthalpy(i);return e<hs?20.+e/cap:(e<hl?1370.+80.*phase(i):1450.+(e-hl)/cap);}
+bool fluid(int i){return i>=0&&fill(i)>1e-6&&phase(i)>.01;}
+bool solid(int i){return i<0||(fill(i)>1e-6&&!fluid(i));}
+float mobility(int i){float f=phase(i);return 1./(1.+p.step.x*5e6*(1.-f)*(1.-f)/(rho*(f*f*f+.001)));}
+float face_mob(int a,int b){if(solid(a)||solid(b)||(!fluid(a)&&!fluid(b)))return 0.;if(fluid(a)&&fluid(b)){float x=mobility(a),y=mobility(b);return 2.*x*y/max(x+y,1e-12);}return fluid(a)?mobility(a):mobility(b);}
+float F(int i,int a){if(i<0)return 0.;if((a&1)==0)return c[i].face[a/2];int j=nb(i,a);return j>=0?-c[j].face[a/2]:0.;}
+float flux_at(int i,int a){if(i<0)return 0.;if((a&1)==0)return c[i].flux[a/2];int j=nb(i,a);return j>=0?-c[j].flux[a/2]:0.;}
+void sync_field(){memoryBarrierBuffer();barrier();}
+float conductivity(float t){float k=t+273.15;return .001*mix(10.865+.014*k,5.5357+.0131*k,clamp((t-1370.)/80.,0.,1.));}
+float gamma(float t){return max(.6,1.5-.00049*(t-1450.));}
+float smooth_fill(int i){if(i<0)return 0.;float v=.5*fill(i);for(int a=0;a<6;a++)v+=fill(nb(i,a))/12.;return v;}
+vec3 gradient(int i){vec3 v=vec3(0);for(int a=0;a<6;a++)v+=vec3(dirs[a])*smooth_fill(nb(i,a));return v/(2.*p.step.y);}
+float gas_p(int i,float ax){vec3 q=(vec3(xyz(i))+.5)*p.step.y;float gap=p.process.x-q.y-.5*p.step.y;float sig=.2+.6*max(gap,.25);vec2 r=q.xz-vec2(ax,p.heat.w);float arc=p.options.y>.5&&gap>0.?1.25663706212e-6*p.heat.x*p.heat.x/(8.*3.14159265*3.14159265*pow(sig*.001,2.))*exp(-dot(r,r)/(2.*sig*sig))*max(c[i].normal.y,0.):0.;return gamma(temp(i))*c[i].pressure.w+arc;}
+float signed_flux(int i,int a){return flux_at(i,a);}
+void main(){
+ int lane=int(gl_LocalInvocationID.x),n=p.dims.w;
+ float dt=p.step.x,dx=p.step.y,cv=dx*dx*dx;
+ for(int iteration=0;iteration<int(p.step.w);iteration++){
+  float ax=p.heat.z+p.process.y*(float(iteration)+.5)*dt;
+  // Symmetric heat exchange, surface radiation and normalized incident
+  // Gaussian flux. No heat redistribution into remaining isolated cells.
+  for(int i=lane;i<n;i+=64){
+   vec4 u=c[i].state;float f=fill(i);
+   if(f<1e-8){c[i].next=u;continue;}
+   float t=temp(i),delta=0.,area=0.;
+   for(int a=0;a<6;a++){
+    int j=nb(i,a);float fj=fill(j);area+=max(0.,pow(f,2./3.)-pow(fj,2./3.));
+    if(fj<1e-8)continue;
+    float k=conductivity(t),kj=conductivity(temp(j));
+    float conduct=min(2.*k*kj/(k+kj)*dx*pow(min(f,fj),2./3.),.12*min(f,fj)*cv*cap/dt);
+    delta+=conduct*(temp(j)-t)*dt/cv;
+   }
+   if(p.options.z<.5){
+    float tk=t+273.15;
+    delta-=(.35*5.670374419e-8*(pow(tk,4.)-pow(293.15,4.))+15.*(t-20.))*dx*dx*1e-6*area*dt/cv;
+   }
+   if(p.options.y>.5){
+    ivec3 q=xyz(i);float y=(float(q.y)+1.)*dx;
+    if(y<p.process.x){
+     float coverage=f;float transmission=1.;
+     for(int h=q.y+1;h<p.dims.y;h++){
+      if((float(h)+.5)*dx>=p.process.x)break;
+      transmission*=1.-fill(at(ivec3(q.x,h,q.z)));
+     }
+     float sig=.2+.6*max(p.process.x-y,.25);
+     vec2 r=(vec2(q.x,q.z)+.5)*dx-vec2(ax,p.heat.w);
+     float w=dx*dx/(6.28318530718*sig*sig)*exp(-dot(r,r)/(2.*sig*sig));
+     delta+=.60*p.heat.x*p.heat.y*w*transmission*coverage*dt/cv;
+    }
+   }
+   c[i].next=vec4(u.x,max(0.,u.y+delta),u.z,max(u.w,u.x*phase(i)));
+  }
+  sync_field();
+  for(int i=lane;i<n;i+=64)c[i].state=c[i].next;
+  sync_field();
+  // A separate phase field controls porous resistance; occupied metal
+  // remains metal when it freezes. Only the liquid fraction can leave.
+  for(int i=lane;i<n;i+=64){
+   vec3 g=gradient(i);c[i].normal=vec4(length(g)>1e-8?-normalize(g):vec3(0),0.);
+  }
+  sync_field();
+  for(int i=lane;i<n;i+=64){
+   float k=0.;for(int a=0;a<6;a++){int j=nb(i,a);if(j>=0)k+=dot(c[j].normal.xyz,vec3(dirs[a]));}
+   k=clamp(k/(2.*dx*.001),-2./(dx*.001),2./(dx*.001));
+   c[i].pressure=vec4(0,0,0,p.process.w>=0.?p.process.w:k);
+   // Staggered predictor. The old face field is read before any face is
+   // replaced. Viscous diffusion is explicit and applied on face DOFs.
+   vec3 v=c[i].face.xyz;
+   for(int a=0;a<3;a++){
+    int j=nb(i,a*2);float mob=face_mob(i,j);
+    if(mob<=0.){v[a]=0.;continue;}
+    float lap=0.;for(int d=0;d<6;d++){int kidx=nb(i,d);lap+=(kidx>=0?c[kidx].face[a]:0.)-c[i].face[a];}
+    float t=fluid(i)?temp(i):temp(j);
+    float mu=.0076*exp(5500.*(1./(max(t,1435.)+273.15)-1./1708.15));
+    float force=(a==1?-p.step.z:0.)+mu/rho*1e6*lap/(dx*dx);
+    int l=fluid(i)?i:j;
+    vec3 gt=vec3(0);
+    for(int d=0;d<6;d++){int m=nb(l,d);gt+=vec3(dirs[d])*((fill(m)>1e-6?temp(m):t)-t)/(2.*dx);}
+    vec3 normal=c[l].normal.xyz;
+    if(fill(l)<.999)force+=(-.00049*1000.)*(gt-normal*dot(gt,normal))[a]*1e6/(rho*dx);
+    v[a]=(v[a]+dt*force)*mob;
+   }
+   c[i].next=vec4(v,0.);
+  }
+  sync_field();
+  for(int i=lane;i<n;i+=64)c[i].face=c[i].next;
+  sync_field();
+  // Pressure on cell centers, velocity at shared faces. A free-surface
+  // pressure jump and projection use the identical face coefficient.
+  float alpha=dt*1e6/(rho*dx);
+  float scale=0.;
+  for(int i=lane;i<n;i+=64)if(fluid(i)){
+   float div=0.,diag=0.,boundary=0.;
+   for(int a=0;a<6;a++){
+    int j=nb(i,a);float mob=face_mob(i,j);diag+=mob;div+=F(i,a);
+    if(mob>0.&&!fluid(j))boundary+=mob*gas_p(i,ax);
+   }
+   c[i].pressure.y=boundary-div/alpha;c[i].pressure.z=diag>0.?1./diag:0.;
+   scale=max(scale,abs(c[i].pressure.y));
+  }
+  residual[lane]=scale;barrier();
+  for(int st=32;st>0;st/=2){if(lane<st)residual[lane]=max(residual[lane],residual[lane+st]);barrier();}
+  if(lane==0){rhs_scale=max(residual[0],1.);converged=0;}barrier();
+  for(int sweep=0;sweep<96;sweep++){
+   for(int parity=0;parity<2;parity++){
+    for(int i=lane;i<n;i+=64)if(fluid(i)){
+     ivec3 q=xyz(i);if(((q.x+q.y+q.z)&1)!=parity)continue;
+     float sum=c[i].pressure.y;
+     for(int a=0;a<6;a++){int j=nb(i,a);if(fluid(j))sum+=face_mob(i,j)*c[j].pressure.x;}
+     c[i].pressure.x=mix(c[i].pressure.x,sum*c[i].pressure.z,1.35);
+    }sync_field();
+   }
+   if((sweep&7)==7){
+    float err=0.;
+    for(int i=lane;i<n;i+=64)if(fluid(i)&&c[i].pressure.z>0.){
+     float sum=c[i].pressure.y;
+     for(int a=0;a<6;a++){int j=nb(i,a);if(fluid(j))sum+=face_mob(i,j)*c[j].pressure.x;}
+     err=max(err,abs(sum-c[i].pressure.x/c[i].pressure.z)/rhs_scale);
+    }
+    residual[lane]=err;barrier();
+    for(int st=32;st>0;st/=2){if(lane<st)residual[lane]=max(residual[lane],residual[lane+st]);barrier();}
+    if(lane==0)converged=residual[0]<.001?1:0;barrier();if(converged==1)break;
+   }
+  }
+  for(int i=lane;i<n;i+=64)for(int a=0;a<3;a++){
+   int j=nb(i,2*a);float mob=face_mob(i,j);
+   if(mob<=0.){c[i].face[a]=0.;c[i].flux[a]=0.;continue;}
+   float pi=fluid(i)?c[i].pressure.x:gas_p(j,ax);
+   float pj=fluid(j)?c[j].pressure.x:gas_p(i,ax);
+   float u=c[i].face[a]-alpha*mob*(pj-pi);
+   c[i].face[a]=u;
+   int donor=u>=0.?i:j;
+   // First-order conservative donor-cell VOF. A bounded swept slab
+   // replaces particle scatter/gather; PLIC is a future refinement.
+   c[i].flux[a]=fluid(donor)?sign(u)*min(abs(u)*dt/dx,.35)*fill(donor):0.;
+  }
+  sync_field();
+  // Conservative multi-pass flux correction: no clipping/creating fill.
+  for(int pass=0;pass<16;pass++){
+   for(int i=lane;i<n;i+=64){
+    float outgoing=0.,incoming=0.;
+    for(int a=0;a<6;a++){float f=signed_flux(i,a);outgoing+=max(f,0.);incoming+=max(-f,0.);}
+    float available=fill(i)*phase(i);
+    c[i].work=vec4(outgoing>0.?min(1.,available/outgoing):1.,incoming>0.?min(1.,max(0.,1.-fill(i)+outgoing)/incoming):1.,0.,0.);
+   }
+   sync_field();
+   for(int i=lane;i<n;i+=64)for(int a=0;a<3;a++){
+    int j=nb(i,a*2);if(j<0)continue;
+    float f=c[i].flux[a];int donor=f>=0.?i:j,receiver=f>=0.?j:i;
+    c[i].flux[a]=f*min(c[donor].work.x,c[receiver].work.y);
+   }
+   sync_field();
+  }
+  // Same antisymmetric face flux transports volume, enthalpy and
+  // material provenance. Frozen material is never advected by itself.
+  for(int i=lane;i<n;i+=64){
+   vec4 u=c[i].state;
+   for(int a=0;a<6;a++){
+    int j=nb(i,a);float f=signed_flux(i,a);
+    if(abs(f)<1e-14||j<0)continue;
+    int donor=f>=0.?i:j;
+    vec4 d=c[donor].state/max(c[donor].state.x,1e-12);
+    u-=f*d;
+   }
+   // Cold filler is introduced only at the current exposed molten
+   // contact column. This is a contact source, not a resolved rod tip.
+   if(p.options.y>.5&&p.process.z>0.&&fluid(i)){
+    ivec3 q=xyz(i);int above=nb(i,2);
+    vec2 xy=(vec2(q.x,q.z)+.5)*dx;
+    vec2 r=xy-vec2(ax+p.options.w,p.heat.w);
+    if(abs(r.x)<.5*dx&&abs(r.y)<.5*dx&&fill(above)<.01){
+     float amount=min(max(0.,1.-u.x),p.process.z*dt/cv);
+     float capacity=max(0.,u.y/hs-u.x);
+     amount=min(amount,capacity);
+     u.x+=amount;u.z+=amount;
+    }
+   }
+   c[i].next=u;
+  }
+  sync_field();
+  for(int i=lane;i<n;i+=64)c[i].state=c[i].next;
+  sync_field();
+ }
+}
+"""
+var rd:RenderingDevice
+var shader:RID
+var pipeline:RID
+var buffer:RID
+var bindings:RID
+var dims:Vector3i
+var cells:int=0
+var error:String=""
+var last_ms:float=0.0
+var owner_thread:int=0
+
+func initialize(size:Vector3i,initial:PackedFloat32Array)->bool:
+ dims=size;cells=size.x*size.y*size.z;owner_thread=OS.get_thread_caller_id()
+ if initial.size()!=cells*4:error="VOF initial state size";return false
+ rd=RenderingServer.create_local_rendering_device()
+ if rd==null:error="VOF device unavailable";return false
+ var src:=RDShaderSource.new();src.source_compute=SOURCE
+ var spirv:RDShaderSPIRV=rd.shader_compile_spirv_from_source(src)
+ if spirv==null:error="VOF shader compilation unavailable";close();return false
+ if not spirv.compile_error_compute.is_empty():error=spirv.compile_error_compute;close();return false
+ shader=rd.shader_create_from_spirv(spirv)
+ if not shader.is_valid():error="VOF shader creation";close();return false
+ pipeline=rd.compute_pipeline_create(shader)
+ var packed:=PackedFloat32Array();packed.resize(cells*28)
+ for i in range(cells):
+  for j in range(4):packed[i*28+j]=initial[i*4+j]
+ buffer=rd.storage_buffer_create(packed.size()*4,packed.to_byte_array())
+ var u:=RDUniform.new();u.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;u.binding=0;u.add_id(buffer)
+ bindings=rd.uniform_set_create([u],shader,0)
+ if not pipeline.is_valid() or not buffer.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
+ return true
+
+func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0.0,arc_x:float=0.0,arc_z:float=0.0,electrode_y:float=0.0,travel:float=0.0,feed:float=0.0,curvature:float=-1.0,heat:bool=false,adiabatic:bool=true,rod_x:float=-.9)->bool:
+ if rd==null or OS.get_thread_caller_id()!=owner_thread or steps<1 or steps>32:error="VOF dispatch arguments";return false
+ var start:int=Time.get_ticks_usec()
+ var constants:PackedByteArray=PackedInt32Array([dims.x,dims.y,dims.z,cells]).to_byte_array()
+ constants.append_array(PackedFloat32Array([dt,dx,gravity,float(steps),amps,volts,arc_x,arc_z,electrode_y,travel,feed,curvature,0.0,1.0 if heat else 0.0,1.0 if adiabatic else 0.0,rod_x]).to_byte_array())
+ var list:int=rd.compute_list_begin()
+ rd.compute_list_bind_compute_pipeline(list,pipeline);rd.compute_list_bind_uniform_set(list,bindings,0)
+ rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,1,1,1)
+ rd.compute_list_end();rd.submit();rd.sync()
+ last_ms=float(Time.get_ticks_usec()-start)*.001
+ return true
+
+func read()->PackedFloat32Array:
+ if rd==null:return PackedFloat32Array()
+ return rd.buffer_get_data(buffer).to_float32_array()
+
+func close():
+ if rd==null:return
+ if bindings.is_valid():rd.free_rid(bindings)
+ if buffer.is_valid():rd.free_rid(buffer)
+ if pipeline.is_valid():rd.free_rid(pipeline)
+ if shader.is_valid():rd.free_rid(shader)
+ rd.free();rd=null
