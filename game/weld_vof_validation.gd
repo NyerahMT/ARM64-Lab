@@ -180,14 +180,26 @@ static func audit_boundary(before:PackedFloat32Array,after:PackedFloat32Array,di
  var worst_cell:int=-1
  var worst_expected:float=0.0
  var worst_actual:float=0.0
+ var max_loss:float=0.0
+ var max_cell:int=0
+ var max_temp:float=20.0
+ var max_temp_cell:int=0
  for i in range(n):
   var expected:float=boundary_energy(before,dims,i,dt)
   var actual:float=(float(after[i*32+29])-float(before[i*32+29]))*CV
   expected_total+=expected
   actual_total+=actual
+  if actual>max_loss:max_loss=actual;max_cell=i
+  var occupancy:float=float(before[i*32])
+  if occupancy>1e-8:
+   var h:float=float(before[i*32+1])/occupancy
+   var t:float=20.0+h/.00506666667 if h<HS else (1370.0+80.0*clampf((h-HS)/(HL-HS),0.0,1.0) if h<HL else 1450.0+(h-HL)/.00506666667)
+   if t>max_temp:max_temp=t;max_temp_cell=i
   var excess:float=actual-expected
   if excess>worst:
    worst=excess;worst_cell=i;worst_expected=expected;worst_actual=actual
+ if batch%16==0 or actual_total>.1 or max_temp>2500.0:
+  print("VOF BOUNDARY DETAIL | stage ",stage," batch ",batch," expected J ",expected_total," actual J ",actual_total," max C ",max_temp," max temp cell ",max_temp_cell," occupancy ",before[max_temp_cell*32]," energy ",before[max_temp_cell*32+1]," max loss J ",max_loss," cell ",max_cell," occupancy ",before[max_cell*32]," energy ",before[max_cell*32+1])
  # The GPU may cap cooling by available energy; it cannot exceed the
  # flux computed from the old state. CFL subdivision uses intermediate
  # states, so the caller audits unsplit intervals only.
@@ -232,11 +244,10 @@ static func weld()->bool:
      solver.close();return false
    else:skipped+=1
    old_field=new_field
-   if batch%16==0 or batch==stage_steps[stage]/8-1:
-    previous=measure(new_field,dims)
-    if not previous.get("valid",false):ok=false;break
-    peak_molten=maxf(peak_molten,float(previous["molten"]))
-    maximum_temp=maxf(maximum_temp,float(previous["peak"]))
+   previous=measure(new_field,dims)
+   if not previous.get("valid",false):ok=false;break
+   peak_molten=maxf(peak_molten,float(previous["molten"]))
+   maximum_temp=maxf(maximum_temp,float(previous["peak"]))
   print("VOF "+stage_name[stage]+" TRACE | peak liquid mm3 ",peak_molten," | peak C ",maximum_temp," | wall ms ",(Time.get_ticks_usec()-started)*.001," | ",previous)
   if not ok or not conserved(before,previous):ok=false;break
   if stage==2:
