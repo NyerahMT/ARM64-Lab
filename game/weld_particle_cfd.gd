@@ -1040,7 +1040,7 @@ static func validate_root_run(use_gpu:bool=false)->bool:
   if model.backing[j]!=0 and model.ever_molten[j]!=0:fused_backing+=1
  var simulated:float=requested-model.dropped_time
  var ms:float=(Time.get_ticks_usec()-started)*.001
- print("ROOT WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error)
+ print("ROOT WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error," | refined stock ",model.subdivided_count," | thermal batches ",model.thermal_batches)
  if not model.healthy or fused_backing<=0 or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:return false
  if use_gpu:
   if model.gpu_steps!=model.thermal_steps or model.thermal_batches<=0 or model.thermal_batches>=model.physical_steps or not model.gpu_error.is_empty():
@@ -1050,8 +1050,40 @@ static func validate_root_run(use_gpu:bool=false)->bool:
  print("ROOT WELD PASS | cold-start preheat, backed fusion, actual travel and deposited filler")
  return true
 
+static func validate_refinement()->bool:
+ var model:=new()
+ model.reset(true,true)
+ var selected:int=-1
+ for j in range(model.stock_count):
+  if absf(model.vol[j]-CELL_VOL)<1e-10 and model.backing[j]==0:
+   selected=j;break
+ if selected<0:return false
+ var base:Array=model.mesh_arrays()
+ if base.is_empty():return false
+ var pos:Vector3=model.p[selected]
+ var total:float=model.vol[selected]
+ model.h[selected]=HL
+ model.rebuild_bins()
+ var before:int=model.p.size()
+ model.subdivide_mobile_stock()
+ if model.subdivided_count!=1 or model.p.size()!=before+3:return false
+ var mass:float=model.vol[selected]
+ var moment:Vector3=model.p[selected]*mass
+ var energy:float=mass*model.h[selected]
+ for j in range(before,model.p.size()):
+  mass+=model.vol[j];moment+=model.p[j]*model.vol[j];energy+=model.vol[j]*model.h[j]
+ if absf(mass-total)>1e-10 or (moment/mass-pos).length()>1e-6 or absf(energy-total*HL)>1e-9:return false
+ var cached:Array=model.mesh_arrays()
+ var dirty:int=model.mesh_dirty_cubes
+ model.previous_mesh_density.clear()
+ var rebuilt:Array=model.mesh_arrays()
+ if cached.is_empty() or cached!=rebuilt or dirty>=model.mesh_dirty_cubes:return false
+ print("MOBILE STOCK PASS | four subcell packets | exact mass, centroid and enthalpy | incremental cubes ",dirty," / ",model.mesh_dirty_cubes)
+ return true
+
 static func validate_cpu()->bool:
  if not validate_sparse():return false
+ if not validate_refinement():return false
  if not validate_root_run():return false
  var s:=new()
  s.reset(true)
