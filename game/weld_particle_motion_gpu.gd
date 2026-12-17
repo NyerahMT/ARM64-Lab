@@ -137,6 +137,13 @@ float packing_target(int i){
 }
 float face(int i,int a){return a<4?g[i].a[a]:g[i].b[a-4];}
 float ext(int i,int a){return a<4?g[i].pa[a]:g[i].pb[a-4];}
+// Lowest-order H(div) reconstruction: normal velocity is shared across
+// each cell face, and the within-cell divergence equals the projected
+// face flux. Do not transport material using a collocated FLIP residual.
+vec3 transport_velocity(vec3 q,int i){
+ vec3 f=clamp(q/p.timing.x-vec3(coord(i)+p.offset.xyz),0.,1.);
+ return vec3(mix(-face(i,1),face(i,0),f.x),mix(-face(i,3),face(i,2),f.y),mix(-face(i,5),face(i,4),f.z));
+}
 void syncgrid(){memoryBarrierBuffer();barrier();}
 void main(){
  int lane=int(gl_LocalInvocationID.x),n=p.dims.w,m=p.offset.w;
@@ -330,9 +337,14 @@ void main(){
    int i=g[row].info.z;
    vec3 u=vec3(0);ivec3 c=coord(i);
    for(int a=0;a<6;a++){
-    int j=idx(c+dirs[a]);if(wall(j))continue;
-    float pj=liquid(j)?g[j].eq.z:ext(i,a);
-    float speed=face(i,a)-alpha*mobility(i,j)*(pj-g[i].eq.z);
+    int j=idx(c+dirs[a]);
+    float speed=0.;
+    if(!wall(j)){
+     float pj=liquid(j)?g[j].eq.z:ext(i,a);
+     speed=face(i,a)-alpha*mobility(i,j)*(pj-g[i].eq.z);
+    }
+    // Store the actual projected face velocity for material transport.
+    if(a<4)g[i].a[a]=speed;else g[i].b[a-4]=speed;
     u+=vec3(dirs[a])*speed*.5;
    }
    g[i].vel.xyz=u;
@@ -359,14 +371,18 @@ void main(){
    // velocity. The pressure solve already includes implicit porous drag.
    blend*=g[here].normal.w;
    vec3 speed=mix(pic,pt[j].vh.xyz+pic-old,blend);
-   vec3 next=q+speed*dt;
+   vec3 transport=transport_velocity(q,here);
+   vec3 midpoint=q+.5*dt*transport;
+   int midcell=cell(midpoint);
+   if(liquid(midcell))transport=transport_velocity(midpoint,midcell);
+   vec3 next=q+transport*dt;
    for(int a=0;a<3;a++){
     vec3 candidate=q;candidate[a]=next[a];
-    if(wall(cell(candidate)))speed[a]=0.;else q=candidate;
+    if(wall(cell(candidate))){speed[a]=0.;transport[a]=0.;}else q=candidate;
    }
    if(any(isnan(q))||any(isinf(q))||any(isnan(speed))||any(isinf(speed)))atomicOr(failed,1);
    pt[j].pv.xyz=q;pt[j].vh.xyz=speed;
-   localmax=max(localmax,length(speed));
+   localmax=max(localmax,max(length(speed),length(transport)));
   }
   syncgrid();
   // Conservative subcell particle regularization: only separate
