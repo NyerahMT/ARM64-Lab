@@ -1,4 +1,5 @@
 extends VBoxContainer
+const CFD=preload("res://weld_particle_cfd.gd")
 # Reuse the original operator widgets without reviving the legacy solver.
 class AxisKnob extends Control:
  var deflection:Vector2=Vector2.ZERO
@@ -301,7 +302,7 @@ func refresh_plot():
   duration=maxf(.1,2.0*(2.0*w/maxf(speed,.004)+l+r));low=-maxf(.01,w*.6);high=-low;unit="in"
   for i in range(121):
    var t:float=duration*float(i)/120.0
-   points.append(Vector2(t,station.ParticleCFD.weave_position(t,w,speed,l,r)))
+   points.append(Vector2(t,CFD.weave_position(t,w,speed,l,r)))
  elif editing in ["current","background","pps","duty"] and station.operator_settings["pulse"]:
   var hz:float=station.operator_value("pps");var duty:float=station.operator_value("duty")*.01
   var peak:float=station.volume.amps;var base:float=minf(peak,station.operator_value("background"))
