@@ -1068,6 +1068,8 @@ var particle_sim_seconds:float=0.0
 var particle_realtime:float=0.0
 var particle_worker_error:bool=false
 var particle_mesh:MeshInstance3D
+var particle_material:ShaderMaterial
+var particle_blend:float=1.0
 var particle_button:Button
 var particle_mesh_clock:float=0.0
 var particle_last_mesh_ms:float=0.0
@@ -1233,9 +1235,9 @@ func _ready():
  if garage!=null:volume.source_x=5.0
  volume_mesh=MeshInstance3D.new();scene.add_child(volume_mesh)
  particle_mesh=MeshInstance3D.new();scene.add_child(particle_mesh);particle_mesh.hide()
- var particle_mat:=StandardMaterial3D.new()
- particle_mat.vertex_color_use_as_albedo=true;particle_mat.metallic=.85;particle_mat.roughness=.36
- particle_mesh.material_override=particle_mat
+ particle_material=ShaderMaterial.new()
+ particle_material.shader=preload("res://weld_molten_surface.gdshader")
+ particle_mesh.material_override=particle_material
  volume_mat=ShaderMaterial.new()
  var volume_shader:=Shader.new()
  volume_shader.code="""shader_type spatial;
@@ -1509,6 +1511,8 @@ func collect_particle(block:bool=false,discard:bool=false):
   var data:Array=result["arrays"]
   if not data.is_empty():mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,data)
   particle_mesh.mesh=mesh
+  particle_blend=0.0
+  particle_material.set_shader_parameter("snapshot_mix",particle_blend)
   particle_last_mesh_ms=float(result["mesh_ms"])
   particle_mesh_average_ms=lerpf(particle_mesh_average_ms,particle_last_mesh_ms,.2)
   rate_meshes+=1
@@ -1519,6 +1523,7 @@ func queue_particle_reset():
  particle_needs_reset=true;particle_ready=false;particle_worker_error=false
  particle_requested_x=4.5 if travel_mode or production_mode else ParticleCFD.NX*ParticleCFD.DX*.5
  particle_mesh.mesh=null
+ particle_blend=1.0
  particle_mesh_due=.10
  particle_pose_valid=false;particle_mesh_average_ms=0.0
  particle_sim_seconds=0.0;particle_realtime=0.0;particle_wall_clock=0.0;particle_new_arc=false
@@ -1889,6 +1894,9 @@ func advance_clock(dt:float)->int:
 
 func _process(dt:float):
  particle_pose_dt=clampf(dt,0.0,.1)
+ if is_instance_valid(particle_material) and particle_blend<1.0:
+  particle_blend=minf(1.0,particle_blend+dt/.045)
+  particle_material.set_shader_parameter("snapshot_mix",particle_blend)
  if is_instance_valid(operator_panel):operator_panel.drive(dt)
  collect_mesh()
  collect_particle()
