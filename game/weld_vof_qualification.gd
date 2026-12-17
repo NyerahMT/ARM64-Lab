@@ -41,6 +41,20 @@ static func run_case(label:String,groove:bool,amps:float,volts:float,travel_ipm:
    if samples>0:max_jump=maxf(max_jump,absf(h-previous))
    if h>.02:positive+=1
    previous=h;samples+=1
+ if groove:
+  # Export actual cell occupancy, historical melt and filler fractions
+  # across the completed root, excluding the active puddle.
+  for x in range(ceili((start_x+model.DX)/model.DX),floori((model.arc_x-model.DX)/model.DX)+1):
+   var section:Array=[]
+   for y in range(model.NY-1,-1,-1):
+    var row:Array=[]
+    for z in range(model.NZ):
+     var i:int=model.idx(Vector3i(x,y,z))
+     var b:int=i*32
+     if model.vof_data.size()==model.N*32:
+      row.append([snappedf(model.vof_data[b],.001),snappedf(model.vof_data[b+2],.001),snappedf(model.vof_data[b+3],.001)])
+    section.append(row)
+   print("VOF ROOT SECTION | x mm ",(float(x)+.5)*model.DX," | dx mm ",model.DX," | fill/filler/melt ",JSON.stringify(section))
  var mesh:Array=model.mesh_arrays()
  var wall_ms:float=(Time.get_ticks_usec()-started)*.001
  var okay:bool=model.healthy and model.arc_trip_reason.is_empty() and actual_distance>=distance-.01 and max_molten>0 and model.mass_error<.02 and model.energy_error<.10 and not mesh.is_empty() and capture>.50
