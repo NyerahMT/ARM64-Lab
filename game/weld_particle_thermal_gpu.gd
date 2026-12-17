@@ -11,6 +11,7 @@ layout(push_constant,std430) uniform Params {
  int nx; int ny; int nz; int n;
  float dt; float dx; float cv; float power;
  float cap; float hs; float hl; float k;
+ int reset_history; int pad0; int pad1; int pad2;
 } p;
 float temperature(float h){
  if(h<p.hs)return 20.0+h/p.cap;
@@ -25,7 +26,7 @@ const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,
 void main(){
  int i=int(gl_GlobalInvocationID.x);if(i>=p.n)return;
  vec4 c=u[i];
- if(c.x<=0.0){v[i]=c;return;}
+ if(c.x<=0.0){v[i]=vec4(0.0);return;}
  ivec3 q=ivec3(i%p.nx,(i/p.nx)%p.ny,i/(p.nx*p.ny));
  float t=temperature(c.y/c.x);float delta=0.0;int exposed=0;
  for(int a=0;a<6;a++){
@@ -40,7 +41,7 @@ void main(){
  float loss=(0.35*5.670374419e-8*(tk2*tk2-amb2*amb2)+15.0*(t-20.0))*p.dx*p.dx*1e-6*float(exposed)*p.dt;
  loss=clamp(loss,0.0,max(0.0,c.y+delta));
  float energy=max(0.0,c.y+delta-loss+p.power*p.dt*source[i]);
- v[i]=vec4(c.x,energy,c.z+loss,max(c.w,energy/c.x));
+ v[i]=vec4(c.x,energy,(p.reset_history!=0?0.0:c.z)+loss,max(p.reset_history!=0?c.y/c.x:c.w,energy/c.x));
 }
 """
 var rd:RenderingDevice
@@ -117,8 +118,10 @@ func solve(input:PackedFloat32Array,source:PackedFloat32Array,nx:int,ny:int,nz:i
  if list<0:
   error="GPU compute list creation failed";return PackedFloat32Array()
  rd.compute_list_bind_compute_pipeline(list,pipeline)
- rd.compute_list_set_push_constant(list,constants,constants.size())
+ constants.append_array(PackedInt32Array([0,0,0,0]).to_byte_array())
  for i in range(steps):
+  constants.encode_s32(48,1 if i==0 else 0)
+  rd.compute_list_set_push_constant(list,constants,constants.size())
   rd.compute_list_bind_uniform_set(list,sets[i%2],0)
   rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1)
   if i+1<steps:rd.compute_list_add_barrier(list)
