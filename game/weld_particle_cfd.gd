@@ -539,8 +539,14 @@ func source_weights(power:float)->Dictionary:
    for sy in range(sy_start,-1,-1):
     var y:float=(float(sy)+.5)*DX*.5
     if y>=electrode_y_mm:continue
-    var lateral:Vector2=current_arc+direction*footprint_sigma(electrode_y_mm-y)
-    var q:=Vector3(lateral.x,y,lateral.y)
+    # Intersect the flat stock surface at its actual height, not at
+    # the midpoint of the first subsurface sampling slab. The latter
+    # artificially broadens the incident Gaussian even on cold plate.
+    var ray_y:float=y
+    if not groove and y<plate_top and y+DX*.5>=plate_top and electrode_y_mm>plate_top:
+     ray_y=plate_top-1e-5
+    var lateral:Vector2=current_arc+direction*footprint_sigma(electrode_y_mm-ray_y)
+    var q:=Vector3(lateral.x,ray_y,lateral.y)
     var c:Vector3i=cell(q)
     if not inside(c):break
     var i:int=idx(c)
