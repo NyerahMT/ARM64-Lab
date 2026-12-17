@@ -23,7 +23,7 @@ layout(push_constant,std430) uniform Params {
  vec4 step; // dt, dx, gravity, substeps
  vec4 heat; // current A, voltage V, arc x, arc z
  vec4 process; // electrode y, travel mm/s, rod mm3/s, constant curvature (-1: estimated)
- vec4 options; // elapsed, heat on, closed adiabatic, wire x offset
+ vec4 options; // rod height relative to contact, heat on, adiabatic, wire x
 } p;
 const float hs=6.84,hl=9.26014815,cap=.00506666667,rho=7000.;
 const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
@@ -297,23 +297,53 @@ void main(){
     vec4 d=c[donor].state/max(c[donor].state.x,1e-12);
     u-=f*d;
    }
-   // Cold filler is introduced only at the current exposed molten
-   // contact column. This is a contact source, not a resolved rod tip.
-   if(p.options.y>.5&&p.process.z>0.&&fluid(i)){
-    ivec3 q=xyz(i);int above=nb(i,2);
-    vec2 xy=(vec2(q.x,q.z)+.5)*dx;
-    vec2 r=xy-vec2(ax+p.options.w,p.heat.w);
-    if(abs(r.x)<.5*dx&&abs(r.y)<.5*dx&&fill(above)<.01){
-     float amount=min(max(0.,1.-u.x),p.process.z*dt/cv);
-     float capacity=max(0.,u.y/hs-u.x);
-     amount=min(amount,capacity);
-     u.x+=amount;u.z+=amount;c[i].ledger.z+=amount;
-    }
-   }
    c[i].next=u;
   }
   sync_field();
   for(int i=lane;i<n;i+=64)c[i].state=c[i].next;
+  sync_field();
+  // One rod, one volume budget. A completely filled molten surface
+  // cell must grow into the void above it, not reject all filler.
+  // Select the closest exposed liquid contact to the commanded tip.
+  // Transfer existing superheat/latent enthalpy into the added cold
+  // metal. No external energy or duplicated feed is introduced.
+  if(lane==0&&p.options.y>.5&&p.process.z>0.&&abs(p.options.x)<=dx*.75){
+   vec2 tip=vec2(ax+p.options.w,p.heat.w);
+   ivec2 base=ivec2(floor(tip/dx));
+   int donor=-1;float best=1e20;
+   for(int dz=-1;dz<=1;dz++)for(int xx=-1;xx<=1;xx++){
+    ivec2 col=base+ivec2(xx,dz);
+    vec2 off=(vec2(col)+.5)*dx-tip;
+    if(length(off)>dx*1.25)continue;
+    for(int y=p.dims.y-2;y>=1;y--){
+     int i=at(ivec3(col.x,y,col.y));
+     if(fill(i)<1e-5)continue;
+     int j=nb(i,2);
+     if(fluid(i)&&phase(i)>.15&&fill(j)<.9999){
+      float excess=c[i].state.y-fill(i)*hs;
+      if(excess>1e-6&&dot(off,off)<best){best=dot(off,off);donor=i;}
+     }
+     break;
+    }
+   }
+   if(donor>=0){
+    float amount=p.process.z*dt/cv;
+    float available=max(0.,c[donor].state.y-fill(donor)*hs);
+    float local=min(amount,min(max(0.,1.-fill(donor)),available/hs));
+    c[donor].state.x+=local;c[donor].state.z+=local;c[donor].ledger.z+=local;
+    amount-=local;
+    int receiver=nb(donor,2);
+    if(receiver>=0&&amount>0.&&(!solid(receiver)||fill(receiver)<1e-5)){
+     float melt_h=hs+.1*(hl-hs);
+     available=max(0.,c[donor].state.y-fill(donor)*hs);
+     float transferred=min(amount,min(max(0.,1.-fill(receiver)),available/melt_h));
+     float energy=transferred*melt_h;
+     c[donor].state.y-=energy;
+     c[receiver].state.x+=transferred;c[receiver].state.y+=energy;
+     c[receiver].state.z+=transferred;c[receiver].ledger.z+=transferred;
+    }
+   }
+  }
   sync_field();
  }
 }
@@ -351,11 +381,11 @@ func initialize(size:Vector3i,initial:PackedFloat32Array)->bool:
  if not pipeline.is_valid() or not buffer.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
  return true
 
-func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0.0,arc_x:float=0.0,arc_z:float=0.0,electrode_y:float=0.0,travel:float=0.0,feed:float=0.0,curvature:float=-1.0,heat:bool=false,adiabatic:bool=true,rod_x:float=-.9)->bool:
+func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0.0,arc_x:float=0.0,arc_z:float=0.0,electrode_y:float=0.0,travel:float=0.0,feed:float=0.0,curvature:float=-1.0,heat:bool=false,adiabatic:bool=true,rod_x:float=-.9,rod_y:float=0.0)->bool:
  if rd==null or OS.get_thread_caller_id()!=owner_thread or steps<1 or steps>32:error="VOF dispatch arguments";return false
  var start:int=Time.get_ticks_usec()
  var constants:PackedByteArray=PackedInt32Array([dims.x,dims.y,dims.z,cells]).to_byte_array()
- constants.append_array(PackedFloat32Array([dt,dx,gravity,float(steps),amps,volts,arc_x,arc_z,electrode_y,travel,feed,curvature,0.0,1.0 if heat else 0.0,1.0 if adiabatic else 0.0,rod_x]).to_byte_array())
+ constants.append_array(PackedFloat32Array([dt,dx,gravity,float(steps),amps,volts,arc_x,arc_z,electrode_y,travel,feed,curvature,rod_y,1.0 if heat else 0.0,1.0 if adiabatic else 0.0,rod_x]).to_byte_array())
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipeline);rd.compute_list_bind_uniform_set(list,bindings,0)
  rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,1,1,1)
