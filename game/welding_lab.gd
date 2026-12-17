@@ -246,6 +246,8 @@ func check_chunk_mesh(puddle)->bool:
  return not expected.is_empty() and actual==expected
 
 func check_game_fluid():
+ if not preload("res://weld_vof_surface.gd").validate():
+  push_error("GAME FLUID DEVICE FAIL: VOF surface conservation");get_tree().quit(1);return
  # New free-surface candidate must pass its own invariants before any
  # promotion. Keep the existing production routes under regression.
  if not preload("res://weld_vof_validation.gd").validate():
@@ -693,7 +695,7 @@ func check_game_fluid():
  var start_x:float=station.particle_model.arc_x
  var hot_start:int=0
  var hot_sim:float=0.0
- for i in range(78):
+ for i in range(240):
   if i%12==0:station.particle_mesh_due=.2
   station.schedule_particle(1.0/60.0);station.collect_particle(true)
   if not station.particle_model.healthy:
@@ -703,12 +705,25 @@ func check_game_fluid():
   if i==50:
    var elapsed:float=(Time.get_ticks_usec()-vof_start)*.001
    print("PRODUCTION VOF MATCHED PERF | simulated s ",station.particle_sim_seconds," | wall ms ",elapsed," | RT percent ",100000.0*station.particle_sim_seconds/maxf(elapsed,1.0))
- var hot_ms:float=(Time.get_ticks_usec()-hot_start)*.001
- print("PRODUCTION VOF HOT PERF | simulated s ",station.particle_sim_seconds-hot_sim," | wall ms ",hot_ms," | RT percent ",100000.0*(station.particle_sim_seconds-hot_sim)/maxf(hot_ms,1.0))
+  if i==77:
+   var hot_ms:float=(Time.get_ticks_usec()-hot_start)*.001
+   print("PRODUCTION VOF HOT PERF | simulated s ",station.particle_sim_seconds-hot_sim," | wall ms ",hot_ms," | RT percent ",100000.0*(station.particle_sim_seconds-hot_sim)/maxf(hot_ms,1.0))
  var vof_model=station.particle_model
  print("PRODUCTION VOF TRACE | simulated s ",station.particle_sim_seconds," | wall ms ",(Time.get_ticks_usec()-vof_start)*.001," | peak C ",vof_model.peak_temp," | liquid cells ",vof_model.liquid_count," | filler mm3 ",vof_model.added_volume," | uncaptured mm3 ",vof_model.uncaptured_volume," | travel mm ",vof_model.arc_x-start_x," | mass err ",vof_model.mass_error," | energy err ",vof_model.energy_error," | residual ",vof_model.projection_residual)
  if vof_model.gpu_steps<=0 or vof_model.motion_batches<=0 or vof_model.added_volume<=.01 or vof_model.arc_x<=start_x+.1 or station.particle_mesh.mesh==null or station.particle_mesh.mesh.get_surface_count()==0:
   push_error("GAME FLUID DEVICE FAIL: VOF actual gameplay melting and deposition");get_tree().quit(1);return
+ # Score the trailing bead itself, not merely whether a drop entered.
+ var heights:PackedFloat32Array=vof_model.column_data.get("height",PackedFloat32Array())
+ var count:int=0;var positive:int=0;var depression:float=0.0;var crown:float=0.0;var max_step:float=0.0
+ var last:float=vof_model.plate_top
+ var z:int=floori(vof_model.arc_z/vof_model.DX)
+ for x in range(ceili((start_x+vof_model.DX)/vof_model.DX),floori((vof_model.arc_x-2.0*vof_model.DX)/vof_model.DX)+1):
+  var h:float=.5*(heights[x+vof_model.NX*z]+heights[x+vof_model.NX*(z-1)])
+  var d:float=h-vof_model.plate_top
+  if d>.05:positive+=1
+  if count>0:max_step=maxf(max_step,absf(h-last))
+  depression=maxf(depression,-d);crown=maxf(crown,d);last=h;count+=1
+ print("PRODUCTION VOF BEAD TRACE | trail samples ",count," | reinforced samples ",positive," | depression mm ",depression," | crown mm ",crown," | adjacent height jump mm ",max_step," | gap columns ",vof_model.column_data.get("gap_columns",-1)," | unsupported mm3 ",vof_model.column_data.get("unsupported",-1)," | surface fallback meshes ",vof_model.surface_fallbacks," | capture fraction ",vof_model.added_volume/maxf(vof_model.added_volume+vof_model.uncaptured_volume,1e-8))
  print("PRODUCTION VOF WORKER PASS | full coupon, actual melting, moving arc, filler capture, persistent GPU and mesh")
  station.arc_on=false
  station.close_garage();menu.return_home()
