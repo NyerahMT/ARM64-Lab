@@ -248,6 +248,8 @@ func check_chunk_mesh(puddle)->bool:
 func check_game_fluid():
  if not preload("res://weld_particle_cfd.gd").validate_root_run(true):
   push_error("GAME FLUID DEVICE FAIL: production GPU root welding");get_tree().quit(1);return
+ if not preload("res://weld_particle_cfd.gd").validate_root_run(true,false):
+  push_error("GAME FLUID DEVICE FAIL: production GPU flat welding");get_tree().quit(1);return
  var fixture=preload("res://game_fluid.gd").new()
  add_child(fixture)
  if not fixture.ready_gpu:
@@ -607,9 +609,18 @@ func check_game_fluid():
  menu.open_weld()
  var station=menu.station
  station.set_process(false);station.async_enabled=false
- if menu.mode!="WELD" or not station.production_mode or station.particle_mode or station.mode_button.visible or station.physics_button.visible or station.particle_button.visible or station.volume.amps!=135.0 or station.volume.volts!=11.5 or station.volume.rod_ipm!=24.0:
+ station.schedule_particle(0.0);station.collect_particle(true)
+ if menu.mode!="WELD" or not station.production_mode or not station.particle_mode or not station.particle_ready or station.particle_model.groove or station.particle_model.backing_enabled or station.particle_mesh.mesh==null or station.volume_mesh.visible or station.mode_button.visible or station.physics_button.visible or station.particle_button.visible or station.volume.amps!=135.0 or station.volume.volts!=11.5 or station.volume.rod_ipm!=24.0:
   push_error("GAME FLUID DEVICE FAIL: production plate route or setpoints");get_tree().quit(1);return
- station.arc_on=true
+ station.arc_on=true;station.particle_new_arc=true
+ for i in range(180):
+  station.schedule_particle(1.0/60.0);station.collect_particle(true)
+  if not station.particle_model.healthy or not station.particle_model.gpu_error.is_empty() or not station.particle_model.motion_error.is_empty():
+   push_error("GAME FLUID DEVICE FAIL: production flat GPU worker");get_tree().quit(1);return
+  if station.particle_model.motion_gpu_steps>=12:break
+ if station.particle_model.motion_gpu_steps<12 or station.particle_model.motion_cpu_steps>0:
+  push_error("GAME FLUID DEVICE FAIL: flat GPU motion did not execute");get_tree().quit(1);return
+ print("PRODUCTION PLATE GPU WORKER PASS | heat ",station.particle_model.gpu_steps," | motion ",station.particle_model.motion_gpu_steps)
  station.toggle_travel()
  if station.travel_mode or not station.arc_on:
   push_error("GAME FLUID DEVICE FAIL: production hold must preserve arc");get_tree().quit(1);return
@@ -618,7 +629,7 @@ func check_game_fluid():
  menu.select_joint(true);menu.open_weld()
  station=menu.station;station.set_process(false)
  station.schedule_particle(0.0);station.collect_particle(true)
- if not station.particle_mode or not station.particle_ready or not station.particle_model.healthy or station.particle_mesh.mesh==null or station.particle_model.p.is_empty() or station.particle_button.visible:
+ if not station.particle_mode or not station.particle_ready or not station.particle_model.healthy or not station.particle_model.groove or not station.particle_model.backing_enabled or station.particle_mesh.mesh==null or station.particle_model.p.is_empty() or station.particle_button.visible:
   push_error("GAME FLUID DEVICE FAIL: production groove route");get_tree().quit(1);return
  # Verify repeated dispatches through the exact persistent production
  # worker, including owner-thread reset and orderly teardown.
