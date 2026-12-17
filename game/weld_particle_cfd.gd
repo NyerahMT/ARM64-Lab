@@ -30,6 +30,7 @@ const DGAMMA_DT:float=-.00049
 const MU:float=.0067
 const MUSHY_CONSTANT:float=5e6
 var pressure_mobility:Dictionary={}
+var support_delta:Dictionary={}
 const G:float=9806.65
 const DT_MAX:float=.002
 # Fixed physical packing relaxation time. The prior 0.1/dt term
@@ -600,10 +601,44 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
 
 func fraction(i:int)->float:
  return clampf(float(density.get(i,0.0))/CELL_VOL,0.0,1.0)
+func support_volume(i:int)->float:
+ return maxf(0.0,float(density.get(i,0.0))+float(support_delta.get(i,0.0)))
+
+func smooth_support(i:int)->float:
+ if i<0:return 0.0
+ var q:float=.5*clampf(support_volume(i)/CELL_VOL,0.0,1.0)
+ for axis in range(6):
+  var j:int=adjacent(i,axis)
+  if j>=0:q+=clampf(support_volume(j)/CELL_VOL,0.0,1.0)/12.0
+ return q
+
 func normal_at(i:int)->Vector3:
  if i<0:return Vector3.ZERO
- var grad:=Vector3(fraction(adjacent(i,0))-fraction(adjacent(i,1)),fraction(adjacent(i,2))-fraction(adjacent(i,3)),fraction(adjacent(i,4))-fraction(adjacent(i,5)))
+ var grad:=Vector3(smooth_support(adjacent(i,0))-smooth_support(adjacent(i,1)),smooth_support(adjacent(i,2))-smooth_support(adjacent(i,3)),smooth_support(adjacent(i,4))-smooth_support(adjacent(i,5)))
  return -grad.normalized()
+
+func rebuild_pressure_support():
+ support_delta.clear()
+ for i in near_hot:
+  for j in bins[i]:
+   if phase(h[j])<.05:continue
+   support_delta[i]=float(support_delta.get(i,0.0))-vol[j]
+   var q:Vector3=p[j]/DX-Vector3.ONE*.5
+   var b:=Vector3i(floori(q.x),floori(q.y),floori(q.z))
+   var f:Vector3=q-Vector3(b)
+   var ids:=PackedInt32Array()
+   var shares:=PackedFloat64Array()
+   var total:float=0.0
+   for z in range(2):
+    for y in range(2):
+     for x in range(2):
+      var c:Vector3i=b+Vector3i(x,y,z)
+      if not inside(c):continue
+      var w:float=(f.x if x==1 else 1.0-f.x)*(f.y if y==1 else 1.0-f.y)*(f.z if z==1 else 1.0-f.z)
+      ids.append(idx(c));shares.append(w);total+=w
+   for k in range(ids.size()):
+    var n:int=ids[k]
+    support_delta[n]=float(support_delta.get(n,0.0))+vol[j]*shares[k]/maxf(total,1e-12)
 func is_wall(i:int)->bool:
  return i<0 or (bins.has(i) and not liquid.has(i))
 
@@ -669,6 +704,7 @@ func contact_normal(i:int,n:Vector3)->Vector3:
 
 func classify():
  subdivide_mobile_stock()
+ rebuild_pressure_support()
  liquid.clear();solid.clear();old_velocity.clear();velocity.clear();weights.clear()
  moving_ids.clear()
  hot_cells=near_hot.size()
@@ -939,7 +975,7 @@ func pressure_step(dt:float,amps:float):
    div+=float(face_velocity[key]);count+=mobility
    if row_by_cell.has(j):links[row*6+axis]=int(row_by_cell[j])
    else:boundary+=mobility*float(external.get(key,0.0))
-  var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/PACKING_RELAX_S
+  var target:float=maxf(0.0,support_volume(i)/CELL_VOL-1.0)*DX/PACKING_RELAX_S
   rhs[row]=boundary-(div-target)/alpha
   inv_diag[row]=1.0/float(count) if count>0 else 0.0
  for iteration in range(24):
@@ -965,7 +1001,7 @@ func pressure_step(dt:float,amps:float):
     speed=float(face_velocity[key])-alpha*face_mobility(i,j)*(pj-float(pressure[i]))
    div+=speed;corrected+=Vector3(DIRS[axis])*speed*.5
   velocity[i]=corrected
-  var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/PACKING_RELAX_S
+  var target:float=maxf(0.0,support_volume(i)/CELL_VOL-1.0)*DX/PACKING_RELAX_S
   divergence=maxf(divergence,absf(div-target)/DX)
 
 func sample(q:Vector3,field:Dictionary,fallback:Vector3)->Vector3:
@@ -1322,6 +1358,48 @@ static func validate_sparse()->bool:
  print("SPARSE ACTIVATION PASS | exact conductive exchange J ",expected," | hysteresis and incremental relocation")
  return true
 
+# Quantify the actual reconstructed surface, not merely the integral
+# of the density field. Values are diagnostics pending physical calibration.
+func plate_geometry_metrics(x_start:float,x_end:float)->Dictionary:
+ var fields:Array=density_field()
+ var f:PackedFloat32Array=fields[0]
+ var deep_voids:int=0
+ var gaps:int=0
+ var max_drop:float=0.0
+ var max_rise:float=0.0
+ var max_step:float=0.0
+ var last:float=plate_top
+ var samples:int=0
+ var xlo:int=maxi(2,ceili(x_start/DX))
+ var xhi:int=mini(NX-3,floori((x_end-DX)/DX))
+ var zlo:int=maxi(2,floori(arc_z/DX)-2)
+ var zhi:int=mini(NZ-3,floori(arc_z/DX)+2)
+ for z in range(zlo,zhi+1):
+  last=plate_top
+  for x in range(xlo,xhi+1):
+   var top:float=plate_bottom
+   var found:bool=false
+   for y in range(NY-2,0,-1):
+    var i:int=idx(Vector3i(x,y,z))
+    if not found and f[i]>=.5:
+     top=(float(y)+.5+clampf((f[i]-.5)/maxf(f[i]-f[i+NX],1e-8),0.0,1.0))*DX
+     found=true
+    var cy:float=(float(y)+.5)*DX
+    if cy>=plate_bottom+DX and cy<=plate_top-DX and f[i]<.5:deep_voids+=1
+   if not found:gaps+=1
+   max_drop=maxf(max_drop,plate_top-top);max_rise=maxf(max_rise,top-plate_top)
+   if x>xlo:max_step=maxf(max_step,absf(top-last))
+   last=top;samples+=1
+ var arrays:Array=mesh_arrays()
+ var signed_volume:float=0.0
+ if not arrays.is_empty():
+  var vertices:PackedVector3Array=arrays[Mesh.ARRAY_VERTEX]
+  var indices:PackedInt32Array=arrays[Mesh.ARRAY_INDEX]
+  for i in range(0,indices.size(),3):
+   signed_volume+=vertices[indices[i]].dot(vertices[indices[i+1]].cross(vertices[indices[i+2]]))/6.0
+  signed_volume=absf(signed_volume)/pow(.08/1.5,3.0)
+ return {"samples":samples,"deep_void_voxels":deep_voids,"empty_columns":gaps,"max_depression_mm":max_drop,"max_reinforcement_mm":max_rise,"max_adjacent_step_mm":max_step,"mesh_volume_mm3":signed_volume,"material_volume_mm3":initial_volume+added_volume}
+
 static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
  var model:=new()
  model.reset(use_groove,use_groove)
@@ -1343,11 +1421,15 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
  # Cold stock, real arc energy, no manufactured molten particles.
  # Verify preheat does not advance travel and the subsequent heated
  # travel actually captures filler while conserving the metal and heat.
- for frame in range(180 if use_gpu else 84):
+ # Long, slower flat run exercises accumulated heat and the complete
+ # bead track rather than only the first few millimeters.
+ var frames:int=(720 if not use_groove else 180) if use_gpu else 84
+ var travel_ipm:float=7.1 if use_groove else 4.0
+ for frame in range(frames):
   var before_drop:float=model.dropped_time
   var was_hot:bool=model.arc_elapsed>=preheat
   var tick_start:int=Time.get_ticks_usec()
-  model.advance(1.0/60.0,120.0,10.0,30.0,.889,false,7.1*25.4/60.0,preheat)
+  model.advance(1.0/60.0,120.0,10.0,30.0,.889,false,travel_ipm*25.4/60.0,preheat)
   if use_gpu and was_hot:
    heat_pack+=model.thermal_pack_ms;heat_apply+=model.thermal_apply_ms;heat_gpu+=model.thermal_sync_ms
    motion_pack+=model.motion_pack_ms;motion_apply+=model.motion_apply_ms;motion_total+=model.mechanics_ms
@@ -1387,6 +1469,9 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
   print(label+" WETTING PASS | contact-line evaluations ",model.contact_evaluations," | prescribed angle deg ",rad_to_deg(model.contact_angle)," | max cos error ",model.contact_angle_error)
   print(label+" MOTION GPU PASS | batches ",model.motion_batches," | on-device substeps ",model.motion_gpu_steps," | region retries ",model.motion_region_retries," | last ms ",model.motion_last_ms)
   print(label+" GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
+  if not use_groove:
+   var metrics:Dictionary=model.plate_geometry_metrics(original_x,model.arc_x)
+   print("PLATE GEOMETRY TRACE | ",metrics)
   model.close_gpu()
  print(label+" WELD PASS | cold-start preheat, base fusion, actual travel and deposited filler")
  return true
