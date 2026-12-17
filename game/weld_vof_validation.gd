@@ -125,9 +125,14 @@ static func weld()->bool:
     maximum_temp=maxf(maximum_temp,float(previous["peak"]))
   print("VOF "+stage_name[stage]+" TRACE | peak liquid mm3 ",peak_molten," | peak C ",maximum_temp," | wall ms ",(Time.get_ticks_usec()-started)*.001," | ",previous)
   if not ok or not conserved(before,previous):ok=false;break
+  if stage==2:
+   var requested:float=feed*float(stage_steps[stage])*DT
+   var captured:float=float(previous["injected"])
+   print("VOF FILLER CAPTURE | requested mm3 ",requested," | captured mm3 ",captured," | fraction ",captured/requested)
+   if captured<requested*.10:ok=false;break
  solver.close()
- # These are diagnostic process fixtures. Require bounded conservative
- # state, but do not equate any melting or filler transfer with a weld.
+ # Require meaningful nonzero filler transfer; full bead calibration
+ # remains a separate acceptance criterion.
  return ok
 
 static func validate()->bool:
