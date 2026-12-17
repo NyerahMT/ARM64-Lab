@@ -68,6 +68,10 @@ var cached_exposure:Dictionary={}
 var cached_interception:Dictionary={}
 var cached_weight_sum:float=0.0
 var cached_incident_sum:float=0.0
+var cold_ray_mask:=PackedInt32Array()
+var cached_backing_share:float=0.0
+var backing_direct_j:float=0.0
+var backing_historical_peak:float=20.0
 var peak_cell_fill:float=0.0
 var peak_cell_index:int=-1
 var cached_arc:Vector2=Vector2(INF,INF)
@@ -250,6 +254,8 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  groove=use_groove;backing_enabled=use_backing
  p.clear();origin.clear();v.clear();vol.clear();h.clear();filler.clear();ever_molten.clear();backing.clear()
  initial_volume=0.0;added_volume=0.0;supplied_j=0.0;lost_j=0.0;rod_pending=0.0;uncaptured_volume=0.0
+ cold_ray_mask.resize(N);cold_ray_mask.fill(0)
+ backing_direct_j=0.0;backing_historical_peak=AMBIENT;cached_backing_share=0.0
  energy_error=0.0;mass_error=0.0;peak_temp=AMBIENT;liquid_count=0;divergence=0.0
  max_velocity=0.0;ticks=0;healthy=true;failure_reason="";arc_x=4.5;cost_ms=0.0;dropped_time=0.0;arc_elapsed=0.0;physical_steps=0
  # Integrate partial bevel cells by quadrature, never fill the cut with
@@ -261,10 +267,12 @@ func reset(use_groove:bool=true,use_backing:bool=true):
     if center.y<plate_bottom-(BACKING_THICKNESS if groove and backing_enabled else 0.0)-DX or center.y>plate_top+DX:continue
     var samples:int=0
     var centroid:=Vector3.ZERO
+    var mask:int=0
     for sy in range(4):
      for sz in range(4):
       var q:Vector3=center+Vector3(0.0,(float(sy)+.5-2.0)*DX/4.0,(float(sz)+.5-2.0)*DX/4.0)
-      if in_stock(q):samples+=1;centroid+=q
+      if in_stock(q):samples+=1;centroid+=q;mask|=1<<sz
+    cold_ray_mask[idx(Vector3i(x,y,z))]=mask
     if samples>0:
      var volume:float=CELL_VOL*float(samples)/16.0
      var q:Vector3=centroid/float(samples)
@@ -407,6 +415,18 @@ func relocate(changed:PackedInt32Array):
 
 # The identical projected source weights are used by the CPU and GPU.
 # Reuse the geometry exposure until the arc or particle occupancy moves.
+# An unchanged stock cell has known projected solid occupancy on each
+# of the same four sub-rays used to integrate its bevel geometry.
+# Deformed material retains the existing conservative volume-fraction
+# approximation until a fully reconstructed dynamic optical surface exists.
+func stock_ray_mask(i:int)->int:
+ if cold_ray_mask.size()!=N or not bins.has(i):return -1
+ var members:Array=bins[i]
+ if members.size()!=1:return -1
+ var j:int=members[0]
+ if j>=stock_count or stock_subdivided[j]!=0 or p[j]!=stock_origins[j] or absf(vol[j]-stock_volumes[j])>1e-10:return -1
+ return cold_ray_mask[i]
+
 func source_weights(power:float)->Dictionary:
  if power<=0.0:
   arc_exposed.clear()
@@ -434,6 +454,25 @@ func source_weights(power:float)->Dictionary:
    incident_sum+=beam
    if not surface.has(col):continue
    var c:Vector3i=coord(int(surface[col]))
+   if groove:
+    # Maintain each sub-ray independently: a bevel edge cannot block
+    # radiation already intercepted on the very same side of the cut.
+    var rays:=Vector4.ONE
+    for y in range(c.y,-1,-1):
+     var i:int=x+NX*(y+NY*z)
+     if not bins.has(i):continue
+     var mask:int=stock_ray_mask(i)
+     var coverage:float=fraction(i)
+     var intercepted:float=0.0
+     for ray in range(4):
+      var occlusion:float=(1.0 if (mask&(1<<ray))!=0 else 0.0) if mask>=0 else coverage
+      intercepted+=rays[ray]*occlusion*.25
+      rays[ray]*=1.0-occlusion
+     if intercepted>1e-6:
+      var w:float=beam*intercepted
+      exposure[i]=w;weight_sum+=w;interception[i]=intercepted
+     if rays.length_squared()<1e-12:break
+    continue
    var transmission:float=1.0
    for y in range(c.y,-1,-1):
     var i:int=x+NX*(y+NY*z)
@@ -449,6 +488,9 @@ func source_weights(power:float)->Dictionary:
  # Normalize to the entire incident beam, not surviving metal. Escaped
  # flux is never concentrated into the remaining exposed particles.
  cached_incident_sum=maxf(incident_sum,2.0*PI*sigma*sigma/(DX*DX))
+ cached_backing_share=0.0
+ if groove and backing_enabled and weight_sum>1e-12:
+  for i in exposure:cached_backing_share+=float(exposure[i])*float(dense_joint[i*2])/weight_sum
  cached_weight_sum=weight_sum;cached_revision=material_revision;cached_arc=current_arc
  arc_exposed=interception.duplicate()
  return cached_exposure
@@ -504,6 +546,7 @@ func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
   if cold_only and output[j+3]>=HS:return false
   initial_energy+=dense_thermal[j+1];final_energy+=energy;loss_total+=loss
   var e:float=energy/dense_mass[i]
+  if groove and backing_enabled and dense_joint[i*2]>0.0:backing_historical_peak=maxf(backing_historical_peak,temperature(e))
   if e>peak_e:
    peak_e=e;peak_cell_index=i;peak_cell_fill=dense_mass[i]/CELL_VOL
   if e>=sleep_e or near_hot.has(i):hot.append(i)
@@ -512,6 +555,7 @@ func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
  if absf(final_energy-initial_energy-input+loss_total)>.002:
   gpu_error="GPU thermal conservation tolerance exceeded";close_gpu();return false
  supplied_j+=input;lost_j+=loss_total
+ backing_direct_j+=input*cached_backing_share
  dense_thermal=output;thermal_epoch+=1
  peak_temp=temperature(peak_e);thermal_cells=hot.size()
  for i in hot:materialize_cell(i)
@@ -527,6 +571,7 @@ func heat_step(dt:float,power:float):
  var weight_sum:float=cached_weight_sum if not exposure.is_empty() else 0.0
  var input:float=power*dt*clampf(weight_sum/maxf(cached_incident_sum,1e-12),0.0,1.0) if weight_sum>0.0 else 0.0
  supplied_j+=input
+ backing_direct_j+=input*cached_backing_share
  # Exact sparse conduction: ambient/ambient faces have zero flux.
  # Include every warm cell and its occupied one-ring neighbors, no
  # temperature cutoff for diffusion into colder base material.
@@ -580,6 +625,7 @@ func heat_step(dt:float,power:float):
    if e>HS:ever_molten[j]=1
    if phase(e)<.05:v[j]=Vector3.ZERO
   peak_temp=maxf(peak_temp,t)
+  if groove and backing_enabled and dense_joint[i*2]>0.0:backing_historical_peak=maxf(backing_historical_peak,t)
 
 func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
  # Pending volume represents a fractional material packet, not a
@@ -1700,6 +1746,7 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
  var feed:float=15.0 if user_settings else 30.0
  print(label+" SETTINGS | A ",current," | V 10 | travel IPM ",travel_ipm," | filler IPM ",feed)
  var endpoint_time:float=-1.0
+ var preheat_logged:bool=false
  for frame in range(frames):
   var before_drop:float=model.dropped_time
   var was_hot:bool=model.arc_elapsed>=preheat
@@ -1720,6 +1767,9 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
    hot_wall_ms+=float(Time.get_ticks_usec()-tick_start)*.001
   requested+=1.0/60.0
   max_liquid=maxi(max_liquid,model.liquid_count)
+  if use_groove and not preheat_logged and model.arc_elapsed>=preheat:
+   preheat_logged=true
+   print("ROOT PREHEAT TRACE | backing peak C ",model.backing_historical_peak," | direct backing J ",model.backing_direct_j," | absorbed J ",model.supplied_j)
   if model.peak_temp>max_peak:
    max_peak=model.peak_temp;peak_fill=model.peak_cell_fill;peak_at=model.peak_cell_index
   if not model.healthy:break
@@ -1745,7 +1795,7 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
    root_samples+=1
    var root_height:float=model.height_at((float(x)+.5)*DX,JOINT_Z)
    if root_height<=model.plate_bottom+.25*DX:open_root+=1
-  print("ROOT GAP TRACE | low centerline samples ",open_root," / ",root_samples," | final backing peak C ",backing_peak," | backing molten particles ",fused_backing)
+  print("ROOT GAP TRACE | low centerline samples ",open_root," / ",root_samples," | final backing peak C ",backing_peak," | historical backing peak C ",model.backing_historical_peak," | direct backing J ",model.backing_direct_j," | backing molten particles ",fused_backing)
  print(label+" THERMAL TRACE | peak C ",max_peak," | peak cell fill ",peak_fill," | peak cell ",peak_at," | absorbed J ",model.supplied_j," | lost J ",model.lost_j)
  print(label+" WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | base fused ",fused_base," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error," | refined stock ",model.subdivided_count," | thermal batches ",model.thermal_batches)
  if not model.healthy or (use_groove and fused_backing<=0) or (not use_groove and (backing_points!=0 or fused_base<=0)) or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:
