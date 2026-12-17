@@ -1028,6 +1028,7 @@ var operator_panel
 var operator_dirty:bool=false
 var operator_settings:Dictionary={"cross":0.0,"rod_x":-.9,"rod_y":0.0,"pulse":false,"background":70.0,"pps":1.0,"duty":.5,"osc":false,"width":2.0,"osc_speed":2.6,"left":0.0,"right":0.0}
 var particle_cross_pose:float=0.0
+var particle_tip_pose:float=0.0
 var production_mode:bool=false
 var initial_groove:bool=false
 var initial_amps:float=120.0
@@ -1473,11 +1474,13 @@ func particle_job(gen:int,reset:bool,step:float,amps:float,volts:float,feed:floa
  if new_arc:model.arc_elapsed=0.0;model.weave_time=0.0
  model.configure_operator(commands)
  if requested_x>=0.0:model.arc_x=requested_x
+ model.update_electrode_geometry()
  var before:float=model.dropped_time
  if step>0.0:model.advance(step,amps,volts,feed,diameter,pulse,speed,preheat)
  var simulated:float=maxf(0.0,step-(model.dropped_time-before))
  # Positions and section snapshot must refer to the same post-advection state.
  model.ensure_bins()
+ model.update_electrode_geometry()
  var arrays:Array=[]
  var ms:float=0.0
  if mesh_due or reset:
@@ -1500,7 +1503,7 @@ func collect_particle(block:bool=false,discard:bool=false):
  particle_inspector.model=particle_model
  particle_sim_seconds+=float(result["simulated"])
  particle_ready=true
- if particle_model.arc_x>=(ParticleCFD.NX-3)*ParticleCFD.DX or not particle_model.healthy:arc_on=false
+ if particle_model.arc_x>=(ParticleCFD.NX-3)*ParticleCFD.DX or not particle_model.healthy or particle_model.arc_contact:arc_on=false
  if result["has_mesh"]:
   var mesh:=ArrayMesh.new()
   var data:Array=result["arrays"]
@@ -1537,7 +1540,9 @@ func schedule_particle(dt:float)->int:
  # of wall time rather than consuming the entire simulation budget.
  var mesh_interval:float=clampf(particle_mesh_average_ms*.001/.15,.05,.15)
  var run_mesh:bool=reset or particle_mesh_due>=mesh_interval
- var work:=particle_job.bind(particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh,particle_new_arc,particle_preheat if production_mode else 0.0,initial_groove if production_mode else true,operator_settings.duplicate(true))
+ var commands:Dictionary=operator_settings.duplicate(true)
+ commands["gap_mm"]=garage_gap_mm
+ var work:=particle_job.bind(particle_generation,reset,step,volume.amps if arc_on and not reset else 0.0,volume.volts,volume.rod_ipm if arc_on and feed_on and (travel_mode or production_mode) and not reset else 0.0,volume.rod_in*25.4,pending_pulse and arc_on and not reset,travel_speed*VolumeFluid.MM_PER_CELL if travel_mode and arc_on and not reset else 0.0,particle_requested_x,run_mesh,particle_new_arc,particle_preheat if production_mode else 0.0,initial_groove if production_mode else true,commands)
  operator_dirty=false
  particle_result={}
  particle_work=work
@@ -1744,35 +1749,44 @@ func update_garage_pose():
  var x:float=(volume.source_x-(VolumeFluid.W-1)*.5)*VolumeFluid.MM_PER_CELL*.001
  var y:float=(h-3.0)*VolumeFluid.MM_PER_CELL*.001
  var cross:float=0.0
+ var gap:float=garage_gap_mm*.001
+ var tip_height:float=y+gap
  if particle_mode and particle_ready:
   x=(particle_model.arc_x-ParticleCFD.NX*ParticleCFD.DX*.5)*.001
-  y=(particle_model.height_at(particle_model.arc_x,particle_model.arc_z)-particle_model.plate_top)*.001
+  y=(particle_model.arc_foot_y_mm-particle_model.plate_top)*.001
+  var target_tip:float=(particle_model.electrode_y_mm-particle_model.plate_top)*.001
   var rod_height:float=(particle_model.height_at(clampf(particle_model.arc_x+particle_model.rod_x_mm,ParticleCFD.DX,(ParticleCFD.NX-1)*ParticleCFD.DX),particle_model.arc_z)-particle_model.plate_top+particle_model.rod_height_mm)*.001
   var target_cross:float=(particle_model.arc_z-ParticleCFD.JOINT_Z)*.001
   var target:=Vector3(x,y,rod_height)
   if not particle_pose_valid:
-   particle_pose=target;particle_cross_pose=target_cross;particle_pose_valid=true
+   particle_pose=target;particle_cross_pose=target_cross;particle_tip_pose=target_tip;particle_pose_valid=true
   else:
    # Causal presentation filter, never extrapolate torch or weld state.
    particle_pose=particle_pose.lerp(target,1.0-exp(-particle_pose_dt/.045))
    particle_cross_pose=lerpf(particle_cross_pose,target_cross,1.0-exp(-particle_pose_dt/.045))
+   particle_tip_pose=lerpf(particle_tip_pose,target_tip,1.0-exp(-particle_pose_dt/.045))
   x=particle_pose.x;y=particle_pose.y;cross=particle_cross_pose
- var gap:float=garage_gap_mm*.001
+  tip_height=particle_tip_pose;gap=maxf(.00005,tip_height-y)
  var tip_y:float=garage.ELECTRODE_TIP
- var p:Vector3=garage_scene.position+Vector3(x,y+gap-tip_y,cross)
+ if not particle_mode:tip_height=y+gap
+ var p:Vector3=garage_scene.position+Vector3(x,tip_height-tip_y,cross)
  garage.torch.position=p
  var foot:=Vector3(0.0,tip_y-gap,0.0)
  var tip:=Vector3(0.0,tip_y,0.0)
- garage.arc.visible=arc_on and (particle_ready and particle_model.healthy if particle_mode else volume.healthy)
+ garage.arc.visible=arc_on and (particle_ready and particle_model.healthy and not particle_model.arc_contact if particle_mode else volume.healthy)
  garage.arc_light.visible=garage.arc.visible
  garage.arc_shell.position=(foot+tip)*.5
  var strength:float=clampf((particle_model.actual_amps if particle_mode else volume.amps)/160.0,.025,1.65)
  var width:float=clampf(.0048*sqrt(strength)+.35*(gap-.002),.0025,.0075)
+ if particle_mode:width=ParticleCFD.footprint_sigma(gap*1000.0)*.0048
  garage.arc_shell.scale=Vector3(width,gap,width)
  garage.arc_light.position=(foot+tip)*.5
  garage.arc_light.light_energy=.018*strength
  garage.plasma_mat.set_shader_parameter("phase_time",float(Time.get_ticks_msec()%100000)*.001)
  garage.plasma_mat.set_shader_parameter("strength",3.6*strength)
+ garage.plasma_mat.set_shader_parameter("gap_mm",gap*1000.0)
+ garage.plasma_mat.set_shader_parameter("footprint_mm",ParticleCFD.footprint_sigma(gap*1000.0) if particle_mode else width*1000.0/4.8)
+ garage.plasma_mat.set_shader_parameter("current_a",particle_model.actual_amps if particle_mode else volume.amps)
  var feed_x:float=maxf(1.0,volume.source_x-.65)
  var feed_height:float=volume.column_sample(volume.column_height,feed_x,z)
  var rod_end:=Vector3((feed_x-volume.source_x)*VolumeFluid.MM_PER_CELL*.001,foot.y+(feed_height-h)*VolumeFluid.MM_PER_CELL*.001,0.0)
@@ -1835,6 +1849,7 @@ func refresh():
  matte_button.text="MATTE ON" if matte else "MATTE OFF"
  if particle_mode:
   if particle_worker_error:status.text="3D worker failed; reset to retry"
+  elif particle_ready and particle_model.arc_contact:status.text="TUNGSTEN CONTACT | Raise torch Y before restart"
   elif not particle_ready:status.text="Preparing 3D bevel on worker..."
   else:
    var thermal_mode_text:String="GPU HEAT" if particle_model.gpu_steps>0 and particle_model.gpu_error.is_empty() else ("CPU HEAT / "+particle_model.gpu_error if not particle_model.gpu_error.is_empty() else "GPU HEAT READY")
