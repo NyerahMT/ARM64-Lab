@@ -62,6 +62,16 @@ var gpu_requested:bool=false
 var gpu_attempted:bool=false
 var gpu_steps:int=0
 var gpu_ms:float=0.0
+var thermal_batches:int=0
+var thermal_steps:int=0
+var thermal_sync_ms:float=0.0
+var mechanics_ms:float=0.0
+# First-order operator split: heat advances on its stable diffusion
+# timestep; motion advances independently on its stricter CFL limit.
+# Geometry is held only over a bounded thermal coupling interval.
+const MAX_THERMAL_COUPLING_S:float=.008
+const MAX_THERMAL_DISPLACEMENT_CELLS:float=.75
+var split_thermal:bool=true
 var gpu_error:String=""
 # Cold stock retains its original particles, mass, composition and heat.
 # Only the near-melt band gets mechanical activation work. Exactly warm
@@ -356,7 +366,8 @@ func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
    if e>HS:ever_molten[j]=1
    if phase(e)<.05:v[j]=Vector3.ZERO
   thermal_cells+=1;peak_temp=maxf(peak_temp,t)
- gpu_steps+=steps
+ gpu_steps+=steps;thermal_steps+=steps;thermal_batches+=1
+ thermal_sync_ms+=gpu_ms
  return true
 
 func heat_step(dt:float,power:float):
@@ -741,7 +752,69 @@ func advect(dt:float):
   if idx(cell(p[j]))!=here:changed.append(j)
  relocate(changed)
 
+func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool,travel_mm_s:float,preheat_seconds:float):
+ if not healthy:return
+ var started:int=Time.get_ticks_usec()
+ ensure_bins();relocated_points=0
+ thermal_sync_ms=0.0;mechanics_ms=0.0
+ var left:float=dt
+ var steps:int=0
+ var heating:bool=amps>0.0 and volts>0.0
+ var pulse_pending:bool=pulse
+ while left>1e-8 and steps<24 and healthy:
+  var traveling:bool=heating and arc_elapsed+1e-8>=preheat_seconds
+  var interval:float=minf(left,MAX_THERMAL_COUPLING_S)
+  # Bound the splitting error by limiting motion relative to the grid.
+  # Heat diffusion itself still uses <=2 ms explicit substeps.
+  interval=minf(interval,MAX_THERMAL_DISPLACEMENT_CELLS*DX/maxf(max_velocity,1.0))
+  if heating and not traveling:interval=minf(interval,preheat_seconds-arc_elapsed)
+  if traveling and travel_mm_s>0.0:interval=minf(interval,.25*DX/travel_mm_s)
+  if interval<=1e-8:break
+  var count:int=maxi(1,ceili(interval/DT_MAX))
+  var heat_dt:float=interval/count
+  # Time-center the moving source without advancing the mechanical
+  # state before its heat has been applied. All deposited energy is
+  # accounted for on the same interval as the subsequent transport.
+  var old_x:float=arc_x
+  if traveling:arc_x=minf((NX-3)*DX,old_x+travel_mm_s*interval*.5)
+  var ok:bool=gpu_heat_step(heat_dt,.60*amps*volts,count)
+  if not ok:
+   for k in range(count):heat_step(heat_dt,.60*amps*volts)
+  arc_x=old_x
+  var mechanical_left:float=interval
+  var mechanics_started:int=Time.get_ticks_usec()
+  # Complete the thermal interval before applying the outer budget:
+  # never advance heat farther than material transport.
+  while mechanical_left>1e-8 and healthy:
+   var sub:float=minf(mechanical_left,minf(DT_MAX,.35*DX/maxf(max_velocity,1.0)))
+   if (traveling and rod_ipm>0.0) or (heating and pulse_pending):
+    inject_rod(sub,rod_ipm if traveling else 0.0,diameter_mm,pulse_pending)
+   pulse_pending=false
+   classify();pressure_step(sub,amps);advect(sub)
+   if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*sub)
+   if heating:arc_elapsed+=sub
+   mechanical_left-=sub;steps+=1;physical_steps+=1
+   # Reject a numerically runaway state rather than hanging the worker.
+   if steps>256 or not is_finite(max_velocity):healthy=false;break
+  mechanics_ms+=float(Time.get_ticks_usec()-mechanics_started)*.001
+  left-=interval
+ dropped_time+=maxf(left,0.0);ticks+=1
+ check_conservation(started)
+
+func check_conservation(start:int):
+ var total:float=0.0;var energy:float=0.0
+ for j in range(p.size()):
+  total+=vol[j];energy+=vol[j]*h[j]
+  if not p[j].is_finite() or not v[j].is_finite():healthy=false
+ mass_error=absf(total-initial_volume-added_volume)
+ energy_error=absf(energy-(supplied_j-lost_j))
+ if mass_error>1e-5 or energy_error>.02:healthy=false
+ cost_ms=(Time.get_ticks_usec()-start)*.001
+
 func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool,travel_mm_s:float=0.0,preheat_seconds:float=0.0):
+ if gpu_requested and thermal_gpu!=null and split_thermal:
+  advance_split(dt,amps,volts,rod_ipm,diameter_mm,pulse,travel_mm_s,preheat_seconds)
+  return
  if not healthy:return
  var start:int=Time.get_ticks_usec()
  ensure_bins()
@@ -776,14 +849,7 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   left-=sub;steps+=1;physical_steps+=1
  dropped_time+=maxf(left,0.0)
  ticks+=1
- var total:float=0.0;var energy:float=0.0
- for j in range(p.size()):
-  total+=vol[j];energy+=vol[j]*h[j]
-  if not p[j].is_finite() or not v[j].is_finite():healthy=false
- mass_error=absf(total-initial_volume-added_volume)
- energy_error=absf(energy-(supplied_j-lost_j))
- if mass_error>1e-5 or energy_error>.02:healthy=false
- cost_ms=(Time.get_ticks_usec()-start)*.001
+ check_conservation(start)
 
 # Immutable presentation copy. No worker-owned dictionaries or arrays
 # are mutated by the scene thread.
@@ -798,6 +864,7 @@ func presentation():
  copy.max_velocity=max_velocity;copy.divergence=divergence
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
  copy.gpu_requested=gpu_requested;copy.gpu_steps=gpu_steps;copy.gpu_ms=gpu_ms;copy.gpu_error=gpu_error
+ copy.thermal_batches=thermal_batches;copy.thermal_steps=thermal_steps;copy.thermal_sync_ms=thermal_sync_ms;copy.mechanics_ms=mechanics_ms
  copy.initial_volume=initial_volume;copy.added_volume=added_volume;copy.uncaptured_volume=uncaptured_volume
  copy.hot_cells=hot_cells;copy.thermal_cells=thermal_cells;copy.relocated_points=relocated_points
  copy.bins=bins.duplicate(true);copy.surface=surface.duplicate();copy.density=density.duplicate()
@@ -885,9 +952,9 @@ static func validate_root_run(use_gpu:bool=false)->bool:
  print("ROOT WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error)
  if not model.healthy or fused_backing<=0 or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:return false
  if use_gpu:
-  if model.gpu_steps!=model.physical_steps or not model.gpu_error.is_empty():
-   print("ROOT GPU FAIL | accepted GPU steps ",model.gpu_steps," / ",model.physical_steps," | ",model.gpu_error);model.close_gpu();return false
-  print("ROOT GPU PASS | production enthalpy dispatches ",model.gpu_steps," | last dispatch/readback ms ",model.gpu_ms)
+  if model.gpu_steps!=model.thermal_steps or model.thermal_batches<=0 or model.thermal_batches>=model.physical_steps or not model.gpu_error.is_empty():
+   print("ROOT GPU FAIL | accepted thermal steps ",model.gpu_steps," | mechanics steps ",model.physical_steps," | batches ",model.thermal_batches," | ",model.gpu_error);model.close_gpu();return false
+  print("ROOT GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
   model.close_gpu()
  print("ROOT WELD PASS | cold-start preheat, backed fusion, actual travel and deposited filler")
  return true
