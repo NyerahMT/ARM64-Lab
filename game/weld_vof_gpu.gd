@@ -459,32 +459,29 @@ void main(){
    }
   }
   sync_field();
-  // One rod, one volume budget. A completely filled molten surface
-  // cell must grow into the void above it, not reject all filler.
-  // Select the closest exposed liquid contact to the commanded tip.
-  // Transfer existing superheat/latent enthalpy into the added cold
-  // metal. No external energy or duplicated feed is introduced.
+  // One rod, one budget. Subcell bilinear weighting removes the
+  // nearest-column discontinuity as the moving wire crosses a cell.
+  // Uncontacted portions remain uncaptured, never teleport to a more
+  // convenient molten cell. This is still a reduced contact model.
   if(lane==0&&p.options.y>.5&&p.process.z>0.&&abs(p.options.x)<=dx*.75){
    vec2 tip=vec2(ax+p.options.w,p.heat.w);
-   ivec2 base=ivec2(floor(tip/dx));
-   int donor=-1;float best=1e20;
-   for(int dz=-1;dz<=1;dz++)for(int xx=-1;xx<=1;xx++){
+   vec2 g=tip/dx-.5;ivec2 base=ivec2(floor(g));vec2 blend=g-vec2(base);
+   for(int dz=0;dz<2;dz++)for(int xx=0;xx<2;xx++){
     ivec2 col=base+ivec2(xx,dz);
-    vec2 off=(vec2(col)+.5)*dx-tip;
-    if(length(off)>dx*1.25)continue;
+    float weight=(xx==0?1.-blend.x:blend.x)*(dz==0?1.-blend.y:blend.y);
+    if(weight<1e-8)continue;
+    int donor=-1;
     for(int y=p.dims.y-2;y>=1;y--){
      int i=at(ivec3(col.x,y,col.y));
      if(fill(i)<1e-5)continue;
      int j=nb(i,2);
-     if(fluid(i)&&phase(i)>.15&&fill(j)<.9999){
-      float excess=c[i].state.y-fill(i)*hs;
-      if(excess>1e-6&&dot(off,off)<best){best=dot(off,off);donor=i;}
-     }
+     if(fluid(i)&&phase(i)>.15&&fill(j)<.9999&&c[i].state.y-fill(i)*hs>1e-6)donor=i;
      break;
     }
-   }
-   if(donor>=0){
-    float amount=p.process.z*dt/cv;
+    if(donor<0)continue;
+    float amount=weight*p.process.z*dt/cv;
+    // Preserve at least the solidus energy in the donor. The energy
+    // used to melt filler comes from the metal already in the pool.
     float available=max(0.,c[donor].state.y-fill(donor)*hs);
     float local=min(amount,min(max(0.,1.-c[donor].state.x),available/hs));
     c[donor].state.x+=local;c[donor].state.z+=local;c[donor].ledger.z+=local;
