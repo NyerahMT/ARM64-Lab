@@ -541,8 +541,12 @@ void main(){
      int i=at(ivec3(col.x,y,col.y));
      if(fill(i)<1e-5)continue;
      int j=nb(i,2);
-     if(fluid(i)&&phase(i)>.15&&fill(j)<.9999&&c[i].state.y-fill(i)*hs>1e-6)donor=i;
-     break;
+     if(fluid(i)&&phase(i)>.15&&fill(j)<.9999&&c[i].state.y-fill(i)*hs>1e-6){donor=i;break;}
+     // For an untouched cut cell, test the actual wire axis against
+     // the analytic bevel instead of treating partial stock as opaque.
+     float halfwidth=p.groove.z*.5+max(0.,float(y)*dx-p.groove.x-p.groove.w)*p.shape.x;
+     bool open_cut=p.groove.z>0.&&float(y)*dx>=p.groove.x-1e-6&&abs(tip.y-p.shape.w)<halfwidth&&fill(i)<.9999&&c[i].state.w<1e-6;
+     if(!open_cut)break;
     }
     if(donor<0)continue;
     float amount=weight*p.process.z*dt/cv;
