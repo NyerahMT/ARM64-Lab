@@ -44,10 +44,13 @@ float temp(float h){if(h<p.mat.z)return 20.+h/p.mat.y;if(h<p.mat.w)return 1370.+
 bool liquid(int i){return i>=0&&g[i].info.y==1;}
 bool wall(int i){return i<0||(g[i].mass.x>1e-9&&!liquid(i));}
 float fraction(int i){return i<0?0.:clamp(g[i].mass.x/p.mat.x,0.,1.);}
+// The mechanical surface uses continuous particle support, not the
+// discontinuous nearest-bin membership used for thermal accounting.
+float support_fraction(int i){return i<0?0.:clamp(g[i].oldv.w,0.,1.);}
 float smooth_fraction(int i){
  if(i<0)return 0.;
- ivec3 c=coord(i);float q=.5*fraction(i);
- for(int a=0;a<6;a++)q+=fraction(idx(c+dirs[a]))/12.;
+ ivec3 c=coord(i);float q=.5*support_fraction(i);
+ for(int a=0;a<6;a++)q+=support_fraction(idx(c+dirs[a]))/12.;
  return q;
 }
 // Static wall adhesion closure. Wall normal points from the frozen
@@ -118,6 +121,32 @@ void main(){
    g[i].mass=vec4(total,movable,energy,total>1e-12?temp(energy/total):20.);
    g[i].info.y=movable>1e-9&&movable>=base_stock.x?1:0;
    g[i].oldv=vec4(movable>1e-12?momentum/movable:vec3(0),0);
+  }
+  syncgrid();
+  // Scatter conservative trilinear mobile volume to nearby cell centers.
+  // Integer atomics avoid requiring a device-specific float-atomic extension.
+  // Keep cold stock in its original exact cell volume; normalize truncated
+  // support at real domain edges. info.w is reused only after this barrier.
+  for(int j=lane;j<m;j+=64){
+   vec3 gridq=pt[j].pv.xyz/dx-.5-vec3(p.offset.xyz);
+   ivec3 b=ivec3(floor(gridq));
+   vec3 f=fract(gridq);
+   float total=0.;
+   for(int z=0;z<2;z++)for(int y=0;y<2;y++)for(int x=0;x<2;x++){
+    if(idx(b+ivec3(x,y,z))<0)continue;
+    vec3 w=mix(1.-f,f,vec3(x,y,z));total+=w.x*w.y*w.z;
+   }
+   float amount=pt[j].pv.w/p.mat.x*1048576./max(total,1e-8);
+   for(int z=0;z<2;z++)for(int y=0;y<2;y++)for(int x=0;x<2;x++){
+    int i=idx(b+ivec3(x,y,z));if(i<0)continue;
+    vec3 w=mix(1.-f,f,vec3(x,y,z));
+    atomicAdd(g[i].info.w,int(round(amount*w.x*w.y*w.z)));
+   }
+  }
+  syncgrid();
+  for(int i=lane;i<n;i+=64){
+   g[i].oldv.w=stock[i].x/p.mat.x+float(g[i].info.w)/1048576.;
+   g[i].info.w=0;
   }
   syncgrid();
   // Compact liquid rows once; pressure sweeps skip all cold/air cells.
@@ -212,7 +241,7 @@ void main(){
     if(a<4){g[i].a[a]=speed;g[i].pa[a]=boundary_pressure;}
     else{g[i].b[a-4]=speed;g[i].pb[a-4]=boundary_pressure;}
    }
-   float target=max(0.,g[i].mass.x/p.mat.x-1.)*dx/.020;
+   float target=max(0.,g[i].oldv.w-1.)*dx/.020;
    g[i].eq=vec4(boundary-(div-target)/alpha,count>0.?1./count:0.,0.,0.);
   }
   syncgrid();
