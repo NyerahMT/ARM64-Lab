@@ -7,6 +7,7 @@ layout(local_size_x=64) in;
 layout(set=0,binding=0,std430) readonly buffer InField { vec4 u[]; };
 layout(set=0,binding=1,std430) writeonly buffer OutField { vec4 v[]; };
 layout(set=0,binding=2,std430) readonly buffer SourceField { float source[]; };
+layout(set=0,binding=3,std430) readonly buffer JointField { vec2 joint[]; };
 layout(push_constant,std430) uniform Params {
  int nx; int ny; int nz; int n;
  float dt; float dx; float cv; float power;
@@ -46,7 +47,14 @@ void main(){
   // Partially occupied cells have an approximate area proportional
   // to volume^(2/3). Limit the symmetric explicit face coefficient
   // for tiny cut cells to avoid overshooting the equilibrium temperature.
-  float conductance=min(2.*ki*kj/(ki+kj)*p.dx*contact,.12*min(c.x,other.x)*p.cap/p.dt);
+  float bulk=2.*ki*kj/(ki+kj)*p.dx*contact;
+  // Dry backing contact is a series thermal resistance, not a
+  // monolithic metal connection. Prior melting of both sides is a
+  // provisional bond-history proxy until explicit interfaces exist.
+  float mismatch=abs(joint[i].x-joint[j].x);
+  float bonded=max(min(joint[i].y,joint[j].y),min(clamp((t-1370.)/80.,0.,1.),clamp((tj-1370.)/80.,0.,1.)));
+  float resistance=mismatch*(1.-bonded)/(.003*p.dx*p.dx*contact);
+  float conductance=min(1./(1./max(bulk,1e-12)+resistance),.12*min(c.x,other.x)*p.cap/p.dt);
   delta+=conductance*(tj-t)*p.dt;
   exposed+=max(0.,pow(fill,2./3.)-pow(clamp(other.x/p.cv,0.,1.),2./3.));
  }
@@ -63,6 +71,7 @@ var pipeline:RID
 var buffers:Array[RID]=[]
 var sets:Array[RID]=[]
 var source_buffer:RID
+var joint_buffer:RID
 var ready:bool=false
 var error:String=""
 var cells:int=0
@@ -101,16 +110,18 @@ func initialize(n:int)->bool:
  var source_zeros:=PackedByteArray();source_zeros.resize(n*4)
  for i in range(2):buffers.append(rd.storage_buffer_create(n*16,zeros))
  source_buffer=rd.storage_buffer_create(n*4,source_zeros)
- if not buffers[0].is_valid() or not buffers[1].is_valid() or not source_buffer.is_valid():
+ var joint_zeros:=PackedByteArray();joint_zeros.resize(n*8)
+ joint_buffer=rd.storage_buffer_create(n*8,joint_zeros)
+ if not buffers[0].is_valid() or not buffers[1].is_valid() or not source_buffer.is_valid() or not joint_buffer.is_valid():
   error="Thermal buffer allocation failed";close();return false
  for i in range(2):
-  var bindings:Array[RDUniform]=[uniform(0,buffers[i]),uniform(1,buffers[1-i]),uniform(2,source_buffer)]
+  var bindings:Array[RDUniform]=[uniform(0,buffers[i]),uniform(1,buffers[1-i]),uniform(2,source_buffer),uniform(3,joint_buffer)]
   sets.append(rd.uniform_set_create(bindings,shader,0))
  if not sets[0].is_valid() or not sets[1].is_valid():
   error="Thermal uniform binding failed";close();return false
  ready=true;return true
 
-func solve(input:PackedFloat32Array,source:PackedFloat32Array,nx:int,ny:int,nz:int,dt:float,dx:float,cv:float,power:float,cap:float,hs:float,hl:float,k:float,steps:int)->PackedFloat32Array:
+func solve(input:PackedFloat32Array,source:PackedFloat32Array,nx:int,ny:int,nz:int,dt:float,dx:float,cv:float,power:float,cap:float,hs:float,hl:float,k:float,steps:int,joint:PackedFloat32Array=PackedFloat32Array())->PackedFloat32Array:
  error=""
  if OS.get_thread_caller_id()!=owner_thread:
   error="GPU thread ownership mismatch";return PackedFloat32Array()
@@ -125,6 +136,11 @@ func solve(input:PackedFloat32Array,source:PackedFloat32Array,nx:int,ny:int,nz:i
  upload_error=rd.buffer_update(source_buffer,0,weights.size(),weights)
  if upload_error!=OK:
   error="GPU source upload: %s (%d)"%[error_string(upload_error),upload_error];return PackedFloat32Array()
+ if not joint.is_empty():
+  if joint.size()!=cells*2:error="GPU joint input size";return PackedFloat32Array()
+  var joint_bytes:PackedByteArray=joint.to_byte_array()
+  upload_error=rd.buffer_update(joint_buffer,0,joint_bytes.size(),joint_bytes)
+  if upload_error!=OK:error="GPU joint upload failed";return PackedFloat32Array()
  var constants:PackedByteArray=PackedInt32Array([nx,ny,nz,cells]).to_byte_array()
  constants.append_array(PackedFloat32Array([dt,dx,cv,power,cap,hs,hl,k]).to_byte_array())
  var list:int=rd.compute_list_begin()
@@ -156,6 +172,7 @@ func close():
  for rid in buffers:
   if rid.is_valid():rd.free_rid(rid)
  if source_buffer.is_valid():rd.free_rid(source_buffer)
+ if joint_buffer.is_valid():rd.free_rid(joint_buffer)
  if pipeline.is_valid():rd.free_rid(pipeline)
  if shader.is_valid():rd.free_rid(shader)
  sets.clear();buffers.clear();rd.free();rd=null
