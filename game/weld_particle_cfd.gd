@@ -67,6 +67,9 @@ var arc_exposed:Dictionary={}
 var cached_exposure:Dictionary={}
 var cached_interception:Dictionary={}
 var cached_weight_sum:float=0.0
+var cached_incident_sum:float=0.0
+var peak_cell_fill:float=0.0
+var peak_cell_index:int=-1
 var cached_arc:Vector2=Vector2(INF,INF)
 var cached_revision:int=-1
 var material_revision:int=0
@@ -213,6 +216,14 @@ func update_thermal_cache(i:int,t:float):
  else:warm_cells.erase(i)
  if t>=WAKE_C or (near_hot.has(i) and t>=SLEEP_C):near_hot[i]=true
  else:near_hot.erase(i)
+static func conductivity(t:float)->float:
+ var tk:float=t+273.15
+ return .001*lerpf(10.865+.014*tk,5.5357+.0131*tk,clampf((t-SOLIDUS)/(LIQUIDUS-SOLIDUS),0.0,1.0))
+static func face_conductance(t:float,tj:float,m:float,mj:float,dt:float)->float:
+ var ki:float=conductivity(t);var kj:float=conductivity(tj)
+ var contact:float=pow(minf(1.0,minf(m,mj)/CELL_VOL),2.0/3.0)
+ return minf(2.0*ki*kj/(ki+kj)*DX*contact,.12*minf(m,mj)*CAP/dt)
+
 func temperature(e:float)->float:
  if e<HS:return AMBIENT+e/CAP
  if e<HL:return lerpf(SOLIDUS,LIQUIDUS,(e-HS)/(HL-HS))
@@ -389,6 +400,7 @@ func source_weights(power:float)->Dictionary:
   return cached_exposure
  var exposure:Dictionary={}
  var weight_sum:float=0.0
+ var incident_sum:float=0.0
  var interception:Dictionary={}
  var sigma:float=1.4
  var radius:float=8.0
@@ -399,11 +411,12 @@ func source_weights(power:float)->Dictionary:
  for z in range(zlo,zhi+1):
   for x in range(xlo,xhi+1):
    var col:int=x+NX*z
-   if not surface.has(col):continue
-   var c:Vector3i=coord(int(surface[col]))
    var r2:float=Vector2((x+.5)*DX-arc_x,(z+.5)*DX-arc_z).length_squared()
    if r2>=radius*radius:continue
    var beam:float=exp(-r2/(2.0*sigma*sigma))
+   incident_sum+=beam
+   if not surface.has(col):continue
+   var c:Vector3i=coord(int(surface[col]))
    var transmission:float=1.0
    for y in range(c.y,-1,-1):
     var i:int=x+NX*(y+NY*z)
@@ -416,6 +429,9 @@ func source_weights(power:float)->Dictionary:
     transmission*=1.0-coverage
     if transmission<1e-6:break
  cached_exposure=exposure;cached_interception=interception
+ # Normalize to the entire incident beam, not surviving metal. Escaped
+ # flux is never concentrated into the remaining exposed particles.
+ cached_incident_sum=maxf(incident_sum,2.0*PI*sigma*sigma/(DX*DX))
  cached_weight_sum=weight_sum;cached_revision=material_revision;cached_arc=current_arc
  arc_exposed=interception.duplicate()
  return cached_exposure
@@ -445,7 +461,7 @@ func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
  if thermal_gpu==null or not thermal_gpu.ready:return false
  var pack_start:int=Time.get_ticks_usec()
  var exposure:Dictionary=source_weights(power)
- var effective_power:float=power if not exposure.is_empty() else 0.0
+ var effective_power:float=power*clampf(cached_weight_sum/maxf(cached_incident_sum,1e-12),0.0,1.0) if not exposure.is_empty() else 0.0
  if not dense_valid:rebuild_bins()
  var weights:=PackedFloat32Array();weights.resize(N)
  for i in exposure:weights[i]=float(exposure[i])/cached_weight_sum
@@ -471,7 +487,8 @@ func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
   if cold_only and output[j+3]>=HS:return false
   initial_energy+=dense_thermal[j+1];final_energy+=energy;loss_total+=loss
   var e:float=energy/dense_mass[i]
-  peak_e=maxf(peak_e,e)
+  if e>peak_e:
+   peak_e=e;peak_cell_index=i;peak_cell_fill=dense_mass[i]/CELL_VOL
   if e>=sleep_e or near_hot.has(i):hot.append(i)
  # The device resets its own batch-history channels on the next
  # dispatch. Keep the readback array itself rather than copying fields.
@@ -491,7 +508,7 @@ func heat_step(dt:float,power:float):
  var delta:Dictionary={}
  var exposure:Dictionary=source_weights(power)
  var weight_sum:float=cached_weight_sum if not exposure.is_empty() else 0.0
- var input:float=power*dt if weight_sum>0.0 else 0.0
+ var input:float=power*dt*clampf(weight_sum/maxf(cached_incident_sum,1e-12),0.0,1.0) if weight_sum>0.0 else 0.0
  supplied_j+=input
  # Exact sparse conduction: ambient/ambient faces have zero flux.
  # Include every warm cell and its occupied one-ring neighbors, no
@@ -511,18 +528,20 @@ func heat_step(dt:float,power:float):
    if not bins.has(j):continue
    var tj:float=cell_temp[j]
    if tj==t:continue
-   var contact:float=minf(1.0,minf(float(density[i]),float(density[j]))/CELL_VOL)
-   var q:float=K*DX*contact*(tj-t)*dt
+   var q:float=face_conductance(t,tj,float(density[i]),float(density[j]),dt)*(tj-t)*dt
    delta[i]=float(delta.get(i,0.0))+q
    delta[j]=float(delta.get(j,0.0))-q
  # Loss and source are evaluated after assembling the conservative
  # conductive flux. No cold thermal volume is deleted.
  for i in work:
   var t:float=cell_temp[i]
-  var exposed:int=0
+  var exposed:float=0.0
+  var area:float=pow(clampf(float(density[i])/CELL_VOL,0.0,1.0),2.0/3.0)
   if t>AMBIENT:
    for axis in range(6):
-    if not bins.has(adjacent(i,axis)):exposed+=1
+    var j:int=adjacent(i,axis)
+    var other_area:float=pow(clampf(float(density.get(j,0.0))/CELL_VOL,0.0,1.0),2.0/3.0)
+    exposed+=maxf(0.0,area-other_area)
   var tk:float=t+273.15
   var loss:float=(.35*5.670374419e-8*(pow(tk,4.0)-pow(AMBIENT+273.15,4.0))+15.0*(t-AMBIENT))*DX*DX*1e-6*exposed*dt
   loss=minf(maxf(loss,0.0),maxf(0.0,float(cell_heat[i])+float(delta.get(i,0.0))))
@@ -1567,7 +1586,7 @@ static func validate_sparse()->bool:
  var hot:int=s.point_cell[0];var cold:int=s.point_cell[1]
  if s.near_hot.size()!=1 or not s.near_hot.has(hot):return false
  var dt:float=.0001
- var expected:float=K*DX*(1300.0-AMBIENT)*dt
+ var expected:float=face_conductance(1300.0,AMBIENT,CELL_VOL,CELL_VOL,dt)*(1300.0-AMBIENT)*dt
  s.heat_step(dt,0.0)
  if absf(s.h[1]*CELL_VOL-expected)>1e-9:return false
  if absf((s.h[0]+s.h[1])*CELL_VOL-(s.supplied_j-s.lost_j))>1e-9:return false
@@ -1640,6 +1659,8 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
  var requested:float=0.0
  var max_liquid:int=0
  var max_peak:float=AMBIENT
+ var peak_fill:float=0.0
+ var peak_at:int=-1
  var hot_wall_ms:float=0.0;var hot_sim:float=0.0
  var heat_pack:float=0.0;var heat_apply:float=0.0;var heat_gpu:float=0.0
  var motion_pack:float=0.0;var motion_apply:float=0.0;var motion_total:float=0.0
@@ -1675,7 +1696,8 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
    hot_wall_ms+=float(Time.get_ticks_usec()-tick_start)*.001
   requested+=1.0/60.0
   max_liquid=maxi(max_liquid,model.liquid_count)
-  max_peak=maxf(max_peak,model.peak_temp)
+  if model.peak_temp>max_peak:
+   max_peak=model.peak_temp;peak_fill=model.peak_cell_fill;peak_at=model.peak_cell_index
   if not model.healthy:break
   if model.arc_elapsed<preheat and absf(model.arc_x-original_x)>1e-8:return false
  var fused_backing:int=0
@@ -1688,6 +1710,7 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
   elif model.filler[j]==0 and model.ever_molten[j]!=0:fused_base+=1
  var simulated:float=requested-model.dropped_time
  var ms:float=(Time.get_ticks_usec()-started)*.001
+ print(label+" THERMAL TRACE | peak C ",max_peak," | peak cell fill ",peak_fill," | peak cell ",peak_at," | absorbed J ",model.supplied_j," | lost J ",model.lost_j)
  print(label+" WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | base fused ",fused_base," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error," | refined stock ",model.subdivided_count," | thermal batches ",model.thermal_batches)
  if not model.healthy or (use_groove and fused_backing<=0) or (not use_groove and (backing_points!=0 or fused_base<=0)) or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:return false
  if use_gpu:
