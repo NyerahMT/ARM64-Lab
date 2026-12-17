@@ -197,6 +197,8 @@ func initialize(owner,view:Control):
  key(jog,"- TRAVEL",func():station.jog_travel(-.25))
  key(jog,"+ TRAVEL",func():station.jog_travel(.25))
  key(right,"SECTION / HEAT",func():station.toggle_section())
+ var capture_key:=key(right,"CAPTURE PUDDLE",func():pass)
+ capture_key.pressed.connect(func():capture_key.text="CAPTURE SAVED" if station.save_heightmap() else "CAPTURE UNAVAILABLE")
  key(right,"RESET VIEW",func():station.garage.reset_camera())
  var bottom:=row(right)
  key(bottom,"SOUND",func():station.garage.audio_muted=not station.garage.audio_muted)
