@@ -165,7 +165,22 @@ var uncaptured_volume:float=0.0
 var arc_x:float=4.5
 var arc_elapsed:float=0.0
 var physical_steps:int=0
-var arc_z:float=NZ*DX*.5
+const JOINT_Z:float=NZ*DX*.5
+var arc_z:float=JOINT_Z
+var cross_center_mm:float=0.0
+var rod_x_mm:float=-.9
+var rod_height_mm:float=0.0
+var pulse_enabled:bool=false
+var pulse_background:float=70.0
+var pulse_hz:float=1.0
+var pulse_duty:float=.5
+var oscillation_enabled:bool=false
+var oscillation_width_mm:float=2.0
+var oscillation_speed_mm_s:float=2.6
+var left_dwell:float=0.0
+var right_dwell:float=0.0
+var weave_time:float=0.0
+var actual_amps:float=0.0
 var dropped_time:float=0.0
 
 func idx(c:Vector3i)->int:
@@ -205,14 +220,14 @@ func append_point(q:Vector3,volume:float,e:float,rod:bool,strip:bool=false):
  p.append(q);origin.append(q);v.append(Vector3.ZERO);vol.append(volume);h.append(e)
  filler.append(1 if rod else 0);ever_molten.append(1 if e>HS else 0);backing.append(1 if strip else 0)
 func in_backing(q:Vector3)->bool:
- return groove and backing_enabled and q.y>=plate_bottom-BACKING_THICKNESS and q.y<plate_bottom and absf(q.z-arc_z)<BACKING_WIDTH*.5
+ return groove and backing_enabled and q.y>=plate_bottom-BACKING_THICKNESS and q.y<plate_bottom and absf(q.z-JOINT_Z)<BACKING_WIDTH*.5
 
 func in_stock(q:Vector3)->bool:
  if in_backing(q):return true
  if q.y<plate_bottom or q.y>=plate_top:return false
  if not groove:return true
  var half_open:float=root_gap*.5+maxf(0.0,q.y-plate_bottom-land)*tan(deg_to_rad(bevel_deg))
- return absf(q.z-arc_z)>=half_open
+ return absf(q.z-JOINT_Z)>=half_open
 
 func reset(use_groove:bool=true,use_backing:bool=true):
  groove=use_groove;backing_enabled=use_backing
@@ -538,14 +553,17 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
  # Incoming cold metal shares the receiving bin enthalpy; no free heat.
  var best:int=-1
  var distance:float=3.0*3.0
- var target_y:float=height_at(arc_x-.9,arc_z)
+ var target_x:float=clampf(arc_x+rod_x_mm,DX,(NX-1)*DX)
+ var target_y:float=height_at(target_x,arc_z)+rod_height_mm
  for i in near_hot:
   var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
   var col:int=coord(i).x+NX*coord(i).z
   if not arc_exposed.has(i) and int(surface.get(col,-1))!=i:continue
   var j:int=bins[i][0]
   if phase(h[j])<.15:continue
-  var dist:float=Vector3(q.x-arc_x+.9,q.y+DX*.5-target_y,q.z-arc_z).length_squared()
+  var dist:float=Vector3(q.x-target_x,q.y+DX*.5-target_y,q.z-arc_z).length_squared()
+  # Positive height must reach the molten surface; no remote capture.
+  if target_y>q.y+DX*1.5:continue
   if dist<distance:distance=dist;best=i
  if best<0:
   uncaptured_volume+=rod_pending;rod_pending=0.0
@@ -588,7 +606,7 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
   var upper:Vector3=lower+Vector3.ONE*DX
   q=q/live_mass if live_mass>1e-9 else (lower+upper)*.5
   # Deposit against the existing pool, not at a fixed detached point.
-  q.x=clampf(arc_x-.9,lower.x+.1*DX,upper.x-.1*DX)
+  q.x=clampf(target_x,lower.x+.1*DX,upper.x-.1*DX)
   q.y=clampf(q.y+.12*DX,lower.y+.1*DX,upper.y-.1*DX)
   q.z=clampf(arc_z,lower.z+.1*DX,upper.z-.1*DX)
   append_point(q,amount,mixed,true)
@@ -1301,6 +1319,26 @@ func gpu_motion_step(dt:float,amps:float,travel:float,full_region:bool=false)->i
  motion_apply_ms+=float(Time.get_ticks_usec()-apply_start)*.001
  return accepted
 
+static func weave_position(seconds:float,width:float,speed:float,left:float,right:float)->float:
+ if width<=.0001:return 0.0
+ var traverse:float=width/maxf(speed,.01)
+ var t:float=fposmod(seconds+left+traverse*.5,maxf(.001,2.0*traverse+left+right))
+ if t<left:return -width*.5
+ t-=left
+ if t<traverse:return -width*.5+width*t/traverse
+ t-=traverse
+ if t<right:return width*.5
+ return width*.5-width*(t-right)/traverse
+
+func configure_operator(c:Dictionary):
+ cross_center_mm=float(c.get("cross",0.0))
+ rod_x_mm=float(c.get("rod_x",-.9));rod_height_mm=float(c.get("rod_y",0.0))
+ pulse_enabled=bool(c.get("pulse",false));pulse_background=float(c.get("background",70.0))
+ pulse_hz=maxf(.1,float(c.get("pps",1.0)));pulse_duty=clampf(float(c.get("duty",.5)),.05,.95)
+ oscillation_enabled=bool(c.get("osc",false));oscillation_width_mm=float(c.get("width",2.0))
+ oscillation_speed_mm_s=float(c.get("osc_speed",2.6));left_dwell=float(c.get("left",0.0));right_dwell=float(c.get("right",0.0))
+ arc_z=clampf(JOINT_Z+cross_center_mm+(weave_position(weave_time,oscillation_width_mm,oscillation_speed_mm_s,left_dwell,right_dwell) if oscillation_enabled else 0.0),2.0*DX,(NZ-2)*DX)
+
 func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool,travel_mm_s:float,preheat_seconds:float):
  if not healthy:return
  var started:int=Time.get_ticks_usec()
@@ -1324,7 +1362,18 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
     # Stop heat and feed at the programmed endpoint, even inside a job.
     heating=false;traveling=false;amps=0.0;volts=0.0;rod_ipm=0.0;pulse_pending=false
    else:interval=minf(interval,minf(.25*DX,remaining_travel)/travel_mm_s)
+  # Split precisely at pulse transitions. Advance weave on simulated time,
+  # not render time. The joint geometry remains centered at JOINT_Z.
+  actual_amps=amps if heating else 0.0
+  if heating and pulse_enabled:
+   var phase_s:float=fposmod(arc_elapsed*pulse_hz,1.0)
+   var peak:bool=phase_s<pulse_duty-1e-7
+   actual_amps=amps if peak else minf(amps,pulse_background)
+   var until:float=((pulse_duty if peak else 1.0)-phase_s)/pulse_hz
+   if until>1e-8:interval=minf(interval,until)
   if interval<=1e-8:break
+  if heating and oscillation_enabled:
+   arc_z=clampf(JOINT_Z+cross_center_mm+weave_position(weave_time+interval*.5,oscillation_width_mm,oscillation_speed_mm_s,left_dwell,right_dwell),2.0*DX,(NZ-2)*DX)
   var count:int=maxi(1,ceili(interval/THERMAL_DT_MAX))
   var heat_dt:float=interval/count
   # Time-center the moving source without advancing the mechanical
@@ -1332,9 +1381,9 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   # accounted for on the same interval as the subsequent transport.
   var old_x:float=arc_x
   if traveling:arc_x=minf((NX-3)*DX,old_x+travel_mm_s*interval*.5)
-  var ok:bool=gpu_heat_step(heat_dt,.60*amps*volts,count)
+  var ok:bool=gpu_heat_step(heat_dt,.60*actual_amps*volts,count)
   if not ok:
-   for k in range(count):heat_step(heat_dt,.60*amps*volts)
+   for k in range(count):heat_step(heat_dt,.60*actual_amps*volts)
   arc_x=old_x
   var mechanical_left:float=interval
   var mechanics_started:int=Time.get_ticks_usec()
@@ -1343,7 +1392,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   if (traveling and rod_ipm>0.0) or (heating and pulse_pending):
    inject_rod(interval,rod_ipm if traveling else 0.0,diameter_mm,pulse_pending)
   pulse_pending=false
-  var accepted:int=gpu_motion_step(interval,amps,travel_mm_s if traveling else 0.0)
+  var accepted:int=gpu_motion_step(interval,actual_amps,travel_mm_s if traveling else 0.0)
   if accepted>0:
    if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*interval)
    if heating:arc_elapsed+=interval
@@ -1357,7 +1406,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   # never advance heat farther than material transport.
   while mechanical_left>1e-8 and healthy:
    var sub:float=minf(mechanical_left,minf(DT_MAX,.35*DX/maxf(max_velocity,1.0)))
-   classify();pressure_step(sub,amps);advect(sub)
+   classify();pressure_step(sub,actual_amps);advect(sub)
    motion_cpu_steps+=1
    if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*sub)
    if heating:arc_elapsed+=sub
@@ -1365,6 +1414,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
    # Reject a numerically runaway state rather than hanging the worker.
    if steps>256 or not is_finite(max_velocity):healthy=false;break
   mechanics_ms+=float(Time.get_ticks_usec()-mechanics_started)*.001
+  if heating and oscillation_enabled:weave_time+=interval
   left-=interval
  dropped_time+=maxf(left,0.0);ticks+=1
  check_conservation(started)
@@ -1435,6 +1485,7 @@ func presentation():
  copy.filler=filler.duplicate();copy.ever_molten=ever_molten.duplicate();copy.backing=backing.duplicate()
  copy.groove=groove;copy.backing_enabled=backing_enabled
  copy.arc_x=arc_x;copy.arc_z=arc_z;copy.plate_top=plate_top;copy.plate_bottom=plate_bottom
+ copy.actual_amps=actual_amps;copy.rod_x_mm=rod_x_mm;copy.rod_height_mm=rod_height_mm
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy;copy.failure_reason=failure_reason
  copy.max_velocity=max_velocity;copy.divergence=divergence;copy.mesh_dirty_cubes=mesh_dirty_cubes
