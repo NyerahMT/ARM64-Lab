@@ -76,6 +76,8 @@ var mesh_dirty_cubes:int=0
 var thermal_gpu
 var motion_gpu
 var motion_error:String=""
+var motion_last_failure:String=""
+var motion_region_retries:int=0
 var motion_batches:int=0
 var motion_gpu_steps:int=0
 var motion_cpu_steps:int=0
@@ -997,7 +999,7 @@ func advect(dt:float):
 # Return accepted mechanical step count, or -1 for an untouched CPU fallback.
 # Static stock contributes mass, energy and collision boundaries but never
 # participates in the moving-particle buffer.
-func gpu_motion_step(dt:float,amps:float,travel:float)->int:
+func gpu_motion_step(dt:float,amps:float,travel:float,full_region:bool=false)->int:
  subdivide_mobile_stock()
  var ids:=PackedInt32Array()
  var lo:=Vector3i(NX,NY,NZ)
@@ -1021,6 +1023,8 @@ func gpu_motion_step(dt:float,amps:float,travel:float)->int:
  var pad:int=4+ceili(dt*max_velocity/DX)
  lo=Vector3i(maxi(0,lo.x-pad),maxi(0,lo.y-pad),maxi(0,lo.z-pad))
  hi=Vector3i(mini(NX-1,hi.x+pad),mini(NY-1,hi.y+pad),mini(NZ-1,hi.z+pad))
+ if full_region:
+  lo=Vector3i.ZERO;hi=Vector3i(NX-1,NY-1,NZ-1)
  var dims:Vector3i=hi-lo+Vector3i.ONE
  var pack_start:int=Time.get_ticks_usec()
  # Row copies avoid per-voxel Vector3i construction and dictionary lookups.
@@ -1059,6 +1063,12 @@ func gpu_motion_step(dt:float,amps:float,travel:float)->int:
  var output:Dictionary=motion_gpu.solve(data,fixed32,dims,lo,ids.size(),dt,DX,max_velocity,amps,arc_x,arc_z,travel,CELL_VOL,CAP,HS,HL,contact_angle)
  if output.is_empty():
   motion_error=motion_gpu.error
+  motion_last_failure=motion_error
+  # A retry starts from the untouched CPU material state. Only accept
+  # completed finite GPU results; do not silently skip physics.
+  if not full_region and dims!=Vector3i(NX,NY,NZ):
+   motion_region_retries+=1
+   return gpu_motion_step(dt,amps,travel,true)
   motion_gpu.close();motion_gpu=null
   return -1
  var apply_start:int=Time.get_ticks_usec()
@@ -1070,10 +1080,16 @@ func gpu_motion_step(dt:float,amps:float,travel:float)->int:
   var q:=Vector3(bytes.decode_float(b),bytes.decode_float(b+4),bytes.decode_float(b+8))
   var speed:=Vector3(bytes.decode_float(b+16),bytes.decode_float(b+20),bytes.decode_float(b+24))
   if not q.is_finite() or not speed.is_finite() or not inside(cell(q)):
-   motion_error="Invalid mechanical result";return -1
+   motion_error="Invalid mechanical result";motion_last_failure=motion_error
+   return -1
   var c:Vector3i=cell(q)
   if (lo.x>0 and c.x<=lo.x) or (hi.x<NX-1 and c.x>=hi.x) or (lo.y>0 and c.y<=lo.y) or (hi.y<NY-1 and c.y>=hi.y) or (lo.z>0 and c.z<=lo.z) or (hi.z<NZ-1 and c.z>=hi.z):
-   motion_error="Active region boundary reached";return -1
+   motion_error="Active region boundary reached at %s (lo %s hi %s)"%[c,lo,hi]
+   motion_last_failure=motion_error
+   if not full_region:
+    motion_region_retries+=1
+    return gpu_motion_step(dt,amps,travel,true)
+   return -1
   new_pos[row]=q;new_vel[row]=speed
  var changed:=PackedInt32Array()
  for row in range(ids.size()):
@@ -1140,7 +1156,10 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
    if heating:arc_elapsed+=interval
    physical_steps+=accepted;steps+=accepted
    mechanical_left=0.0
-  if accepted<0:materialize_thermal()
+  if accepted<0:
+   motion_last_failure=motion_error
+   print("MOTION FALLBACK | ",motion_last_failure," | interval ",interval," | max velocity ",max_velocity)
+   materialize_thermal()
   # Complete the thermal interval before applying the outer budget:
   # never advance heat farther than material transport.
   while mechanical_left>1e-8 and healthy:
@@ -1334,12 +1353,12 @@ static func validate_root_run(use_gpu:bool=false)->bool:
   if model.gpu_steps!=model.thermal_steps or model.thermal_batches<=0 or model.thermal_batches>=model.physical_steps or not model.gpu_error.is_empty():
    print("ROOT GPU FAIL | accepted thermal steps ",model.gpu_steps," | mechanics steps ",model.physical_steps," | batches ",model.thermal_batches," | ",model.gpu_error);model.close_gpu();return false
   if model.motion_batches<=0 or model.motion_gpu_steps<=0 or model.motion_cpu_steps>0:
-   print("ROOT MOTION GPU FAIL | ",model.motion_error," | batches ",model.motion_batches," | fallback steps ",model.motion_cpu_steps);model.close_gpu();return false
+   print("ROOT MOTION GPU FAIL | ",model.motion_last_failure," | batches ",model.motion_batches," | fallback steps ",model.motion_cpu_steps," | region retries ",model.motion_region_retries);model.close_gpu();return false
   print("ROOT STEADY PROFILE | simulated s ",hot_sim," | wall ms ",hot_wall_ms," | realtime % ",100000.0*hot_sim/maxf(hot_wall_ms,1.0)," | heat pack/apply/gpu ms ",heat_pack,"/",heat_apply,"/",heat_gpu," | motion pack/apply/total ms ",motion_pack,"/",motion_apply,"/",motion_total," | mesh ms ",mesh_time," | meshes ",meshes," | surface volume err ",model.mesh_support_volume_error)
   if model.contact_evaluations<=0 or model.contact_angle_error>1e-5:
    print("ROOT WETTING FAIL | contacts ",model.contact_evaluations," | cos error ",model.contact_angle_error);model.close_gpu();return false
   print("ROOT WETTING PASS | contact-line evaluations ",model.contact_evaluations," | prescribed angle deg ",rad_to_deg(model.contact_angle)," | max cos error ",model.contact_angle_error)
-  print("ROOT MOTION GPU PASS | batches ",model.motion_batches," | on-device substeps ",model.motion_gpu_steps," | last ms ",model.motion_last_ms)
+  print("ROOT MOTION GPU PASS | batches ",model.motion_batches," | on-device substeps ",model.motion_gpu_steps," | region retries ",model.motion_region_retries," | last ms ",model.motion_last_ms)
   print("ROOT GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
   model.close_gpu()
  print("ROOT WELD PASS | cold-start preheat, backed fusion, actual travel and deposited filler")
