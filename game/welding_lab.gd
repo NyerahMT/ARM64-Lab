@@ -246,6 +246,8 @@ func check_chunk_mesh(puddle)->bool:
  return not expected.is_empty() and actual==expected
 
 func check_game_fluid():
+ if not preload("res://weld_heightmap_capture.gd").validate():
+  push_error("GAME FLUID DEVICE FAIL: heightmap fixture");get_tree().quit(1);return
  if not preload("res://weld_vof_surface.gd").validate():
   push_error("GAME FLUID DEVICE FAIL: VOF surface conservation");get_tree().quit(1);return
  # New free-surface candidate must pass its own invariants before any
@@ -700,6 +702,11 @@ func check_game_fluid():
   station.schedule_particle(1.0/60.0);station.collect_particle(true)
   if not station.particle_model.healthy:
    push_error("GAME FLUID DEVICE FAIL: VOF garage "+station.particle_model.failure_reason);get_tree().quit(1);return
+  if i in [47,77,119,179,239]:
+   var capture_model=station.particle_model
+   var capture_frame:Dictionary=station.Heightmap.snapshot(capture_model,station.capture_seconds,station.capture_settings(),station.capture_mesh_tick)
+   capture_frame["render_height_mm"]=station.Heightmap.rendered_map(capture_model,station.particle_mesh.mesh,1.0)
+   station.Heightmap.print_frame(capture_frame,"benchmark_%d"%i)
   if i==47:
    hot_start=Time.get_ticks_usec();hot_sim=station.particle_sim_seconds
   if i==50:
