@@ -2055,6 +2055,8 @@ static func validate_electrode()->bool:
  if absf(s.electrode_y_mm-s.plate_top-3.0)>.0001:return false
  # Mark an unchanged backing packet as dynamically reconstructed.
  # Adjacent cold sidewalls must not become an axial obstruction.
+ # Use a fresh model: reset intentionally preserves operator settings.
+ s=new()
  s.reset(true,true)
  var root_cell:int=s.idx(s.cell(Vector3(s.arc_x,s.plate_bottom-DX*.5,s.arc_z)))
  if not s.bins.has(root_cell):return false
