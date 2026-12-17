@@ -152,6 +152,43 @@ static func coupled_cooling_boundary()->bool:
   if not ok:return false
  return true
 
+# A vanishingly thin layer above solid stock must not intercept the
+# complete Gaussian heat flux. Check the actual source ledger, the
+# recipient's specific enthalpy, and the entire column energy budget.
+static func arc_cut_cell()->bool:
+ var dims:=Vector3i(14,10,12)
+ var baseline:float=0.0
+ for fraction:float in [0.0,.000001,.0001,.01]:
+  var initial:PackedFloat32Array=plate(dims)
+  for z in range(1,11):
+   for x in range(1,13):
+    initial[(x+dims.x*(4+dims.y*z))*4]=fraction
+  var before:Dictionary=initial_measure(initial,dims)
+  var solver:=VOF.new()
+  if not solver.initialize(dims,initial):return false
+  if not solver.step(DT,DX,0.0,8,120.0,10.0,3.75,4.5,5.0,0.0,0.0,-1.0,true,true):
+   print("VOF ARC CUT CELL STEP FAIL | ",solver.error);solver.close();return false
+  var field:PackedFloat32Array=solver.read()
+  solver.close()
+  var after:Dictionary=measure(field,dims)
+  if not after.get("valid",false):return false
+  var max_specific:float=0.0
+  var layer_input:float=0.0
+  for z in range(1,11):
+   for x in range(1,13):
+    var i:int=(x+dims.x*(4+dims.y*z))*32
+    layer_input+=float(field[i+28])*CV
+    if fraction>0.0:max_specific=maxf(max_specific,float(field[i+28])/fraction)
+  if fraction==0.0:baseline=float(after["input"])
+  # Minimum permitted Gaussian sigma is .35 mm; even its peak
+  # cannot heat a fractional cell by more than this specific energy.
+  var bound:float=.60*120.0*10.0*DT*8.0/(TAU*.35*.35*DX)
+  var total:float=float(after["input"])
+  var ok:bool=conserved(before,after) and max_specific<=bound*1.01 and baseline>0.0 and absf(total-baseline)<baseline*.03 and layer_input<=total*fraction*1.01+.000001
+  print("VOF ARC CUT CELL ", "PASS" if ok else "FAIL"," | fraction ",fraction," | input J ",total," | layer J ",layer_input," | specific ",max_specific," | bound ",bound)
+  if not ok:return false
+ return true
+
 # Recompute the exact explicit boundary flux on the CPU from the old
 # cell field, independent of the GPU ledger and without sampling gaps.
 static func boundary_energy(data:PackedFloat32Array,dims:Vector3i,cell:int,dt:float)->float:
@@ -200,6 +237,11 @@ static func audit_boundary(before:PackedFloat32Array,after:PackedFloat32Array,di
    worst=excess;worst_cell=i;worst_expected=expected;worst_actual=actual
  if batch%16==0 or actual_total>.1 or max_temp>2500.0:
   print("VOF BOUNDARY DETAIL | stage ",stage," batch ",batch," expected J ",expected_total," actual J ",actual_total," max C ",max_temp," max temp cell ",max_temp_cell," occupancy ",before[max_temp_cell*32]," energy ",before[max_temp_cell*32+1]," max loss J ",max_loss," cell ",max_cell," occupancy ",before[max_cell*32]," energy ",before[max_cell*32+1])
+ # In this moderate-current plate reference, superheated numerical
+ # fragments are not acceptable even when the ledger conserves energy.
+ if max_temp>4000.0:
+  print("VOF CUT CELL THERMAL FAIL | stage ",stage," batch ",batch," | max C ",max_temp," cell ",max_temp_cell)
+  return false
  # The GPU may cap cooling by available energy; it cannot exceed the
  # flux computed from the old state. CFL subdivision uses intermediate
  # states, so the caller audits unsplit intervals only.
@@ -266,6 +308,7 @@ static func validate()->bool:
  if not droplet(1.15):return false
  if not cooling_boundary():return false
  if not coupled_cooling_boundary():return false
+ if not arc_cut_cell():return false
  if not weld():return false
  print("VOF REFERENCE INVARIANTS PASS | diagnostic physics traces above; production backend not promoted")
  return true
