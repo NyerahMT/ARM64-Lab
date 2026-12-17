@@ -1,0 +1,298 @@
+extends RefCounted
+# Batched mechanical projection for the production particle solver.
+# One workgroup owns a bounded active region so all iterations can
+# synchronize on-device. No CPU round trip between mechanical substeps.
+# Units: mm, seconds, Pa, J/mm^3. Frozen stock remains a separate phase.
+const SOURCE:String="""#version 450
+layout(local_size_x=64) in;
+struct Point { vec4 pv; vec4 vh; ivec4 info; };
+struct Cell { vec4 mass; vec4 oldv; vec4 vel; vec4 normal; vec4 a; vec4 b; vec4 pa; vec4 pb; vec4 eq; ivec4 info; };
+layout(set=0,binding=0,std430) buffer Points { Point pt[]; };
+layout(set=0,binding=1,std430) readonly buffer Fixed { vec4 stock[]; };
+layout(set=0,binding=2,std430) buffer Grid { Cell g[]; };
+layout(set=0,binding=3,std430) buffer Result { vec4 result; };
+layout(push_constant,std430) uniform Params {
+ ivec4 dims; // local grid nx,ny,nz, cell count
+ ivec4 offset; // origin in full grid, number of points
+ vec4 timing; // dx, elapsed interval, initial max speed, amps
+ vec4 arc; // x,z, travel mm/s, start preheat flag unused
+ vec4 mat; // cell volume, CAP, HS, HL
+} p;
+const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
+const float rho=7000.0, mu=.0067, dg=-.00049, gamma0=1.5;
+shared float vmax[64];
+shared float remaining;
+shared float stepdt;
+shared float speedmax;
+shared int iterations;
+shared int failed;
+int idx(ivec3 c) {
+ if(any(lessThan(c,ivec3(0)))||any(greaterThanEqual(c,p.dims.xyz)))return -1;
+ return c.x+p.dims.x*(c.y+p.dims.y*c.z);
+}
+ivec3 coord(int i){return ivec3(i%p.dims.x,(i/p.dims.x)%p.dims.y,i/(p.dims.x*p.dims.y));}
+int cell(vec3 q){return idx(ivec3(floor(q/p.timing.x))-p.offset.xyz);}
+vec3 center(int i){return (vec3(coord(i)+p.offset.xyz)+.5)*p.timing.x;}
+float phase(float h){return clamp((h-p.mat.z)/(p.mat.w-p.mat.z),0.,1.);}
+float temp(float h){if(h<p.mat.z)return 20.+h/p.mat.y;if(h<p.mat.w)return 1370.+80.*phase(h);return 1450.+(h-p.mat.w)/p.mat.y;}
+bool liquid(int i){return i>=0&&g[i].info.y==1;}
+bool wall(int i){return i<0||(g[i].mass.x>1e-9&&!liquid(i));}
+float fraction(int i){return i<0?0.:clamp(g[i].mass.x/p.mat.x,0.,1.);}
+float smooth_fraction(int i){
+ if(i<0)return 0.;
+ ivec3 c=coord(i);float q=.5*fraction(i);
+ for(int a=0;a<6;a++)q+=fraction(idx(c+dirs[a]))/12.;
+ return q;
+}
+float trilinear(vec3 q,ivec3 c){
+ vec3 r=abs(q/p.timing.x-.5-vec3(c+p.offset.xyz));
+ vec3 w=max(vec3(0),vec3(1)-r);return w.x*w.y*w.z;
+}
+float face(int i,int a){return a<4?g[i].a[a]:g[i].b[a-4];}
+float ext(int i,int a){return a<4?g[i].pa[a]:g[i].pb[a-4];}
+void syncgrid(){memoryBarrierBuffer();barrier();}
+void main(){
+ int lane=int(gl_LocalInvocationID.x),n=p.dims.w,m=p.offset.w;
+ if(lane==0){remaining=p.timing.y;speedmax=max(p.timing.z,0.);iterations=0;failed=0;}
+ barrier();
+ while(remaining>1e-8&&iterations<96&&failed==0){
+  if(lane==0){stepdt=min(remaining,min(.002,.35*p.timing.x/max(speedmax,1.)));}
+  barrier();
+  float dt=stepdt,dx=p.timing.x;
+  for(int i=lane;i<n;i+=64){g[i].info=ivec4(-1,0,0,0);}
+  syncgrid();
+  // Build exact cell membership of mobile particles on-device.
+  for(int j=lane;j<m;j+=64){
+   int i=cell(pt[j].pv.xyz);pt[j].info.x=i;
+   pt[j].info.y=i>=0?atomicExchange(g[i].info.x,j):-1;
+   if(i<0)atomicOr(failed,1);
+  }
+  syncgrid();
+  for(int i=lane;i<n;i+=64){
+   vec4 fixed=stock[i];float movable=0.,energy=fixed.y;
+   vec3 momentum=vec3(0);
+   for(int j=g[i].info.x;j>=0;j=pt[j].info.y){
+    float w=pt[j].pv.w;movable+=w;energy+=w*pt[j].vh.w;
+    momentum+=w*pt[j].vh.xyz;
+   }
+   float total=fixed.x+movable;
+   g[i].mass=vec4(total,movable,energy,total>1e-12?temp(energy/total):20.);
+   g[i].info.y=movable>1e-9&&movable>=fixed.x?1:0;
+   g[i].oldv=vec4(movable>1e-12?momentum/movable:vec3(0),0);
+  }
+  syncgrid();
+  // Gather trilinear momentum from adjacent bins. No float atomics.
+  for(int i=lane;i<n;i+=64){
+   if(!liquid(i))continue;
+   ivec3 c=coord(i);vec3 u=vec3(0);float total=0.;
+   for(int z=-1;z<=1;z++)for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
+    int k=idx(c+ivec3(x,y,z));if(!liquid(k))continue;
+    for(int j=g[k].info.x;j>=0;j=pt[j].info.y){
+     float w=trilinear(pt[j].pv.xyz,c)*pt[j].pv.w;
+     u+=pt[j].vh.xyz*w;total+=w;
+    }
+   }
+   if(total>1e-12)g[i].oldv.xyz=u/total;
+  }
+  syncgrid();
+  // Smooth the volume-fraction gradient at the grid scale before
+  // evaluating curvature. Cold and liquid metal both occupy volume.
+  for(int i=lane;i<n;i+=64){
+   ivec3 c=coord(i);
+   vec3 grad=vec3(smooth_fraction(idx(c+dirs[0]))-smooth_fraction(idx(c+dirs[1])),
+    smooth_fraction(idx(c+dirs[2]))-smooth_fraction(idx(c+dirs[3])),
+    smooth_fraction(idx(c+dirs[4]))-smooth_fraction(idx(c+dirs[5])));
+   g[i].normal=vec4(length(grad)>1e-6?-normalize(grad):vec3(0),0);
+  }
+  syncgrid();
+  for(int i=lane;i<n;i+=64){
+   if(!liquid(i))continue;
+   vec3 u=g[i].oldv.xyz,lap=vec3(0),grad=vec3(0);
+   float t=g[i].mass.w,f=phase(g[i].mass.z/max(g[i].mass.x,1e-12));
+   bool exposed=false;ivec3 c=coord(i);
+   for(int a=0;a<6;a++){
+    int j=idx(c+dirs[a]);
+    if(liquid(j))lap+=g[j].oldv.xyz-u;else if(!wall(j))exposed=true;
+    float tj=j>=0&&g[j].mass.x>0.?g[j].mass.w:t;
+    grad+=vec3(dirs[a])*(tj-t)/(2.*dx);
+   }
+   vec3 normal=g[i].normal.xyz;
+   vec3 shear=exposed?(grad-normal*dot(grad,normal))*(dg*1000.):vec3(0);
+   float drag=1e4*(1.-f)*(1.-f)/(f*f*f+.001)/rho;
+   vec3 accel=vec3(0,-9806.65,0)+lap*(mu/rho*1e6/(dx*dx))+shear*(1e6/(rho*dx));
+   g[i].vel=vec4((u+accel*dt)/(1.+drag*dt),0);
+  }
+  syncgrid();
+  float alpha=dt*1e6/(rho*dx);
+  for(int i=lane;i<n;i+=64){
+   if(!liquid(i))continue;
+   ivec3 c=coord(i);vec3 u=g[i].vel.xyz,norm=g[i].normal.xyz;
+   float curvature=0.;
+   for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(j>=0)curvature+=dot(g[j].normal.xyz,vec3(dirs[a]));}
+   curvature=clamp(curvature/(2.*dx*.001),-2./(dx*.001),2./(dx*.001));
+   float ax=p.arc.x+p.arc.z*(p.timing.y-remaining+dt*.5);
+   vec2 q=center(i).xz-vec2(ax,p.arc.y);
+   float arcpressure=1.25663706212e-6*p.timing.w*p.timing.w/(8.*3.14159265*3.14159265*.0014*.0014)*exp(-dot(q,q)/(2.*1.4*1.4));
+   float boundary=0.,div=0.,count=0.;
+   for(int a=0;a<6;a++){
+    int j=idx(c+dirs[a]);float speed=0.,external=0.;
+    if(!wall(j)){
+     count+=1.;speed=dot(u,vec3(dirs[a]));
+     if(liquid(j))speed=.5*dot(u+g[j].vel.xyz,vec3(dirs[a]));
+     else {external=max(.6,gamma0+dg*(g[i].mass.w-1450.))*curvature+(a==2?arcpressure*max(norm.y,0.):0.);boundary+=external;}
+    }
+    div+=speed;
+    if(a<4){g[i].a[a]=speed;g[i].pa[a]=external;}
+    else{g[i].b[a-4]=speed;g[i].pb[a-4]=external;}
+   }
+   float target=max(0.,g[i].mass.x/p.mat.x-1.)*dx/.020;
+   g[i].eq=vec4(boundary-(div-target)/alpha,count>0.?1./count:0.,0.,0.);
+  }
+  syncgrid();
+  // Same 24 Jacobi sweeps as CPU reference, executed on the device.
+  for(int k=0;k<24;k++){
+   int src=2+(k&1),dst=3-(k&1);
+   for(int i=lane;i<n;i+=64){
+    if(!liquid(i))continue;
+    float sum=g[i].eq.x;ivec3 c=coord(i);
+    for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(liquid(j))sum+=g[j].eq[src];}
+    g[i].eq[dst]=sum*g[i].eq.y;
+   }
+   syncgrid();
+  }
+  for(int i=lane;i<n;i+=64){
+   if(!liquid(i))continue;
+   vec3 u=vec3(0);ivec3 c=coord(i);
+   for(int a=0;a<6;a++){
+    int j=idx(c+dirs[a]);if(wall(j))continue;
+    float pj=liquid(j)?g[j].eq.z:ext(i,a);
+    float speed=face(i,a)-alpha*(pj-g[i].eq.z);
+    u+=vec3(dirs[a])*speed*.5;
+   }
+   g[i].vel.xyz=u;
+  }
+  syncgrid();
+  float localmax=0.;
+  for(int j=lane;j<m;j+=64){
+   int here=pt[j].info.x;
+   if(!liquid(here)){pt[j].vh.xyz=vec3(0);continue;}
+   vec3 q=pt[j].pv.xyz,gridq=q/dx-.5-vec3(p.offset.xyz);
+   ivec3 b=ivec3(floor(gridq));
+   vec3 pic=vec3(0),old=vec3(0);float weight=0.;
+   for(int z=0;z<2;z++)for(int y=0;y<2;y++)for(int x=0;x<2;x++){
+    ivec3 c=b+ivec3(x,y,z);int i=idx(c);if(!liquid(i))continue;
+    float w=trilinear(q,c);pic+=g[i].vel.xyz*w;old+=g[i].oldv.xyz*w;weight+=w;
+   }
+   if(weight>1e-8){pic/=weight;old/=weight;}
+   // PIC/FLIP with increased PIC damping at exposed free surfaces,
+   // where under-resolved particle noise otherwise persists.
+   float blend=.75;
+   ivec3 hc=coord(here);
+   for(int a=0;a<6;a++)if(!wall(idx(hc+dirs[a]))&&!liquid(idx(hc+dirs[a])))blend=.25;
+   vec3 speed=mix(pic,pt[j].vh.xyz+pic-old,blend);
+   vec3 next=q+speed*dt;
+   for(int a=0;a<3;a++){
+    vec3 candidate=q;candidate[a]=next[a];
+    if(wall(cell(candidate)))speed[a]=0.;else q=candidate;
+   }
+   if(any(isnan(q))||any(isinf(q))||any(isnan(speed))||any(isinf(speed)))atomicOr(failed,1);
+   pt[j].pv.xyz=q;pt[j].vh.xyz=speed;
+   localmax=max(localmax,length(speed));
+  }
+  syncgrid();
+  vmax[lane]=localmax;barrier();
+  for(int stride=32;stride>0;stride/=2){if(lane<stride)vmax[lane]=max(vmax[lane],vmax[lane+stride]);barrier();}
+  if(lane==0){speedmax=vmax[0];remaining=max(0.,remaining-dt);iterations++;}
+  barrier();
+ }
+ if(lane==0)result=vec4(remaining,speedmax,float(iterations),float(failed));
+}
+"""
+var rd:RenderingDevice
+var shader:RID
+var pipeline:RID
+var buffers:Array[RID]=[]
+var bindings:RID
+var capacity:int=0
+var point_capacity:int=0
+var error:String=""
+var last_ms:float=0.0
+var owner_thread:int=0
+
+func initialize()->bool:
+ if pipeline.is_valid():return true
+ owner_thread=OS.get_thread_caller_id()
+ if RenderingServer.get_rendering_device()==null:
+  error="RenderingDevice unavailable";return false
+ rd=RenderingServer.create_local_rendering_device()
+ if rd==null:error="Mechanical compute unavailable";return false
+ var src:=RDShaderSource.new();src.source_compute=SOURCE
+ var spirv:RDShaderSPIRV=rd.shader_compile_spirv_from_source(src)
+ if spirv==null:error="Mechanical shader compiler unavailable";close();return false
+ if not spirv.compile_error_compute.is_empty():
+  error=spirv.compile_error_compute;close();return false
+ shader=rd.shader_create_from_spirv(spirv)
+ if not shader.is_valid():error="Mechanical shader creation";close();return false
+ pipeline=rd.compute_pipeline_create(shader)
+ if not pipeline.is_valid():error="Mechanical pipeline creation";close();return false
+ return true
+
+func release_buffers():
+ if rd==null:return
+ if bindings.is_valid():rd.free_rid(bindings)
+ bindings=RID()
+ for rid in buffers:
+  if rid.is_valid():rd.free_rid(rid)
+ buffers.clear();capacity=0;point_capacity=0
+
+func allocate(n:int,m:int)->bool:
+ if n<=capacity and m<=point_capacity and bindings.is_valid():return true
+ release_buffers()
+ capacity=maxi(256,ceili(float(n)/256.)*256)
+ point_capacity=maxi(128,ceili(float(m)/128.)*128)
+ for size in [point_capacity*48,capacity*16,capacity*160,16]:
+  var bytes:=PackedByteArray();bytes.resize(size)
+  buffers.append(rd.storage_buffer_create(size,bytes))
+ var uniforms:Array[RDUniform]=[]
+ for i in range(4):
+  if not buffers[i].is_valid():error="Mechanical buffer allocation";release_buffers();return false
+  var u:=RDUniform.new();u.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+  u.binding=i;u.add_id(buffers[i]);uniforms.append(u)
+ bindings=rd.uniform_set_create(uniforms,shader,0)
+ if not bindings.is_valid():error="Mechanical uniform binding";release_buffers();return false
+ return true
+
+func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,offset:Vector3i,m:int,dt:float,dx:float,max_speed:float,amps:float,arc_x:float,arc_z:float,travel:float,cv:float,cap:float,hs:float,hl:float)->Dictionary:
+ error=""
+ if rd==null or OS.get_thread_caller_id()!=owner_thread:
+  error="Mechanical GPU ownership";return {}
+ var n:int=dimensions.x*dimensions.y*dimensions.z
+ if n<=0 or m<=0 or n>8192 or m>8192:
+  error="Mechanical active region capacity";return {}
+ if not allocate(n,m):return {}
+ var begin:int=Time.get_ticks_usec()
+ var data:PackedByteArray=fixed.to_byte_array()
+ if rd.buffer_update(buffers[0],0,points.size(),points)!=OK or rd.buffer_update(buffers[1],0,data.size(),data)!=OK:
+  error="Mechanical upload";return {}
+ var constants:PackedByteArray=PackedInt32Array([dimensions.x,dimensions.y,dimensions.z,n,offset.x,offset.y,offset.z,m]).to_byte_array()
+ constants.append_array(PackedFloat32Array([dx,dt,max_speed,amps,arc_x,arc_z,travel,0.,cv,cap,hs,hl]).to_byte_array())
+ var list:int=rd.compute_list_begin()
+ rd.compute_list_bind_compute_pipeline(list,pipeline)
+ rd.compute_list_bind_uniform_set(list,bindings,0)
+ rd.compute_list_set_push_constant(list,constants,constants.size())
+ rd.compute_list_dispatch(list,1,1,1)
+ rd.compute_list_end();rd.submit();rd.sync()
+ var stats:PackedFloat32Array=rd.buffer_get_data(buffers[3],0,16).to_float32_array()
+ if stats.size()!=4 or stats[3]!=0. or stats[0]>1e-6 or not is_finite(stats[1]):
+  error="Mechanical incomplete or nonfinite batch";return {}
+ var output:PackedByteArray=rd.buffer_get_data(buffers[0],0,m*48)
+ if output.size()!=m*48:error="Mechanical readback";return {}
+ last_ms=float(Time.get_ticks_usec()-begin)*.001
+ return {"points":output,"speed":stats[1],"steps":int(stats[2])}
+
+func close():
+ if rd==null:return
+ release_buffers()
+ if pipeline.is_valid():rd.free_rid(pipeline)
+ if shader.is_valid():rd.free_rid(shader)
+ rd.free();rd=null;pipeline=RID();shader=RID()
