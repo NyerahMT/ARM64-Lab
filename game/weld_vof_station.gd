@@ -6,6 +6,7 @@ const Surface=preload("res://weld_vof_surface.gd")
 var column_renderer=Surface.new()
 var column_data:Dictionary={}
 var surface_fallbacks:int=0
+var column_path_active:bool=false
 var vof_device
 var vof_initial:=PackedFloat32Array()
 var vof_fill:=PackedFloat32Array()
@@ -25,7 +26,7 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  initial_density=vof_fill.duplicate()
  feed_requested=0.0
  vof_data.clear()
- column_renderer=Surface.new();surface_fallbacks=0
+ column_renderer=Surface.new();surface_fallbacks=0;column_path_active=false
  column_data=Surface.columns(vof_fill,vof_hot,NX,NY,NZ,DX,plate_bottom)
  if use_groove:
   healthy=false;failure_reason="VOF groove contact model not qualified"
@@ -116,7 +117,8 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   var velocity_command:float=travel_mm_s if traveling else 0.0
   var limit:float=maxf(0.0,(NX-3)*DX-arc_x)
   if traveling and limit<1e-7:heating=false;traveling=false;velocity_command=0.0
-  var interval:float=minf(remaining,32.0*CAPILLARY_DT_MAX)
+  var stable_dt:float=minf(CAPILLARY_DT_MAX,.30*DX/maxf(max_velocity,1.0))
+  var interval:float=minf(remaining,32.0*stable_dt)
   if heating and not traveling:interval=minf(interval,maxf(1e-8,preheat_seconds-arc_elapsed))
   if velocity_command>0.0:interval=minf(interval,limit/velocity_command)
   actual_amps=amps if heating else 0.0
@@ -131,7 +133,7 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
    arc_z=clampf(JOINT_Z+cross_center_mm+weave_position(weave_time+interval*.5,oscillation_width_mm,oscillation_speed_mm_s,left_dwell,right_dwell),2.0*DX,(NZ-2)*DX)
   var feed:float=PI*pow(diameter_mm*.5,2.0)*rod_ipm*25.4/60.0 if traveling else 0.0
   if heating and dab>0.0:feed+=dab/interval;dab=0.0
-  var count:int=maxi(1,ceili(interval/CAPILLARY_DT_MAX))
+  var count:int=clampi(ceili(interval/stable_dt),1,32)
   if not vof_device.step(interval/count,DX,G,count,actual_amps,volts,arc_x,arc_z,electrode_y_mm,velocity_command,feed,-1.0,heating,false,rod_x_mm,rod_height_mm):
    healthy=false;gpu_error=vof_device.error;failure_reason=gpu_error;break
   thermal_sync_ms+=vof_device.last_ms
@@ -161,7 +163,11 @@ func height_at(x:float,z:float)->float:
 func mesh_arrays()->Array:
  if column_data.get("valid",false):
   var arrays:Array=column_renderer.build(column_data,NX,NZ,DX,plate_top,plate_bottom)
-  if not arrays.is_empty():return arrays
+  if not arrays.is_empty():
+   column_path_active=true
+   return arrays
+ if column_path_active:
+  mesh_pose_cache.clear();previous_mesh_density.clear();previous_mesh_hot.clear();column_path_active=false
  surface_fallbacks+=1
  column_renderer.history.clear()
  return super.mesh_arrays()
