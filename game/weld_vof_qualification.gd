@@ -57,7 +57,8 @@ static func validate()->bool:
  # connectivity and repeatable groove results qualify it for default play.
  var groove_ok:bool=run_case("BACKED ROOT CANDIDATE",true,120.0,10.0,7.1,30.0,6.0,false)
  print("VOF GROOVE CANDIDATE ", "PASS" if groove_ok else "FAIL"," | backing melt is not yet proof of bonded-interface continuity")
- if not run_case("8V 4IPM 20IPM",false,135.0,8.0,4.0,20.0,7.0,true):return false
- if not run_case("TWO INCH PLATE",false,135.0,11.5,5.1,15.0,50.8,true):return false
+ var low_ok:bool=run_case("8V 4IPM 20IPM",false,135.0,8.0,4.0,20.0,7.0,true)
+ var long_ok:bool=run_case("TWO INCH PLATE",false,135.0,11.5,5.1,15.0,50.8,true)
+ if not low_ok or not long_ok:return false
  print("VOF LONG COUPON QUALIFICATION PASS")
  return true
