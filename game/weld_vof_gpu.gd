@@ -18,12 +18,14 @@ struct Cell {
  vec4 ledger; // cumulative input/loss/filler and maximum pressure residual
 };
 layout(set=0,binding=0,std430) coherent buffer Field { Cell c[]; };
+layout(set=0,binding=1,std430) coherent buffer Active { int active_ids[]; };
 layout(push_constant,std430) uniform Params {
  ivec4 dims; // xyz, n
  vec4 step; // dt, dx, gravity, substeps
  vec4 heat; // current A, voltage V, arc x, arc z
  vec4 process; // electrode y, travel mm/s, rod mm3/s, constant curvature (-1: estimated)
  vec4 options; // rod height relative to contact, heat on, adiabatic, wire x
+ ivec4 schedule; // 0 heat, 1 commit heat, 2 mechanics; remaining reserved
 } p;
 const float hs=6.84,hl=9.26014815,cap=.00506666667,rho=7000.;
 const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
@@ -31,6 +33,7 @@ shared float residual[64];
 shared float rhs_scale;
 shared int converged;
 shared int mobile_count;
+shared int active_count;
 shared int limiting;
 int at(ivec3 q){if(any(lessThan(q,ivec3(0)))||any(greaterThanEqual(q,p.dims.xyz)))return -1;return q.x+p.dims.x*(q.y+p.dims.y*q.z);}
 ivec3 xyz(int i){return ivec3(i%p.dims.x,(i/p.dims.x)%p.dims.y,i/(p.dims.x*p.dims.y));}
@@ -124,16 +127,13 @@ vec3 center_velocity(int i){
 }
 float gas_p(int i,float ax){vec3 q=(vec3(xyz(i))+.5)*p.step.y;float gap=p.process.x-q.y-.5*p.step.y;float sig=.2+.6*max(gap,.25);vec2 r=q.xz-vec2(ax,p.heat.w);float arc=p.options.y>.5&&gap>0.?1.25663706212e-6*p.heat.x*p.heat.x/(8.*3.14159265*3.14159265*pow(sig*.001,2.))*exp(-dot(r,r)/(2.*sig*sig))*max(c[i].normal.y,0.):0.;return gamma(temp(i))*c[i].pressure.w+arc;}
 float signed_flux(int i,int a){return flux_at(i,a);}
-void main(){
- int lane=int(gl_LocalInvocationID.x),n=p.dims.w;
- float dt=p.step.x,dx=p.step.y,cv=dx*dx*dx;
- for(int iteration=0;iteration<int(p.step.w);iteration++){
-  float ax=p.heat.z+p.process.y*(float(iteration)+.5)*dt;
-  // Symmetric heat exchange, surface radiation and normalized incident
-  // Gaussian flux. No heat redistribution into remaining isolated cells.
-  for(int i=lane;i<n;i+=64){
+void mark_active(int i,int n){
+ if(atomicCompSwap(active_ids[2*n+i],0,1)==0){int row=atomicAdd(active_count,1);active_ids[n+row]=i;}
+}
+void heat_cell(int i,float dt,float dx,float ax){
+ float cv=dx*dx*dx;
    vec4 u=c[i].state;float f=fill(i);
-   if(f<1e-8){c[i].next=u;continue;}
+   if(f<1e-8){c[i].next=u;return;}
    float t=temp(i),delta=0.,area=0.,loss=0.,source=0.;
    for(int a=0;a<6;a++){
     int j=nb(i,a);float fj=fill(j);area+=max(0.,pow(f,2./3.)-pow(fj,2./3.));
@@ -164,30 +164,53 @@ void main(){
    }
    c[i].ledger.xy+=vec2(source,loss);
    c[i].next=vec4(u.x,max(0.,u.y+delta),u.z,max(u.w,u.x*phase(i)));
+}
+void main(){
+ if(p.schedule.x!=2){
+  int i=int(gl_GlobalInvocationID.x);
+  if(i>=p.dims.w)return;
+  if(p.schedule.x==0)heat_cell(i,p.step.x,p.step.y,p.heat.z+.5*p.process.y*p.step.x);
+  else c[i].state=c[i].next;
+  return;
+ }
+ int lane=int(gl_LocalInvocationID.x),n=p.dims.w;
+ float dt=p.step.x,dx=p.step.y,cv=dx*dx*dx;
+ for(int iteration=0;iteration<int(p.step.w);iteration++){
+  float ax=p.heat.z+p.process.y*(float(iteration)+.5)*dt;
+  // Build the liquid list and a deduplicated one-ring stencil. Only
+  // this membership pass scans the whole coupon per mechanical step.
+  if(lane==0){mobile_count=0;active_count=0;}
+  barrier();
+  for(int i=lane;i<n;i+=64){
+   active_ids[2*n+i]=0;
+   if(fluid(i)){int row=atomicAdd(mobile_count,1);active_ids[row]=i;}
   }
   sync_field();
-  if(lane==0)mobile_count=0;
-  barrier();
-  for(int i=lane;i<n;i+=64)c[i].state=c[i].next;
-  sync_field();
-  for(int i=lane;i<n;i+=64)if(fluid(i)){int row=atomicAdd(mobile_count,1);c[row].work.w=float(i);}
-  sync_field();
   if(mobile_count==0){
+   // Clear stale momentum once after a previously molten domain.
    for(int i=lane;i<n;i+=64){c[i].face=vec4(0.);c[i].flux=vec4(0.);}
    sync_field();continue;
   }
+  for(int row=lane;row<mobile_count;row+=64){
+   int i=active_ids[row];mark_active(i,n);
+   for(int d=0;d<6;d++){int j=nb(i,d);if(j>=0)mark_active(j,n);}
+  }
+  sync_field();
+  // Never sample a previous step's velocity or flux outside the active
+  // stencil. Geometry normals for liquid and all face neighbors follow.
+  for(int i=lane;i<n;i+=64)if(active_ids[2*n+i]==0){c[i].face=vec4(0.);c[i].flux=vec4(0.);}
+  sync_field();
   // A separate phase field controls porous resistance; occupied metal
   // remains metal when it freezes. Only the liquid fraction can leave.
-  for(int i=lane;i<n;i+=64){
-   bool near=fill(i)>1e-6;
-   for(int a=0;a<6;a++)near=near||fill(nb(i,a))>1e-6;
-   if(!near){c[i].normal=vec4(0.);continue;}
+  for(int row=lane;row<active_count;row+=64){
+   int i=active_ids[n+row];
    vec3 g=gradient(i);vec3 nrm=length(g)>1e-8?-normalize(g):vec3(0);
    float f=fill(i);float offset=fluid(i)&&f<1.-1e-6?plane_offset(nrm,f):0.;
    c[i].normal=vec4(nrm,offset);
   }
   sync_field();
-  for(int i=lane;i<n;i+=64){
+  for(int row=lane;row<active_count;row+=64){
+   int i=active_ids[n+row];
    float k=fluid(i)?clamp(interface_curvature(i),-2./(dx*.001),2./(dx*.001)):0.;
    c[i].pressure=vec4(0,0,0,p.process.w>=0.?p.process.w:k);
    // Staggered predictor. The old face field is read before any face is
@@ -217,14 +240,14 @@ void main(){
    c[i].next=vec4(v,0.);
   }
   sync_field();
-  for(int i=lane;i<n;i+=64)c[i].face=c[i].next;
+  for(int row=lane;row<active_count;row+=64){int i=active_ids[n+row];c[i].face=c[i].next;}
   sync_field();
   // Pressure on cell centers, velocity at shared faces. A free-surface
   // pressure jump and projection use the identical face coefficient.
   float alpha=dt*1e6/(rho*dx);
   float scale=0.;
   for(int row=lane;row<mobile_count;row+=64){
-   int i=int(c[row].work.w);
+   int i=active_ids[row];
    float div=0.,diag=0.,boundary=0.;
    for(int a=0;a<6;a++){
     int j=nb(i,a);float mob=face_mob(i,j);diag+=mob;div+=F(i,a);
@@ -239,7 +262,7 @@ void main(){
   for(int sweep=0;sweep<96;sweep++){
    for(int parity=0;parity<2;parity++){
     for(int row=lane;row<mobile_count;row+=64){
-     int i=int(c[row].work.w);
+     int i=active_ids[row];
      ivec3 q=xyz(i);if(((q.x+q.y+q.z)&1)!=parity)continue;
      float sum=c[i].pressure.y;
      for(int a=0;a<6;a++){int j=nb(i,a);if(fluid(j))sum+=face_mob(i,j)*c[j].pressure.x;}
@@ -249,7 +272,7 @@ void main(){
    if((sweep&7)==7){
     float err=0.;
     for(int row=lane;row<mobile_count;row+=64){
-     int i=int(c[row].work.w);if(c[i].pressure.z<=0.)continue;
+     int i=active_ids[row];if(c[i].pressure.z<=0.)continue;
      float sum=c[i].pressure.y;
      for(int a=0;a<6;a++){int j=nb(i,a);if(fluid(j))sum+=face_mob(i,j)*c[j].pressure.x;}
      err=max(err,abs(sum-c[i].pressure.x/c[i].pressure.z)/rhs_scale);
@@ -260,7 +283,8 @@ void main(){
    }
   }
   if(lane==0)c[0].ledger.w=max(c[0].ledger.w,residual[0]);
-  for(int i=lane;i<n;i+=64)for(int a=0;a<3;a++){
+  for(int row=lane;row<active_count;row+=64)for(int a=0;a<3;a++){
+   int i=active_ids[n+row];
    int j=nb(i,2*a);float mob=face_mob(i,j);
    if(mob<=0.){c[i].face[a]=0.;c[i].flux[a]=0.;continue;}
    float pi=fluid(i)?c[i].pressure.x:gas_p(j,ax);
@@ -278,7 +302,8 @@ void main(){
   for(int limiter=0;limiter<16;limiter++){
    if(lane==0)limiting=0;
    barrier();
-   for(int i=lane;i<n;i+=64){
+   for(int row=lane;row<active_count;row+=64){
+    int i=active_ids[n+row];
     float outgoing=0.,incoming=0.;
     for(int a=0;a<6;a++){float f=signed_flux(i,a);outgoing+=max(f,0.);incoming+=max(-f,0.);}
     float available=fill(i)*phase(i);
@@ -287,8 +312,9 @@ void main(){
    }
    sync_field();
    if(limiting==0)break;
-   for(int i=lane;i<n;i+=64)for(int a=0;a<3;a++){
-    int j=nb(i,a*2);if(j<0)continue;
+   for(int row=lane;row<active_count;row+=64)for(int a=0;a<3;a++){
+    int i=active_ids[n+row];
+    int j=nb(i,a*2);if(j<0||active_ids[2*n+j]==0)continue;
     float f=c[i].flux[a];int donor=f>=0.?i:j,receiver=f>=0.?j:i;
     c[i].flux[a]=f*min(c[donor].work.x,c[receiver].work.y);
    }
@@ -296,7 +322,8 @@ void main(){
   }
   // Same antisymmetric face flux transports volume, enthalpy and
   // material provenance. Frozen material is never advected by itself.
-  for(int i=lane;i<n;i+=64){
+  for(int row=lane;row<active_count;row+=64){
+   int i=active_ids[n+row];
    vec4 u=c[i].state;
    for(int a=0;a<6;a++){
     int j=nb(i,a);float f=signed_flux(i,a);
@@ -308,7 +335,7 @@ void main(){
    c[i].next=u;
   }
   sync_field();
-  for(int i=lane;i<n;i+=64)c[i].state=c[i].next;
+  for(int row=lane;row<active_count;row+=64){int i=active_ids[n+row];c[i].state=c[i].next;}
   sync_field();
   // One rod, one volume budget. A completely filled molten surface
   // cell must grow into the void above it, not reject all filler.
@@ -360,6 +387,7 @@ var rd:RenderingDevice
 var shader:RID
 var pipeline:RID
 var buffer:RID
+var active_buffer:RID
 var bindings:RID
 var dims:Vector3i
 var cells:int=0
@@ -384,19 +412,36 @@ func initialize(size:Vector3i,initial:PackedFloat32Array)->bool:
   for j in range(4):packed[i*32+j]=initial[i*4+j]
  buffer=rd.storage_buffer_create(packed.size()*4,packed.to_byte_array())
  var u:=RDUniform.new();u.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;u.binding=0;u.add_id(buffer)
- var uniforms:Array[RDUniform]=[u]
+ var active_zero:=PackedByteArray();active_zero.resize(cells*3*4)
+ active_buffer=rd.storage_buffer_create(active_zero.size(),active_zero)
+ var active_uniform:=RDUniform.new();active_uniform.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;active_uniform.binding=1;active_uniform.add_id(active_buffer)
+ var uniforms:Array[RDUniform]=[u,active_uniform]
  bindings=rd.uniform_set_create(uniforms,shader,0)
- if not pipeline.is_valid() or not buffer.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
+ if not pipeline.is_valid() or not buffer.is_valid() or not active_buffer.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
  return true
 
 func step(dt:float,dx:float,gravity:float,steps:int,amps:float=0.0,volts:float=0.0,arc_x:float=0.0,arc_z:float=0.0,electrode_y:float=0.0,travel:float=0.0,feed:float=0.0,curvature:float=-1.0,heat:bool=false,adiabatic:bool=true,rod_x:float=-.9,rod_y:float=0.0)->bool:
  if rd==null or OS.get_thread_caller_id()!=owner_thread or steps<1 or steps>32:error="VOF dispatch arguments";return false
  var start:int=Time.get_ticks_usec()
- var constants:PackedByteArray=PackedInt32Array([dims.x,dims.y,dims.z,cells]).to_byte_array()
- constants.append_array(PackedFloat32Array([dt,dx,gravity,float(steps),amps,volts,arc_x,arc_z,electrode_y,travel,feed,curvature,rod_y,1.0 if heat else 0.0,1.0 if adiabatic else 0.0,rod_x]).to_byte_array())
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipeline);rd.compute_list_bind_uniform_set(list,bindings,0)
- rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,1,1,1)
+ # Thermal diffusion has a separate stability limit. Couple every
+ # <=3.12 ms while retaining all original 0.39 ms capillary steps.
+ # Parallel heat uses one invocation per cell and global dispatch
+ # barriers; mechanical pressure stays local to one workgroup.
+ var done:int=0
+ while done<steps:
+  var count:int=mini(steps-done,mini(8,maxi(1,floori(.00312/dt+1e-6))))
+  var x:float=arc_x+travel*done*dt
+  var constants:PackedByteArray=PackedInt32Array([dims.x,dims.y,dims.z,cells]).to_byte_array()
+  constants.append_array(PackedFloat32Array([dt*count,dx,gravity,1.0,amps,volts,x,arc_z,electrode_y,travel,feed,curvature,rod_y,1.0 if heat else 0.0,1.0 if adiabatic else 0.0,rod_x]).to_byte_array())
+  constants.append_array(PackedInt32Array([0,0,0,0]).to_byte_array())
+  rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
+  constants.encode_s32(80,1)
+  rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
+  constants.encode_float(16,dt);constants.encode_float(28,float(count));constants.encode_s32(80,2)
+  rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,1,1,1);rd.compute_list_add_barrier(list)
+  done+=count
  rd.compute_list_end();rd.submit();rd.sync()
  last_ms=float(Time.get_ticks_usec()-start)*.001
  return true
@@ -409,6 +454,7 @@ func close():
  if rd==null:return
  if bindings.is_valid():rd.free_rid(bindings)
  if buffer.is_valid():rd.free_rid(buffer)
+ if active_buffer.is_valid():rd.free_rid(active_buffer)
  if pipeline.is_valid():rd.free_rid(pipeline)
  if shader.is_valid():rd.free_rid(shader)
  rd.free();rd=null
