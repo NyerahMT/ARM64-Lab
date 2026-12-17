@@ -14,6 +14,8 @@ var vof_joint:=PackedFloat32Array()
 var backing_melted_mm3:float=0.0
 var backing_volume_error:float=0.0
 var rollback_count:int=0
+var rod_tip_y_mm:float=0.0
+var rod_contact_gap_mm:float=0.0
 var vof_fill:=PackedFloat32Array()
 var vof_hot:=PackedFloat32Array()
 var vof_data:=PackedFloat32Array()
@@ -60,6 +62,10 @@ func update_electrode_geometry():
  arc_gap_mm=electrode_y_mm-arc_foot_y_mm
  arc_sigma_mm=footprint_sigma(arc_gap_mm)
  arc_contact=arc_gap_mm<=.25
+ # Wire position is a torch-mounted independent physical datum, not
+ # a mesh point that automatically snaps to the molten surface.
+ rod_tip_y_mm=electrode_y_mm-gap_command_mm+rod_height_mm
+ rod_contact_gap_mm=rod_tip_y_mm-height_at(clampf(arc_x+rod_x_mm,DX,(NX-1)*DX),arc_z)
 
 func publish_field():
  var started:int=Time.get_ticks_usec()
@@ -163,7 +169,8 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   var feed:float=PI*pow(diameter_mm*.5,2.0)*rod_ipm*25.4/60.0 if traveling else 0.0
   if heating and dab>0.0:feed+=dab/interval;dab=0.0
   var count:int=clampi(ceili(interval/stable_dt),1,32)
-  if not vof_device.step(interval/count,DX,G,count,actual_amps,volts,arc_x,arc_z,electrode_y_mm,velocity_command,feed,-1.0,heating,false,rod_x_mm,rod_height_mm):
+  var geometry:=PackedFloat32Array([plate_bottom,plate_top,root_gap if groove else 0.0,land,tan(deg_to_rad(bevel_deg)),BACKING_WIDTH if groove and backing_enabled else 0.0,BACKING_THICKNESS,JOINT_Z])
+  if not vof_device.step(interval/count,DX,G,count,actual_amps,volts,arc_x,arc_z,electrode_y_mm,velocity_command,feed,-1.0,heating,false,rod_x_mm,rod_contact_gap_mm,arc_gap_mm,geometry):
    healthy=false;gpu_error=vof_device.error;failure_reason=gpu_error;break
   thermal_sync_ms+=vof_device.last_ms
   mechanics_ms+=vof_device.last_ms # coupled GPU time, not exclusive
@@ -275,7 +282,8 @@ func presentation():
  copy.vof_data=vof_data.duplicate()
  copy.vof_initial=vof_initial.duplicate();copy.backing_initial=backing_initial.duplicate();copy.vof_joint=vof_joint.duplicate()
  copy.backing_melted_mm3=backing_melted_mm3;copy.backing_volume_error=backing_volume_error;copy.rollback_count=rollback_count
- copy.column_data=column_data.duplicate(true);copy.surface_fallbacks=surface_fallbacks
+ copy.rod_tip_y_mm=rod_tip_y_mm;copy.rod_contact_gap_mm=rod_contact_gap_mm
+ copy.column_data=column_data.duplicate(true);copy.surface_fallbacks=surface_fallbacks;copy.column_path_active=column_path_active
  copy.projection_residual=projection_residual
  copy.using_vof=true
  return copy
