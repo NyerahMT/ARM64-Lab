@@ -15,6 +15,7 @@ struct Cell {
  vec4 flux;
  vec4 work; // donor/receiver factors
  vec4 pressure; // p, rhs, inverse diag, curvature
+ vec4 ledger; // cumulative input/loss/filler and maximum pressure residual
 };
 layout(set=0,binding=0,std430) coherent buffer Field { Cell c[]; };
 layout(push_constant,std430) uniform Params {
@@ -24,7 +25,7 @@ layout(push_constant,std430) uniform Params {
  vec4 process; // electrode y, travel mm/s, rod mm3/s, constant curvature (-1: estimated)
  vec4 options; // elapsed, heat on, closed adiabatic, wire x offset
 } p;
-const float hs=6.84,hl=9.25955556,cap=.00506666667,rho=7000.;
+const float hs=6.84,hl=9.26014815,cap=.00506666667,rho=7000.;
 const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
 shared float residual[64];
 shared float rhs_scale;
@@ -59,7 +60,7 @@ void main(){
   for(int i=lane;i<n;i+=64){
    vec4 u=c[i].state;float f=fill(i);
    if(f<1e-8){c[i].next=u;continue;}
-   float t=temp(i),delta=0.,area=0.;
+   float t=temp(i),delta=0.,area=0.,loss=0.,source=0.;
    for(int a=0;a<6;a++){
     int j=nb(i,a);float fj=fill(j);area+=max(0.,pow(f,2./3.)-pow(fj,2./3.));
     if(fj<1e-8)continue;
@@ -69,7 +70,8 @@ void main(){
    }
    if(p.options.z<.5){
     float tk=t+273.15;
-    delta-=(.35*5.670374419e-8*(pow(tk,4.)-pow(293.15,4.))+15.*(t-20.))*dx*dx*1e-6*area*dt/cv;
+    loss=min(max(0.,u.y+delta),max(0.,(.35*5.670374419e-8*(pow(tk,4.)-pow(293.15,4.))+15.*(t-20.))*dx*dx*1e-6*area*dt/cv));
+    delta-=loss;
    }
    if(p.options.y>.5){
     ivec3 q=xyz(i);float y=(float(q.y)+1.)*dx;
@@ -82,9 +84,11 @@ void main(){
      float sig=.2+.6*max(p.process.x-y,.25);
      vec2 r=(vec2(q.x,q.z)+.5)*dx-vec2(ax,p.heat.w);
      float w=dx*dx/(6.28318530718*sig*sig)*exp(-dot(r,r)/(2.*sig*sig));
-     delta+=.60*p.heat.x*p.heat.y*w*transmission*coverage*dt/cv;
+     source=.60*p.heat.x*p.heat.y*w*transmission*coverage*dt/cv;
+     delta+=source;
     }
    }
+   c[i].ledger.xy+=vec2(source,loss);
    c[i].next=vec4(u.x,max(0.,u.y+delta),u.z,max(u.w,u.x*phase(i)));
   }
   sync_field();
@@ -159,6 +163,7 @@ void main(){
     if(lane==0)converged=residual[0]<.001?1:0;barrier();if(converged==1)break;
    }
   }
+  if(lane==0)c[0].ledger.w=max(c[0].ledger.w,residual[0]);
   for(int i=lane;i<n;i+=64)for(int a=0;a<3;a++){
    int j=nb(i,2*a);float mob=face_mob(i,j);
    if(mob<=0.){c[i].face[a]=0.;c[i].flux[a]=0.;continue;}
@@ -173,7 +178,7 @@ void main(){
   }
   sync_field();
   // Conservative multi-pass flux correction: no clipping/creating fill.
-  for(int pass=0;pass<16;pass++){
+  for(int limiter=0;limiter<16;limiter++){
    for(int i=lane;i<n;i+=64){
     float outgoing=0.,incoming=0.;
     for(int a=0;a<6;a++){float f=signed_flux(i,a);outgoing+=max(f,0.);incoming+=max(-f,0.);}
@@ -209,7 +214,7 @@ void main(){
      float amount=min(max(0.,1.-u.x),p.process.z*dt/cv);
      float capacity=max(0.,u.y/hs-u.x);
      amount=min(amount,capacity);
-     u.x+=amount;u.z+=amount;
+     u.x+=amount;u.z+=amount;c[i].ledger.z+=amount;
     }
    }
    c[i].next=u;
@@ -243,12 +248,13 @@ func initialize(size:Vector3i,initial:PackedFloat32Array)->bool:
  shader=rd.shader_create_from_spirv(spirv)
  if not shader.is_valid():error="VOF shader creation";close();return false
  pipeline=rd.compute_pipeline_create(shader)
- var packed:=PackedFloat32Array();packed.resize(cells*28)
+ var packed:=PackedFloat32Array();packed.resize(cells*32)
  for i in range(cells):
-  for j in range(4):packed[i*28+j]=initial[i*4+j]
+  for j in range(4):packed[i*32+j]=initial[i*4+j]
  buffer=rd.storage_buffer_create(packed.size()*4,packed.to_byte_array())
  var u:=RDUniform.new();u.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER;u.binding=0;u.add_id(buffer)
- bindings=rd.uniform_set_create([u],shader,0)
+ var uniforms:Array[RDUniform]=[u]
+ bindings=rd.uniform_set_create(uniforms,shader,0)
  if not pipeline.is_valid() or not buffer.is_valid() or not bindings.is_valid():error="VOF allocation";close();return false
  return true
 
