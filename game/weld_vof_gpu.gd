@@ -2,8 +2,8 @@ extends RefCounted
 # Persistent GPU finite-volume reference for metal/void free-surface flow.
 # State: occupied fraction, enthalpy per full cell volume, filler fraction,
 # ever-molten material fraction. Momentum lives on positive cell faces.
-# First-order bounded donor flux reference, NOT geometric PLIC or a
-# calibrated production welding model. All fields remain device-resident
+# Geometric swept-slab VOF with a bounded multidimensional limiter.
+# Reference implementation, not a calibrated production welding model. All fields remain device-resident
 # between batches; only the diagnostic readback is exposed.
 const SOURCE:String="""#version 450
 layout(local_size_x=64) in;
@@ -50,6 +50,78 @@ float conductivity(float t){float k=t+273.15;return .001*mix(10.865+.014*k,5.535
 float gamma(float t){return max(.6,1.5-.00049*(t-1450.));}
 float smooth_fill(int i){if(i<0)return 0.;float v=.5*fill(i);for(int a=0;a<6;a++)v+=fill(nb(i,a))/12.;return v;}
 vec3 gradient(int i){vec3 v=vec3(0);for(int a=0;a<6;a++)v+=vec3(dirs[a])*smooth_fill(nb(i,a));return v/(2.*p.step.y);}
+// Volume below a plane in a unit cube. Reflect negative normal axes
+// before evaluating the inclusion-exclusion CDF of a weighted sum of
+// three independent uniform coordinates. Degenerate planes use the
+// exact lower-dimensional formula rather than divide by tiny numbers.
+float sqpos(float x){return max(x,0.)*max(x,0.);}
+float cubepos(float x){return sqpos(x)*max(x,0.);}
+float plane_volume(vec3 weights,float b){
+ vec3 a=abs(weights);
+ float lo=min(a.x,min(a.y,a.z)),hi=max(a.x,max(a.y,a.z));
+ float mid=a.x+a.y+a.z-lo-hi;
+ float total=lo+mid+hi;
+ if(total<1e-8)return b>=0.?1.:0.;
+ if(b<=0.)return 0.;if(b>=total)return 1.;
+ bool flip=b>total*.5;float t=flip?total-b:b;
+ float v=0.;
+ if(mid<1e-5)v=t/hi;
+ else if(lo<1e-5)v=(sqpos(t)-sqpos(t-mid)-sqpos(t-hi)+sqpos(t-mid-hi))/(2.*mid*hi);
+ else v=(cubepos(t)-cubepos(t-lo)-cubepos(t-mid)-cubepos(t-hi)+cubepos(t-lo-mid)+cubepos(t-lo-hi)+cubepos(t-mid-hi)-cubepos(t-total))/(6.*lo*mid*hi);
+ return clamp(flip?1.-v:v,0.,1.);
+}
+float plane_offset(vec3 n,float f){
+ vec3 a=abs(n);float lo=0.,hi=a.x+a.y+a.z;
+ for(int k=0;k<18;k++){float mid=.5*(lo+hi);if(plane_volume(a,mid)<f)lo=mid;else hi=mid;}
+ return .5*(lo+hi);
+}
+float swept_volume(int donor,int axis,float u,float distance){
+ float f=fill(donor);
+ if(f<1e-8)return 0.;if(f>1.-1e-6)return distance;
+ vec3 n=c[donor].normal.xyz;
+ if(length(n)<1e-6)return f*distance;
+ vec3 a=abs(n);
+ bool high=(u>=0.)==(n[axis]>=0.);
+ float start=high?1.-distance:0.;
+ float b=c[donor].normal.w-start*a[axis];
+ a[axis]*=distance;
+ return distance*plane_volume(a,b);
+}
+// Local height-function curvature where a single-valued, resolved
+// interface exists. Under-resolved corners use the normal divergence.
+float column_height(ivec3 q,int axis,int orientation,out bool valid){
+ ivec3 d=dirs[2*axis]*orientation;
+ int low=at(q-3*d),high=at(q+3*d);
+ valid=low>=0&&high>=0&&fill(low)>.99&&fill(high)<.01;
+ float h=0.;for(int k=-3;k<=3;k++)h+=fill(at(q+k*d));
+ return h*p.step.y;
+}
+float interface_curvature(int i){
+ vec3 n=c[i].normal.xyz;
+ if(length(n)<1e-7)return 0.;
+ vec3 an=abs(n);int axis=an.x>=an.y&&an.x>=an.z?0:(an.y>=an.z?1:2);
+ int t1=(axis+1)%3,t2=(axis+2)%3;
+ int orientation=n[axis]>=0.?1:-1;
+ ivec3 q=xyz(i);float h[9];bool valid=true;
+ for(int b=-1;b<=1;b++)for(int a=-1;a<=1;a++){
+  bool column_ok;
+  h[(a+1)+3*(b+1)]=column_height(q+a*dirs[2*t1]+b*dirs[2*t2],axis,orientation,column_ok);
+  valid=valid&&column_ok;
+ }
+ float dx=p.step.y;
+ if(valid){
+  float hx=(h[5]-h[3])/(2.*dx),hy=(h[7]-h[1])/(2.*dx);
+  float hxx=(h[5]-2.*h[4]+h[3])/(dx*dx),hyy=(h[7]-2.*h[4]+h[1])/(dx*dx);
+  float hxy=(h[8]-h[6]-h[2]+h[0])/(4.*dx*dx);
+  return -1000.*((1.+hy*hy)*hxx-2.*hx*hy*hxy+(1.+hx*hx)*hyy)/pow(1.+hx*hx+hy*hy,1.5);
+ }
+ float k=0.;for(int a=0;a<6;a++){int j=nb(i,a);if(j>=0)k+=dot(c[j].normal.xyz,vec3(dirs[a]));}
+ return k/(2.*dx*.001);
+}
+vec3 center_velocity(int i){
+ if(i<0)return vec3(0);
+ return vec3(.5*(F(i,0)-F(i,1)),.5*(F(i,2)-F(i,3)),.5*(F(i,4)-F(i,5)));
+}
 float gas_p(int i,float ax){vec3 q=(vec3(xyz(i))+.5)*p.step.y;float gap=p.process.x-q.y-.5*p.step.y;float sig=.2+.6*max(gap,.25);vec2 r=q.xz-vec2(ax,p.heat.w);float arc=p.options.y>.5&&gap>0.?1.25663706212e-6*p.heat.x*p.heat.x/(8.*3.14159265*3.14159265*pow(sig*.001,2.))*exp(-dot(r,r)/(2.*sig*sig))*max(c[i].normal.y,0.):0.;return gamma(temp(i))*c[i].pressure.w+arc;}
 float signed_flux(int i,int a){return flux_at(i,a);}
 void main(){
@@ -102,12 +174,13 @@ void main(){
   // A separate phase field controls porous resistance; occupied metal
   // remains metal when it freezes. Only the liquid fraction can leave.
   for(int i=lane;i<n;i+=64){
-   vec3 g=gradient(i);c[i].normal=vec4(length(g)>1e-8?-normalize(g):vec3(0),0.);
+   vec3 g=gradient(i);vec3 nrm=length(g)>1e-8?-normalize(g):vec3(0);
+   float f=fill(i);float offset=f>1e-6&&f<1.-1e-6?plane_offset(nrm,f):0.;
+   c[i].normal=vec4(nrm,offset);
   }
   sync_field();
   for(int i=lane;i<n;i+=64){
-   float k=0.;for(int a=0;a<6;a++){int j=nb(i,a);if(j>=0)k+=dot(c[j].normal.xyz,vec3(dirs[a]));}
-   k=clamp(k/(2.*dx*.001),-2./(dx*.001),2./(dx*.001));
+   float k=fluid(i)?clamp(interface_curvature(i),-2./(dx*.001),2./(dx*.001)):0.;
    c[i].pressure=vec4(0,0,0,p.process.w>=0.?p.process.w:k);
    // Staggered predictor. The old face field is read before any face is
    // replaced. Viscous diffusion is explicit and applied on face DOFs.
@@ -118,7 +191,14 @@ void main(){
     float lap=0.;for(int d=0;d<6;d++){int kidx=nb(i,d);lap+=(kidx>=0?c[kidx].face[a]:0.)-c[i].face[a];}
     float t=fluid(i)?temp(i):temp(j);
     float mu=.0076*exp(5500.*(1./(max(t,1435.)+273.15)-1./1708.15));
-    float force=(a==1?-p.step.z:0.)+mu/rho*1e6*lap/(dx*dx);
+    vec3 adv=.5*(center_velocity(i)+center_velocity(j));adv[a]=c[i].face[a];
+    float convection=0.;
+    for(int axis=0;axis<3;axis++){
+     int upwind=nb(i,axis*2+(adv[axis]>=0.?1:0));
+     float upstream=upwind>=0?c[upwind].face[a]:0.;
+     convection+=abs(adv[axis])*(c[i].face[a]-upstream)/dx;
+    }
+    float force=(a==1?-p.step.z:0.)+mu/rho*1e6*lap/(dx*dx)-convection;
     int l=fluid(i)?i:j;
     vec3 gt=vec3(0);
     for(int d=0;d<6;d++){int m=nb(l,d);gt+=vec3(dirs[d])*((fill(m)>1e-6?temp(m):t)-t)/(2.*dx);}
@@ -177,9 +257,10 @@ void main(){
    float u=c[i].face[a]-alpha*mob*(pj-pi);
    c[i].face[a]=u;
    int donor=u>=0.?i:j;
-   // First-order conservative donor-cell VOF. A bounded swept slab
-   // replaces particle scatter/gather; PLIC is a future refinement.
-   c[i].flux[a]=fluid(donor)?sign(u)*min(abs(u)*dt/dx,.35)*fill(donor):0.;
+   // PLIC swept slab through the donor cell. All subsequent limiters
+   // operate on the shared signed flux, not independent cell values.
+   float distance=min(abs(u)*dt/dx,.35);
+   c[i].flux[a]=fluid(donor)?sign(u)*swept_volume(donor,a,u,distance):0.;
   }
   sync_field();
   // Conservative multi-pass flux correction: no clipping/creating fill.
