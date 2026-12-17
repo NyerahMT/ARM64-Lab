@@ -9,6 +9,11 @@ var surface_fallbacks:int=0
 var column_path_active:bool=false
 var vof_device
 var vof_initial:=PackedFloat32Array()
+var backing_initial:=PackedFloat32Array()
+var vof_joint:=PackedFloat32Array()
+var backing_melted_mm3:float=0.0
+var backing_volume_error:float=0.0
+var rollback_count:int=0
 var vof_fill:=PackedFloat32Array()
 var vof_hot:=PackedFloat32Array()
 var vof_data:=PackedFloat32Array()
@@ -20,16 +25,19 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  vof_initial.resize(N*4);vof_initial.fill(0.0)
  vof_fill.resize(N);vof_fill.fill(0.0)
  vof_hot.resize(N);vof_hot.fill(0.0)
+ backing_initial.resize(N);backing_initial.fill(0.0)
  for i in density:
   vof_initial[i*4]=float(density[i])/CELL_VOL
   vof_fill[i]=vof_initial[i*4]
+  if use_groove and use_backing:
+   for j in bins[i]:
+    if backing[j]!=0:backing_initial[i]+=vol[j]/CELL_VOL
  initial_density=vof_fill.duplicate()
  feed_requested=0.0
  vof_data.clear()
  column_renderer=Surface.new();surface_fallbacks=0;column_path_active=false
  column_data=Surface.columns(vof_fill,vof_hot,NX,NY,NZ,DX,plate_bottom)
- if use_groove:
-  healthy=false;failure_reason="VOF groove contact model not qualified"
+ vof_joint.clear();backing_melted_mm3=0.0;backing_volume_error=0.0;rollback_count=0
  update_electrode_geometry()
 
 func enable_gpu()->bool:
@@ -37,7 +45,7 @@ func enable_gpu()->bool:
  if not healthy:return false
  if vof_device!=null:return true
  vof_device=VOF.new()
- if not vof_device.initialize(Vector3i(NX,NY,NZ),vof_initial):
+ if not vof_device.initialize(Vector3i(NX,NY,NZ),vof_initial,backing_initial if groove and backing_enabled else PackedFloat32Array()):
   gpu_error=vof_device.error;failure_reason=gpu_error;healthy=false
   vof_device.close();vof_device=null;return false
  gpu_error="";return true
@@ -47,7 +55,7 @@ func close_gpu():
  vof_device=null
 
 func update_electrode_geometry():
- electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm
+ electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm+avc_offset_mm
  arc_foot_y_mm=height_at(arc_x,arc_z)
  arc_gap_mm=electrode_y_mm-arc_foot_y_mm
  arc_sigma_mm=footprint_sigma(arc_gap_mm)
@@ -56,11 +64,15 @@ func update_electrode_geometry():
 func publish_field():
  var started:int=Time.get_ticks_usec()
  vof_data=vof_device.read()
- if vof_data.size()!=N*32:
+ vof_joint=vof_device.read_joint()
+ rollback_count=vof_device.retries
+ if vof_data.size()!=N*32 or (groove and backing_enabled and vof_joint.size()!=N*4):
   healthy=false;failure_reason="VOF readback size";return
  p.clear();v.clear();origin.clear();vol.clear();h.clear();filler.clear();backing.clear();ever_molten.clear()
  density.clear();surface.clear();bins.clear()
  var total:float=0.0;var energy:float=0.0
+ var backing_total:float=0.0;var backing_expected:float=0.0
+ backing_melted_mm3=0.0
  supplied_j=0.0;lost_j=0.0;added_volume=0.0;peak_temp=AMBIENT;liquid_count=0;max_velocity=0.0
  for i in range(N):
   var b:int=i*32
@@ -95,18 +107,24 @@ func publish_field():
   var j:int=p.size()
   p.append(q);vol.append(f*CELL_VOL);h.append(enthalpy)
   filler.append(1 if vof_data[b+2]/f>.5 else 0)
-  backing.append(0);ever_molten.append(1 if vof_data[b+3]/f>.5 else 0)
+  backing.append(1 if vof_joint.size()==N*4 and vof_joint[i*4]/f>.5 else 0);ever_molten.append(1 if vof_data[b+3]/f>.5 else 0)
+  if vof_joint.size()==N*4:
+   backing_total+=vof_joint[i*4]*CELL_VOL
+   backing_melted_mm3+=vof_joint[i*4+1]*CELL_VOL
   density[i]=f*CELL_VOL;bins[i]=[j]
   var col:int=c.x+NX*c.z
   if not surface.has(col) or c.y>coord(int(surface[col])).y:surface[col]=i
  topology_count=p.size()
+ if vof_joint.size()==N*4:
+  for f in backing_initial:backing_expected+=f*CELL_VOL
+  backing_volume_error=absf(backing_total-backing_expected)
  mass_error=absf(total-initial_volume-added_volume)
  energy_error=absf(energy-supplied_j+lost_j)
  uncaptured_volume=maxf(0.0,feed_requested-added_volume)
  projection_residual=vof_data[31]
  divergence=projection_residual
  mesh_support_volume_error=mass_error
- if mass_error>.02 or energy_error>.10:
+ if mass_error>.02 or energy_error>.10 or backing_volume_error>.02:
   healthy=false;failure_reason="VOF conservation %.6f mm3 / %.6f J"%[mass_error,energy_error]
  column_data=Surface.columns(vof_fill,vof_hot,NX,NY,NZ,DX,plate_bottom)
  thermal_apply_ms+=(Time.get_ticks_usec()-started)*.001
@@ -125,7 +143,7 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
    heating=false
   var traveling:bool=heating and arc_elapsed+1e-8>=preheat_seconds
   var velocity_command:float=travel_mm_s if traveling else 0.0
-  var limit:float=maxf(0.0,(NX-3)*DX-arc_x)
+  var limit:float=maxf(0.0,travel_end_mm-arc_x)
   if traveling and limit<1e-7:heating=false;traveling=false;velocity_command=0.0
   var stable_dt:float=minf(CAPILLARY_DT_MAX,.30*DX/maxf(max_velocity,1.0))
   var interval:float=minf(remaining,32.0*stable_dt)
@@ -139,6 +157,7 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
    var until:float=((pulse_duty if peak else 1.0)-cycle)/pulse_hz
    if until>1e-8:interval=minf(interval,until)
   if interval<=1e-8:break
+  advance_avc(interval,volts,heating)
   if heating and oscillation_enabled:
    arc_z=clampf(JOINT_Z+cross_center_mm+weave_position(weave_time+interval*.5,oscillation_width_mm,oscillation_speed_mm_s,left_dwell,right_dwell),2.0*DX,(NZ-2)*DX)
   var feed:float=PI*pow(diameter_mm*.5,2.0)*rod_ipm*25.4/60.0 if traveling else 0.0
@@ -158,20 +177,80 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   # Counter indicates batches with liquid observed at readback, not
   # the exact number of liquid-only substeps inside each dispatch.
   if liquid_count>0:motion_batches+=1;motion_gpu_steps+=count
-  if max_velocity*interval/count/DX>.35:
-   # Do not pretend the clipped flux is an accurate high-CFL solve.
-   healthy=false;failure_reason="VOF advective CFL exceeded"
+  # The device checks the peak CFL of every actual projected substep
+  # and retries the entire physical interval with a smaller timestep.
+  # End-of-batch velocity only informs the next interval.
  dropped_time+=maxf(remaining,0.0);ticks+=1
  update_electrode_geometry()
  cost_ms=(Time.get_ticks_usec()-started)*.001
 
+func sample_fill(q:Vector3i)->float:
+ if q.x<0 or q.x>=NX or q.y<0 or q.y>=NY or q.z<0 or q.z>=NZ:return 0.0
+ return vof_fill[idx(q)]
+
+static func plane_volume(n:Vector3,b:float)->float:
+ var a:Vector3=n.abs()
+ var lo:float=minf(a.x,minf(a.y,a.z));var hi:float=maxf(a.x,maxf(a.y,a.z))
+ var mid:float=a.x+a.y+a.z-lo-hi;var total:float=lo+mid+hi
+ if b<=0.0:return 0.0
+ if b>=total:return 1.0
+ var flip:bool=b>total*.5;var t:float=total-b if flip else b
+ var result:float=0.0
+ if mid<.00001:result=t/maxf(hi,1e-8)
+ elif lo<.00001:
+  result=(pow(maxf(t,0.0),2.0)-pow(maxf(t-mid,0.0),2.0)-pow(maxf(t-hi,0.0),2.0)+pow(maxf(t-mid-hi,0.0),2.0))/(2.0*mid*hi)
+ else:
+  for mask in range(8):
+   var v:float=t;var bits:int=0
+   for k in range(3):
+    if mask&(1<<k):v-=a[k];bits+=1
+   result+=(1.0 if bits%2==0 else -1.0)*pow(maxf(v,0.0),3.0)
+  result/=6.0*lo*mid*hi
+ return clampf(1.0-result if flip else result,0.0,1.0)
+
+func groove_ray_height(x:float,z:float)->float:
+ var ix:int=floori(x/DX);var iz:int=floori(z/DX)
+ if ix<1 or ix>=NX-1 or iz<1 or iz>=NZ-1:return 0.0
+ var ux:float=x/DX-ix;var uz:float=z/DX-iz
+ # Exact analytic cut for untouched stock. For changed cells use
+ # the local reconstructed PLIC plane instead of averaging the two
+ # groove sidewalls into a fictitious closed root.
+ var base_top:float=0.0
+ var half:float=absf(z-JOINT_Z)
+ if half>=root_gap*.5:
+  base_top=minf(plate_top,plate_bottom+land+(half-root_gap*.5)/tan(deg_to_rad(bevel_deg)))
+ var back_top:float=plate_bottom if backing_enabled and half<BACKING_WIDTH*.5 else 0.0
+ for y in range(NY-1,-1,-1):
+  var q:=Vector3i(ix,y,iz);var i:int=idx(q);var f:float=vof_fill[i]
+  if f<1e-6:continue
+  if vof_initial.size()==N*4 and absf(f-vof_initial[i*4])<1e-6 and (vof_data.size()!=N*32 or vof_data[i*32+3]<1e-6):
+   var top:float=base_top if y*DX>=plate_bottom-1e-6 else back_top
+   var lower:float=plate_bottom if y*DX>=plate_bottom-1e-6 else plate_bottom-BACKING_THICKNESS
+   if top>maxf(lower,y*DX)+1e-7:return minf(top,(y+1)*DX)
+   continue
+  if f>=1.0-1e-6:return (y+1)*DX
+  var g:=Vector3(sample_fill(q+Vector3i.RIGHT)-sample_fill(q-Vector3i.RIGHT),sample_fill(q+Vector3i.UP)-sample_fill(q-Vector3i.UP),sample_fill(q+Vector3i.BACK)-sample_fill(q-Vector3i.BACK))
+  if g.length_squared()<1e-8:return (float(y)+f)*DX
+  var n:Vector3=-g.normalized()
+  var a:Vector3=n.abs();var lo:float=0.0;var hi:float=a.x+a.y+a.z
+  for k in range(18):
+   var mid:float=.5*(lo+hi)
+   if plane_volume(n,mid)<f:lo=mid
+   else:hi=mid
+  var b:float=.5*(lo+hi)-a.x*(ux if n.x>=0.0 else 1.0-ux)-a.z*(uz if n.z>=0.0 else 1.0-uz)
+  if b<0.0:continue
+  if n.y<=0.0 or a.y<1e-8:return (y+1)*DX
+  return (float(y)+clampf(b/a.y,0.0,1.0))*DX
+ return 0.0
+
 func height_at(x:float,z:float)->float:
+ if groove and vof_fill.size()==N:return groove_ray_height(x,z)
  if column_data.get("valid",false) and x>=DX and x<=(NX-1)*DX and z>=DX and z<=(NZ-1)*DX:
   return Surface.sample(column_data["height"],NX,NZ,x,z,DX)
  return super.height_at(x,z)
 
 func mesh_arrays()->Array:
- if column_data.get("valid",false):
+ if not groove and column_data.get("valid",false):
   var arrays:Array=column_renderer.build(column_data,NX,NZ,DX,plate_top,plate_bottom)
   if not arrays.is_empty():
    column_path_active=true
@@ -194,6 +273,8 @@ func presentation():
  var copy=super.presentation()
  copy.vof_fill=vof_fill.duplicate();copy.vof_hot=vof_hot.duplicate()
  copy.vof_data=vof_data.duplicate()
+ copy.vof_initial=vof_initial.duplicate();copy.backing_initial=backing_initial.duplicate();copy.vof_joint=vof_joint.duplicate()
+ copy.backing_melted_mm3=backing_melted_mm3;copy.backing_volume_error=backing_volume_error;copy.rollback_count=rollback_count
  copy.column_data=column_data.duplicate(true);copy.surface_fallbacks=surface_fallbacks
  copy.projection_residual=projection_residual
  copy.using_vof=true
