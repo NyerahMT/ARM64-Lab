@@ -19,7 +19,12 @@ layout(push_constant,std430) uniform Params {
  vec4 mat; // cell volume, CAP, HS, HL
 } p;
 const ivec3 dirs[6]=ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
-const float rho=7000.0, mu=.0067, dg=-.00049, gamma0=1.5;
+const float rho=7000.0, dg=-.00049, gamma0=1.5;
+// Nominal stainless liquid viscosity in Pa*s. Arrhenius interpolation
+// anchored near liquidus and superheated liquid; provisional alloy fit.
+float viscosity(float c){
+ return .0076*exp(5500.*(1./(max(c,1435.)+273.15)-1./1708.15));
+}
 // Effective mushy permeability closure, provisional at the resolved scale.
 const float mushy_constant=5e6;
 shared float vmax[64];
@@ -32,6 +37,10 @@ shared int liquid_n;
 shared int normal_n;
 shared int contacts;
 shared int angle_error_scaled;
+shared float pressure_residual;
+shared float worst_residual;
+shared float pressure_scale;
+shared int pressure_sweeps;
 int idx(ivec3 c) {
  if(any(lessThan(c,ivec3(0)))||any(greaterThanEqual(c,p.dims.xyz)))return -1;
  return c.x+p.dims.x*(c.y+p.dims.y*c.z);
@@ -90,12 +99,48 @@ float mobility(int i,int j){
  float mj=g[j].normal.w;
  return 2.*mi*mj/max(mi+mj,1e-12);
 }
+// Velocity gradients in mm/s per mm, hence 1/s. Mirrored wall
+// velocity enforces no slip; gas faces carry prescribed traction.
+vec3 velocity_gradient(int i,int axis){
+ ivec3 c=coord(i);vec3 u=g[i].oldv.xyz;
+ int a=idx(c+dirs[axis*2]),b=idx(c+dirs[axis*2+1]);
+ vec3 plus=liquid(a)?g[a].oldv.xyz:(wall(a)?-u:u);
+ vec3 minus=liquid(b)?g[b].oldv.xyz:(wall(b)?-u:u);
+ return (plus-minus)/(2.*p.timing.x);
+}
+vec3 viscous_flux(int i,int j,int a){
+ vec3 u=g[i].oldv.xyz;
+ float mui=viscosity(g[i].mass.w);
+ if(wall(j))return -2.*mui*u/p.timing.x;
+ if(!liquid(j))return vec3(0);
+ vec3 other=g[j].oldv.xyz;
+ float muj=viscosity(g[j].mass.w);
+ float muf=2.*mui*muj/(mui+muj);
+ int ax=a/2;float signv=(a%2==0)?1.:-1.;
+ vec3 transposed=vec3(0);
+ for(int k=0;k<3;k++){
+  if(k==ax)transposed[k]=(other[k]-u[k])/p.timing.x;
+  else transposed[k]=signv*.5*(velocity_gradient(i,k)[ax]+velocity_gradient(j,k)[ax]);
+ }
+ return muf*((other-u)/p.timing.x+transposed);
+}
+float packing_target(int i){
+ // A deficit only generates compression in a fully surrounded interior
+ // cell; a real free surface must not be filled by numerical pressure.
+ bool interior=true;ivec3 c=coord(i);
+ for(int a=0;a<6;a++){
+  int j=idx(c+dirs[a]);
+  if(!wall(j)&&support_fraction(j)<.85)interior=false;
+ }
+ float error=g[i].oldv.w-1.;
+ return clamp(interior?error:max(error,0.),-.25,.25)*p.timing.x/.020;
+}
 float face(int i,int a){return a<4?g[i].a[a]:g[i].b[a-4];}
 float ext(int i,int a){return a<4?g[i].pa[a]:g[i].pb[a-4];}
 void syncgrid(){memoryBarrierBuffer();barrier();}
 void main(){
  int lane=int(gl_LocalInvocationID.x),n=p.dims.w,m=p.offset.w;
- if(lane==0){remaining=p.timing.y;speedmax=max(p.timing.z,0.);iterations=0;failed=0;contacts=0;angle_error_scaled=0;}
+ if(lane==0){remaining=p.timing.y;speedmax=max(p.timing.z,0.);iterations=0;failed=0;contacts=0;angle_error_scaled=0;worst_residual=0.;pressure_sweeps=0;}
  barrier();
  while(remaining>1e-8&&iterations<96&&failed==0){
   if(lane==0){stepdt=min(remaining,min(.002,.35*p.timing.x/max(speedmax,1.)));}
@@ -200,14 +245,13 @@ void main(){
   syncgrid();
   for(int row=lane;row<liquid_n;row+=64){
    int i=g[row].info.z;
-   vec3 u=g[i].oldv.xyz,lap=vec3(0),grad=vec3(0);
+   vec3 u=g[i].oldv.xyz,stress=vec3(0),grad=vec3(0);
    float t=g[i].mass.w,f=phase(g[i].mass.z/max(g[i].mass.x,1e-12));
    bool exposed=false;ivec3 c=coord(i);
    for(int a=0;a<6;a++){
     int j=idx(c+dirs[a]);
-    if(liquid(j))lap+=g[j].oldv.xyz-u;
-    else if(wall(j))lap-=2.*u;
-    else exposed=true;
+    stress+=viscous_flux(i,j,a);
+    if(!wall(j)&&!liquid(j))exposed=true;
     float tj=j>=0&&g[j].mass.x>0.?g[j].mass.w:t;
     grad+=vec3(dirs[a])*(tj-t)/(2.*dx);
    }
@@ -215,7 +259,7 @@ void main(){
    vec3 shear=exposed?(grad-normal*dot(grad,normal))*(dg*1000.):vec3(0);
    float drag=mushy_constant*(1.-f)*(1.-f)/(f*f*f+.001)/rho;
    g[i].normal.w=1./(1.+drag*dt);
-   vec3 accel=vec3(0,-9806.65,0)+lap*(mu/rho*1e6/(dx*dx))+shear*(1e6/(rho*dx));
+   vec3 accel=vec3(0,-9806.65,0)+stress*(1e6/(rho*dx))+shear*(1e6/(rho*dx));
    g[i].vel=vec4((u+accel*dt)*g[i].normal.w,0);
   }
   syncgrid();
@@ -241,21 +285,47 @@ void main(){
     if(a<4){g[i].a[a]=speed;g[i].pa[a]=boundary_pressure;}
     else{g[i].b[a-4]=speed;g[i].pb[a-4]=boundary_pressure;}
    }
-   float target=max(0.,g[i].oldv.w-1.)*dx/.020;
+   float target=packing_target(i);
    g[i].eq=vec4(boundary-(div-target)/alpha,count>0.?1./count:0.,0.,0.);
   }
   syncgrid();
-  // Same 24 Jacobi sweeps as CPU reference, executed on the device.
-  for(int k=0;k<24;k++){
-   int src=2+(k&1),dst=3-(k&1);
-   for(int row=lane;row<liquid_n;row+=64){
-    int i=g[row].info.z;
-    float sum=g[i].eq.x;ivec3 c=coord(i);
-    for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(liquid(j))sum+=mobility(i,j)*g[j].eq[src];}
-    g[i].eq[dst]=sum*g[i].eq.y;
-   }
-   syncgrid();
+  // Red-black Gauss-Seidel on the six-neighbor stencil; check the
+  // actual pressure equation residual, not a fixed iteration count.
+  float local_scale=0.;
+  for(int row=lane;row<liquid_n;row+=64){
+   int i=g[row].info.z;local_scale=max(local_scale,abs(g[i].eq.x));
   }
+  vmax[lane]=local_scale;barrier();
+  for(int stride=32;stride>0;stride/=2){if(lane<stride)vmax[lane]=max(vmax[lane],vmax[lane+stride]);barrier();}
+  if(lane==0)pressure_scale=max(vmax[0],1.);
+  barrier();
+  for(int k=0;k<64;k++){
+   for(int color=0;color<2;color++){
+    for(int row=lane;row<liquid_n;row+=64){
+     int i=g[row].info.z;ivec3 c=coord(i);
+     if(((c.x+c.y+c.z)&1)!=color)continue;
+     float sum=g[i].eq.x;
+     for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(liquid(j))sum+=mobility(i,j)*g[j].eq.z;}
+     g[i].eq.z=mix(g[i].eq.z,sum*g[i].eq.y,1.35);
+    }
+    syncgrid();
+   }
+   if((k&3)==3){
+    float err=0.;
+    for(int row=lane;row<liquid_n;row+=64){
+     int i=g[row].info.z;ivec3 c=coord(i);float sum=g[i].eq.x;
+     for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(liquid(j))sum+=mobility(i,j)*g[j].eq.z;}
+     if(g[i].eq.y>0.)err=max(err,abs(sum-g[i].eq.z/g[i].eq.y));
+    }
+    vmax[lane]=err;barrier();
+    for(int stride=32;stride>0;stride/=2){if(lane<stride)vmax[lane]=max(vmax[lane],vmax[lane+stride]);barrier();}
+    if(lane==0){pressure_residual=vmax[0]/pressure_scale;pressure_sweeps+=4;}
+    barrier();
+    if(pressure_residual<.005)break;
+   }
+  }
+  if(lane==0)worst_residual=max(worst_residual,pressure_residual);
+  barrier();
   for(int row=lane;row<liquid_n;row+=64){
    int i=g[row].info.z;
    vec3 u=vec3(0);ivec3 c=coord(i);
@@ -304,7 +374,7 @@ void main(){
   if(lane==0){speedmax=vmax[0];remaining=max(0.,remaining-dt);iterations++;}
   barrier();
  }
- if(lane==0){result=vec4(remaining,speedmax,float(iterations),float(failed));contact_stats=vec4(float(contacts),float(angle_error_scaled)*1e-7,0,0);}
+ if(lane==0){result=vec4(remaining,speedmax,float(iterations),float(failed));contact_stats=vec4(float(contacts),float(angle_error_scaled)*1e-7,worst_residual,float(pressure_sweeps));}
 }
 """
 var rd:RenderingDevice
@@ -390,7 +460,7 @@ func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,o
  var output:PackedByteArray=rd.buffer_get_data(buffers[0],0,m*48)
  if output.size()!=m*48:error="Mechanical readback";return {}
  last_ms=float(Time.get_ticks_usec()-begin)*.001
- return {"points":output,"speed":stats[1],"steps":int(stats[2]),"contacts":int(stats[4]),"angle_error":stats[5]}
+ return {"points":output,"speed":stats[1],"steps":int(stats[2]),"contacts":int(stats[4]),"angle_error":stats[5],"pressure_residual":stats[6],"pressure_sweeps":int(stats[7])}
 
 func close():
  if rd==null:return
