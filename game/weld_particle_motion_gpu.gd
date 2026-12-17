@@ -108,19 +108,20 @@ vec3 velocity_gradient(int i,int axis){
  vec3 minus=liquid(b)?g[b].oldv.xyz:(wall(b)?-u:u);
  return (plus-minus)/(2.*p.timing.x);
 }
+vec3 cached_gradient(int i,int axis){return axis==0?g[i].pa.xyz:(axis==1?g[i].pb.xyz:g[i].eq.xyz);}
 vec3 viscous_flux(int i,int j,int a){
  vec3 u=g[i].oldv.xyz;
- float mui=viscosity(g[i].mass.w);
+ float mui=g[i].eq.w;
  if(wall(j))return -2.*mui*u/p.timing.x;
  if(!liquid(j))return vec3(0);
  vec3 other=g[j].oldv.xyz;
- float muj=viscosity(g[j].mass.w);
+ float muj=g[j].eq.w;
  float muf=2.*mui*muj/(mui+muj);
  int ax=a/2;float signv=(a%2==0)?1.:-1.;
  vec3 transposed=vec3(0);
  for(int k=0;k<3;k++){
   if(k==ax)transposed[k]=(other[k]-u[k])/p.timing.x;
-  else transposed[k]=signv*.5*(velocity_gradient(i,k)[ax]+velocity_gradient(j,k)[ax]);
+  else transposed[k]=signv*.5*(cached_gradient(i,k)[ax]+cached_gradient(j,k)[ax]);
  }
  return muf*((other-u)/p.timing.x+transposed);
 }
@@ -150,7 +151,12 @@ void main(){
  if(lane==0){remaining=p.timing.y;speedmax=max(p.timing.z,0.);iterations=0;failed=0;contacts=0;angle_error_scaled=0;worst_residual=0.;pressure_sweeps=0;}
  barrier();
  while(remaining>1e-8&&iterations<96&&failed==0){
-  if(lane==0){stepdt=min(remaining,min(.002,.35*p.timing.x/max(speedmax,1.)));}
+  if(lane==0){
+   // Explicit geometry-dependent surface tension: shortest resolved
+   // capillary wave imposes a stricter limit than the advective CFL.
+   float capdt=sqrt(rho*pow(p.timing.x*.001,3.)/(4.*3.14159265*1.54));
+   stepdt=min(remaining,min(capdt,.35*p.timing.x/max(speedmax,1.)));
+  }
   barrier();
   float dt=stepdt,dx=p.timing.x;
   for(int i=lane;i<n;i+=64){g[i].info=ivec4(-1,0,0,0);}
@@ -248,6 +254,15 @@ void main(){
    for(int a=0;a<6;a++)grad+=vec3(dirs[a])*smooth_fraction(idx(c+dirs[a]));
    vec3 normal=length(grad)>1e-6?-normalize(grad):vec3(0);
    g[i].normal.xyz=liquid(i)?contact_normal(i,normal):normal;
+  }
+  syncgrid();
+  // Cache the three velocity gradients and viscosity once per liquid
+  // cell. These scratch channels are reused only after the stress pass.
+  for(int row=lane;row<liquid_n;row+=64){
+   int i=g[row].info.z;
+   g[i].pa=vec4(velocity_gradient(i,0),0.);
+   g[i].pb=vec4(velocity_gradient(i,1),0.);
+   g[i].eq=vec4(velocity_gradient(i,2),viscosity(g[i].mass.w));
   }
   syncgrid();
   for(int row=lane;row<liquid_n;row+=64){
