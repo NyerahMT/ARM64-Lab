@@ -678,6 +678,32 @@ func check_game_fluid():
  station.close_garage();menu.return_home()
  if menu.mode!="HOME" or not menu.home.visible or not old_tile.visible or arc.visible:
   push_error("GAME FLUID DEVICE FAIL: production return home");get_tree().quit(1);return
+ # Exercise the new gameplay route with its real 36x18x20 coupon,
+ # persistent worker, mesh publication and physical operator setpoints.
+ menu.vof_enabled=true
+ menu.select_joint(false)
+ menu.current.value=135.0;menu.voltage.value=11.5;menu.travel.value=5.1;menu.feed.value=15.0
+ menu.open_weld()
+ station=menu.station;station.set_process(false)
+ station.schedule_particle(0.0);station.collect_particle(true)
+ if not station.use_vof or not station.particle_ready or not station.particle_model.healthy or not station.particle_model.using_vof or station.particle_mesh.mesh==null:
+  push_error("GAME FLUID DEVICE FAIL: VOF garage initialization");get_tree().quit(1);return
+ station.arc_on=true;station.particle_new_arc=true
+ var vof_start:int=Time.get_ticks_usec()
+ var start_x:float=station.particle_model.arc_x
+ for i in range(120):
+  if i%12==0:station.particle_mesh_due=.2
+  station.schedule_particle(1.0/60.0);station.collect_particle(true)
+  if not station.particle_model.healthy:
+   push_error("GAME FLUID DEVICE FAIL: VOF garage "+station.particle_model.failure_reason);get_tree().quit(1);return
+  if station.particle_model.added_volume>.01 and station.particle_model.arc_x>start_x+.1 and station.particle_model.liquid_count>0:break
+ var vof_model=station.particle_model
+ print("PRODUCTION VOF TRACE | simulated s ",station.particle_sim_seconds," | wall ms ",(Time.get_ticks_usec()-vof_start)*.001," | peak C ",vof_model.peak_temp," | liquid cells ",vof_model.liquid_count," | filler mm3 ",vof_model.added_volume," | uncaptured mm3 ",vof_model.uncaptured_volume," | travel mm ",vof_model.arc_x-start_x," | mass err ",vof_model.mass_error," | energy err ",vof_model.energy_error," | residual ",vof_model.projection_residual)
+ if vof_model.gpu_steps<=0 or vof_model.motion_batches<=0 or vof_model.added_volume<=.01 or vof_model.arc_x<=start_x+.1 or station.particle_mesh.mesh==null or station.particle_mesh.mesh.get_surface_count()==0:
+  push_error("GAME FLUID DEVICE FAIL: VOF actual gameplay melting and deposition");get_tree().quit(1);return
+ print("PRODUCTION VOF WORKER PASS | full coupon, actual melting, moving arc, filler capture, persistent GPU and mesh")
+ station.arc_on=false
+ station.close_garage();menu.return_home()
  menu.free()
  print("PRODUCTION WELD PASS | single menu, supported setpoints, flat and groove workpieces, hold and return home")
  get_tree().quit()
