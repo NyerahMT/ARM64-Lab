@@ -467,25 +467,41 @@ func advance_avc(dt:float,volts:float,heating:bool):
  avc_offset_mm=clampf(avc_offset_mm+speed*dt,-3.0,8.0)
  update_electrode_geometry()
 
+# Preserve exact cold bevel and backing intersections even when
+# nearby material becomes mobile. Only changed cells use the
+# interpolated particle-volume approximation. The old whole-column
+# switch replaced the entire root opening with a blurred height field
+# as soon as any one packet moved.
+func groove_ray_coverage(x:float,z:float,y:float)->float:
+ var px:float=x/DX-.5;var pz:float=z/DX-.5
+ var bx:int=floori(px);var bz:int=floori(pz)
+ var cy:int=floori(y/DX)
+ var value:float=0.0
+ var cold_hit:float=1.0 if in_stock(Vector3(x,y,z)) else 0.0
+ for zz in range(2):
+  for xx in range(2):
+   var cx:int=bx+xx;var cz:int=bz+zz
+   if not inside(Vector3i(cx,cy,cz)):continue
+   var i:int=idx(Vector3i(cx,cy,cz))
+   if not bins.has(i):continue
+   var w:float=(1.0-absf(px-cx))*(1.0-absf(pz-cz))
+   var coverage:float=cold_hit if stock_ray_mask(i)>=0 else fraction(i)
+   value+=w*coverage
+ return value
+
+func groove_axis_height(x:float,z:float)->float:
+ # Evaluate at subcell ray midpoints, consistent with the cold stock
+ # integration. Do not infer metal above an open root from sidewall
+ # cells that the axial ray never intersects.
+ for sy in range(NY*4-1,-1,-1):
+  var y:float=(float(sy)+.5)*DX*.25
+  if groove_ray_coverage(x,z,y)>=.5:
+   return (float(sy)+1.0)*DX*.25
+ return plate_bottom-BACKING_THICKNESS if backing_enabled else 0.0
+
 func update_electrode_geometry():
  electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm+avc_offset_mm
- arc_foot_y_mm=height_at(arc_x,arc_z)
- # In an unchanged groove, the exact axis ray can reach the backing
- # even if neighboring beveled cells appear filled in a bilinear slice.
- if groove:
-  var ix:int=floori(arc_x/DX)
-  var iz:int=floori(arc_z/DX)
-  if ix>=0 and ix<NX and iz>=0 and iz<NZ:
-   var unchanged:bool=true
-   for y in range(NY):
-    var i:int=idx(Vector3i(ix,y,iz))
-    if bins.has(i) and stock_ray_mask(i)<0:unchanged=false;break
-   if unchanged:
-    arc_foot_y_mm=plate_bottom-BACKING_THICKNESS if backing_enabled else 0.0
-    for sy in range(NY*4-1,-1,-1):
-     var h_y:float=(float(sy)+.5)*DX*.25
-     if in_stock(Vector3(arc_x,h_y,arc_z)):
-      arc_foot_y_mm=(float(sy)+1.0)*DX*.25;break
+ arc_foot_y_mm=groove_axis_height(arc_x,arc_z) if groove else height_at(arc_x,arc_z)
  arc_gap_mm=electrode_y_mm-arc_foot_y_mm
  arc_sigma_mm=footprint_sigma(arc_gap_mm)
  arc_contact=arc_gap_mm<=.25
@@ -506,11 +522,14 @@ func source_weights(power:float)->Dictionary:
  # Gaussian angular quadrature starts at the physical tungsten tip.
  # Trace each ray down through the actual cold cut or dynamic metal.
  # The incident sum includes rays escaping the coupon: no reallocation.
- # Half-sigma ray spacing, +/- 3 sigma. A finite cathode footprint
- # avoids a singular source at the electrode apex.
- for rz in range(-6,7):
+ # Resolve the narrow transverse root opening at quarter-sigma
+ # spacing while retaining half-sigma longitudinal spacing. The
+ # incident sum includes every ray, so refinement adds no energy.
+ var transverse_samples:int=12 if groove else 6
+ var transverse_spacing:float=.25 if groove else .5
+ for rz in range(-transverse_samples,transverse_samples+1):
   for rx in range(-6,7):
-   var direction:=Vector2(float(rx),float(rz))*.5
+   var direction:=Vector2(float(rx)*.5,float(rz)*transverse_spacing)
    var beam:float=exp(-.5*direction.length_squared())
    incident_sum+=beam
    if arc_contact:continue
@@ -2034,6 +2053,17 @@ static func validate_electrode()->bool:
  if b.is_empty() or b==a or s.arc_sigma_mm<=original or absf(s.electrode_y_mm-s.plate_bottom-3.0)>.0001:return false
  s.reset(false,false)
  if absf(s.electrode_y_mm-s.plate_top-3.0)>.0001:return false
+ # Mark an unchanged backing packet as dynamically reconstructed.
+ # Adjacent cold sidewalls must not become an axial obstruction.
+ s.reset(true,true)
+ var root_cell:int=s.idx(s.cell(Vector3(s.arc_x,s.plate_bottom-DX*.5,s.arc_z)))
+ if not s.bins.has(root_cell):return false
+ var root_point:int=s.bins[root_cell][0]
+ s.stock_subdivided[root_point]=1
+ s.update_electrode_geometry()
+ if absf(s.arc_foot_y_mm-s.plate_bottom)>DX*.25 or absf(s.arc_gap_mm-2.0)>DX*.25:
+  print("ELECTRODE MIXED GEOMETRY FAIL | foot ",s.arc_foot_y_mm," gap ",s.arc_gap_mm);return false
+ print("ELECTRODE MIXED GEOMETRY PASS | exact cold bevel retained around modified backing")
  print("ELECTRODE GEOMETRY PASS | backing and plate datum, gap-dependent physical interception")
  return true
 
