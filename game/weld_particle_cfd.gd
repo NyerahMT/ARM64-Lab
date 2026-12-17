@@ -505,20 +505,55 @@ func inject_rod(dt:float,rod_ipm:float,diameter_mm:float,pulse:bool):
  if best<0:
   uncaptured_volume+=rod_pending;rod_pending=0.0
   return
- var amount:float=minf(rod_pending,CELL_VOL*.5)
- var mass:float=density[best]
- var e:float=float(cell_heat[best])/mass
- var mixed:float=e*mass/(mass+amount)
- if mixed<HS:
-  uncaptured_volume+=rod_pending;rod_pending=0.0
-  return
- for j in bins[best]:h[j]=mixed
- var q:Vector3=(Vector3(coord(best))+Vector3(.5,.88,.5))*DX
- append_point(q,amount,mixed,true)
- rod_pending-=amount;added_volume+=amount
- if pulse and rod_pending>CELL_VOL*.5:
+ # Spread the cold rod packet only into touching, exposed molten cells.
+ # Available enthalpy limits how much can melt without freezing the
+ # receiving material. A single small cell no longer rejects the whole
+ # packet when adjacent liquid has sufficient energy.
+ var receivers:=PackedInt32Array([best])
+ var best_c:Vector3i=coord(best)
+ for axis in range(6):
+  var i:int=adjacent(best,axis)
+  if i<0 or not bins.has(i) or not near_hot.has(i):continue
+  var c:Vector3i=coord(i)
+  var col:int=c.x+NX*c.z
+  if not arc_exposed.has(i) and int(surface.get(col,-1))!=i:continue
+  if phase(float(cell_heat[i])/float(density[i]))<.15:continue
+  if (Vector3(c-best_c)*DX).length()>DX+.001:continue
+  receivers.append(i)
+ var remaining:float=minf(rod_pending,CELL_VOL*.5)
+ var added:=PackedInt32Array()
+ var target_phase:float=HS+.05*(HL-HS)
+ for i in receivers:
+  if remaining<1e-8:break
+  var mass:float=density[i]
+  var energy:float=cell_heat[i]
+  var capacity:float=maxf(0.0,energy/target_phase-mass)
+  var amount:float=minf(remaining,capacity)
+  if amount<CELL_VOL*.015:continue
+  var mixed:float=energy/(mass+amount)
+  var q:=Vector3.ZERO
+  var momentum:=Vector3.ZERO
+  var live_mass:float=0.0
+  for j in bins[i]:
+   if phase(h[j])>=.05:
+    q+=p[j]*vol[j];momentum+=v[j]*vol[j];live_mass+=vol[j]
+   h[j]=mixed
+  var c:Vector3i=coord(i)
+  var lower:Vector3=Vector3(c)*DX
+  var upper:Vector3=lower+Vector3.ONE*DX
+  q=q/live_mass if live_mass>1e-9 else (lower+upper)*.5
+  # Deposit against the existing pool, not at a fixed detached point.
+  q.x=clampf(arc_x-.9,lower.x+.1*DX,upper.x-.1*DX)
+  q.y=clampf(q.y+.12*DX,lower.y+.1*DX,upper.y-.1*DX)
+  q.z=clampf(arc_z,lower.z+.1*DX,upper.z-.1*DX)
+  append_point(q,amount,mixed,true)
+  var j:int=p.size()-1
+  v[j]=momentum/(live_mass+amount) if live_mass>1e-9 else Vector3.ZERO
+  added.append(j)
+  remaining-=amount;rod_pending-=amount;added_volume+=amount
+ relocate(added)
+ if rod_pending>CELL_VOL*.5:
   uncaptured_volume+=rod_pending-CELL_VOL*.5;rod_pending=CELL_VOL*.5
- relocate(PackedInt32Array([p.size()-1]))
 
 func fraction(i:int)->float:
  return clampf(float(density.get(i,0.0))/CELL_VOL,0.0,1.0)
