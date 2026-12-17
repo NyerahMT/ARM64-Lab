@@ -57,6 +57,12 @@ var cached_weight_sum:float=0.0
 var cached_arc:Vector2=Vector2(INF,INF)
 var cached_revision:int=-1
 var material_revision:int=0
+var stock_count:int=0
+var initial_density:=PackedFloat32Array()
+var previous_mesh_density:=PackedFloat32Array()
+var previous_mesh_hot:=PackedFloat32Array()
+var mesh_vertices:Dictionary={}
+var mesh_dirty_cubes:int=0
 var thermal_gpu
 var gpu_requested:bool=false
 var gpu_attempted:bool=false
@@ -188,6 +194,8 @@ func reset(use_groove:bool=true,use_backing:bool=true):
      var q:Vector3=centroid/float(samples)
      append_point(q,volume,0.0,false,in_backing(q))
      initial_volume+=volume
+ stock_count=p.size();initial_density.clear()
+ previous_mesh_density.clear();previous_mesh_hot.clear();mesh_vertices.clear()
  rebuild_bins()
 
 func rebuild_bins():
@@ -528,22 +536,35 @@ const CORNERS:Array[Vector3i]=[Vector3i(0,0,0),Vector3i(1,0,0),Vector3i(1,1,0),V
 const EDGES:Array[Vector2i]=[Vector2i(0,1),Vector2i(1,2),Vector2i(2,3),Vector2i(3,0),Vector2i(4,5),Vector2i(5,6),Vector2i(6,7),Vector2i(7,4),Vector2i(0,4),Vector2i(1,5),Vector2i(2,6),Vector2i(3,7)]
 func local_pos(q:Vector3)->Vector3:
  return (q-Vector3(NX*DX*.5,plate_top,NZ*DX*.5))*(.08/1.5)
+func splat_field(field:PackedFloat32Array,q_mm:Vector3,amount:float):
+ var q:Vector3=q_mm/DX-Vector3.ONE*.5
+ var b:=Vector3i(floori(q.x),floori(q.y),floori(q.z))
+ var t:Vector3=q-Vector3(b)
+ for z in range(2):
+  for y in range(2):
+   for x in range(2):
+    var c:Vector3i=b+Vector3i(x,y,z)
+    if not inside(c):continue
+    var i:int=idx(c)
+    var w:float=(t.x if x==1 else 1.0-t.x)*(t.y if y==1 else 1.0-t.y)*(t.z if z==1 else 1.0-t.z)*amount
+    field[i]+=w
+
 func density_field()->Array:
- var f:=PackedFloat32Array();f.resize(N);f.fill(0.0)
- var hot:=PackedFloat32Array();hot.resize(N);hot.fill(0.0)
+ var f:=PackedFloat32Array();f.resize(N)
+ var hot:=PackedFloat32Array();hot.resize(N)
+ var count:int=stock_count if p.size()>=stock_count else 0
+ if count>0:
+  if initial_density.size()!=N:
+   initial_density.resize(N);initial_density.fill(0.0)
+   for j in range(count):splat_field(initial_density,origin[j],vol[j]/CELL_VOL)
+  f=initial_density.duplicate()
  for j in range(p.size()):
-  var q:Vector3=p[j]/DX-Vector3.ONE*.5
-  var b:=Vector3i(floori(q.x),floori(q.y),floori(q.z))
-  var t:Vector3=q-Vector3(b)
-  var liquid_fraction:float=phase(h[j])
-  for z in range(2):
-   for y in range(2):
-    for x in range(2):
-     var c:Vector3i=b+Vector3i(x,y,z)
-     if not inside(c):continue
-     var i:int=idx(c)
-     var w:float=(t.x if x==1 else 1.0-t.x)*(t.y if y==1 else 1.0-t.y)*(t.z if z==1 else 1.0-t.z)*vol[j]/CELL_VOL
-     f[i]+=w;hot[i]+=w*liquid_fraction
+  var amount:float=vol[j]/CELL_VOL
+  if j>=count:splat_field(f,p[j],amount)
+  elif p[j]!=origin[j]:
+   splat_field(f,origin[j],-amount);splat_field(f,p[j],amount)
+  var live:float=phase(h[j])
+  if live>0.0:splat_field(hot,p[j],amount*live)
  return [f,hot]
 
 func emit_quad(indices:PackedInt32Array,verts:PackedVector3Array,a:int,b:int,c:int,d:int,outward:Vector3):
@@ -552,44 +573,62 @@ func emit_quad(indices:PackedInt32Array,verts:PackedVector3Array,a:int,b:int,c:i
   indices.append_array(PackedInt32Array([a,c,b,a,d,c]))
  else:indices.append_array(PackedInt32Array([a,b,c,a,c,d]))
 
+func update_surface_cube(base:int,f:PackedFloat32Array,hot:PackedFloat32Array):
+ var c:Vector3i=coord(base)
+ var values:=PackedFloat32Array();values.resize(8)
+ var mask:int=0
+ var live:float=0.0
+ for k in range(8):
+  var i:int=idx(c+CORNERS[k])
+  values[k]=f[i]
+  if values[k]>=.5:mask|=1<<k
+  live=maxf(live,hot[i]/maxf(f[i],.001))
+ if mask==0 or mask==255:
+  mesh_vertices.erase(base);return
+ var sum:=Vector3.ZERO;var hits:int=0
+ for edge in EDGES:
+  var a:int=edge.x;var b:int=edge.y
+  if (values[a]>=.5)==(values[b]>=.5):continue
+  var t:float=(.5-values[a])/(values[b]-values[a])
+  sum+=Vector3(CORNERS[a]).lerp(Vector3(CORNERS[b]),t);hits+=1
+ if hits==0:
+  mesh_vertices.erase(base);return
+ var n:Vector3=-Vector3(values[1]+values[2]+values[5]+values[6]-values[0]-values[3]-values[4]-values[7],values[2]+values[3]+values[6]+values[7]-values[0]-values[1]-values[4]-values[5],values[4]+values[5]+values[6]+values[7]-values[0]-values[1]-values[2]-values[3]).normalized()
+ mesh_vertices[base]=[local_pos((Vector3(c)+Vector3.ONE*.5+sum/float(hits))*DX),n if n.length_squared()>.001 else Vector3.UP,Color(.29,.32,.35).lerp(Color(.65,.67,.69),clampf(live,0.0,1.0))]
+
 func mesh_arrays()->Array:
  var fields:Array=density_field()
  var f:PackedFloat32Array=fields[0]
  var hot:PackedFloat32Array=fields[1]
+ var dirty:Dictionary={}
+ if previous_mesh_density.size()!=N:
+  mesh_vertices.clear()
+  for z in range(NZ-1):
+   for y in range(NY-1):
+    for x in range(NX-1):dirty[x+NX*(y+NY*z)]=true
+ else:
+  # A changed scalar sample can affect at most eight adjacent cubes.
+  # Preserve every untouched frozen vertex exactly; no cold mesh scan.
+  for i in range(N):
+   if f[i]==previous_mesh_density[i] and hot[i]==previous_mesh_hot[i]:continue
+   var c:Vector3i=coord(i)
+   for k in CORNERS:
+    var b:Vector3i=c-k
+    if b.x>=0 and b.y>=0 and b.z>=0 and b.x<NX-1 and b.y<NY-1 and b.z<NZ-1:dirty[idx(b)]=true
+ for i in dirty:update_surface_cube(i,f,hot)
+ previous_mesh_density=f;previous_mesh_hot=hot
+ mesh_dirty_cubes=dirty.size()
  var ids:=PackedInt32Array();ids.resize(N);ids.fill(-1)
  var verts:=PackedVector3Array()
  var norms:=PackedVector3Array()
  var colors:=PackedColorArray()
  var indices:=PackedInt32Array()
- var mixed:=PackedInt32Array()
- var values:=PackedFloat32Array();values.resize(8)
- for z in range(NZ-1):
-  for y in range(NY-1):
-   for x in range(NX-1):
-    var c:=Vector3i(x,y,z)
-    var mask:int=0
-    var live:float=0.0
-    for k in range(8):
-     var i:int=idx(c+CORNERS[k])
-     values[k]=f[i]
-     if values[k]>=.5:mask|=1<<k
-     live=maxf(live,hot[i]/maxf(f[i],.001))
-    if mask==0 or mask==255:continue
-    var sum:=Vector3.ZERO
-    var hits:int=0
-    for edge in EDGES:
-     var a:int=edge.x;var b:int=edge.y
-     if (values[a]>=.5)==(values[b]>=.5):continue
-     var t:float=(.5-values[a])/(values[b]-values[a])
-     sum+=Vector3(CORNERS[a]).lerp(Vector3(CORNERS[b]),t)
-     hits+=1
-    if hits==0:continue
-    var n:Vector3=-Vector3(values[1]+values[2]+values[5]+values[6]-values[0]-values[3]-values[4]-values[7],values[2]+values[3]+values[6]+values[7]-values[0]-values[1]-values[4]-values[5],values[4]+values[5]+values[6]+values[7]-values[0]-values[1]-values[2]-values[3]).normalized()
-    var base:int=idx(c)
-    ids[base]=verts.size();mixed.append(base)
-    verts.append(local_pos((Vector3(c)+Vector3.ONE*.5+sum/float(hits))*DX))
-    norms.append(n if n.length_squared()>.001 else Vector3.UP)
-    colors.append(Color(.29,.32,.35).lerp(Color(.65,.67,.69),clampf(live,0.0,1.0)))
+ var mixed:Array=mesh_vertices.keys()
+ mixed.sort()
+ for i in mixed:
+  var entry:Array=mesh_vertices[i]
+  ids[i]=verts.size()
+  verts.append(entry[0]);norms.append(entry[1]);colors.append(entry[2])
  for i in mixed:
   var c:Vector3i=coord(i)
   var filled:bool=f[i]>=.5
@@ -861,7 +900,7 @@ func presentation():
  copy.arc_x=arc_x;copy.arc_z=arc_z;copy.plate_top=plate_top;copy.plate_bottom=plate_bottom
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy
- copy.max_velocity=max_velocity;copy.divergence=divergence
+ copy.max_velocity=max_velocity;copy.divergence=divergence;copy.mesh_dirty_cubes=mesh_dirty_cubes
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
  copy.gpu_requested=gpu_requested;copy.gpu_steps=gpu_steps;copy.gpu_ms=gpu_ms;copy.gpu_error=gpu_error
  copy.thermal_batches=thermal_batches;copy.thermal_steps=thermal_steps;copy.thermal_sync_ms=thermal_sync_ms;copy.mechanics_ms=mechanics_ms
