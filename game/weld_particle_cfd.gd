@@ -81,12 +81,25 @@ var gpu_attempted:bool=false
 var gpu_steps:int=0
 var gpu_ms:float=0.0
 var thermal_batches:int=0
+var thermal_pack_ms:float=0.0
+var thermal_apply_ms:float=0.0
+var motion_pack_ms:float=0.0
+var motion_apply_ms:float=0.0
+var dense_mass:=PackedFloat64Array()
+var dense_energy:=PackedFloat64Array()
+var dense_thermal:=PackedFloat32Array()
+var dense_valid:bool=false
 var thermal_steps:int=0
 var thermal_sync_ms:float=0.0
 var mechanics_ms:float=0.0
 # First-order operator split: heat advances on its stable diffusion
 # timestep; motion advances independently on its stricter CFL limit.
 # Geometry is held only over a bounded thermal coupling interval.
+# Explicit conduction stability bound: K*DX/CELL_VOL/CAP per face.
+# Even a partially occupied cell has <=6 of those coefficients,
+# because face contact is limited by the smaller material volume.
+# 6 ms gives a Fourier sum ~0.316, below the explicit limit of 1.
+const THERMAL_DT_MAX:float=.006
 const MAX_THERMAL_COUPLING_S:float=.008
 const MAX_THERMAL_DISPLACEMENT_CELLS:float=.75
 var split_thermal:bool=true
@@ -216,6 +229,8 @@ func rebuild_bins():
  material_revision+=1
  prepare_connectivity()
  bins.clear();density.clear();cell_heat.clear();cell_temp.clear();surface.clear()
+ dense_mass.resize(N);dense_mass.fill(0.0);dense_energy.resize(N);dense_energy.fill(0.0)
+ dense_thermal.resize(N*4);dense_thermal.fill(0.0);dense_valid=true
  warm_cells.clear();near_hot.clear();moving_ids.clear()
  point_cell.resize(p.size());point_cell.fill(-1)
  topology_count=p.size()
@@ -233,6 +248,16 @@ func rebuild_bins():
  for i in bins:
   var t:float=temperature(float(cell_heat[i])/maxf(float(density[i]),1e-12))
   cell_temp[i]=t;update_thermal_cache(i,t)
+  update_dense_cell(i)
+
+func update_dense_cell(i:int):
+ if not dense_valid:return
+ var mass:float=float(density.get(i,0.0))
+ var energy:float=float(cell_heat.get(i,0.0))
+ dense_mass[i]=mass;dense_energy[i]=energy
+ var k:int=i*4
+ dense_thermal[k]=mass;dense_thermal[k+1]=energy;dense_thermal[k+2]=0.0
+ dense_thermal[k+3]=energy/mass if mass>0.0 else 0.0
 
 func ensure_bins():
  if topology_count!=p.size():rebuild_bins()
@@ -267,12 +292,13 @@ func relocate(changed:PackedInt32Array):
  for i in touched:
   if not bins.has(i):
    density.erase(i);cell_heat.erase(i);cell_temp.erase(i);warm_cells.erase(i);near_hot.erase(i)
+   update_dense_cell(i)
    continue
   var mass:float=0.0;var energy:float=0.0
   for j in bins[i]:mass+=vol[j];energy+=vol[j]*h[j]
   density[i]=mass;cell_heat[i]=energy
   var t:float=temperature(energy/maxf(mass,1e-12))
-  cell_temp[i]=t;update_thermal_cache(i,t)
+  cell_temp[i]=t;update_thermal_cache(i,t);update_dense_cell(i)
  for col in cols:
   surface.erase(col)
   @warning_ignore("integer_division")
@@ -348,16 +374,15 @@ func close_gpu():
 # A multi-step cold batch is accepted only if no cell crossed solidus.
 func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
  if thermal_gpu==null or not thermal_gpu.ready:return false
+ var pack_start:int=Time.get_ticks_usec()
  var exposure:Dictionary=source_weights(power)
  var effective_power:float=power if not exposure.is_empty() else 0.0
- var data:=PackedFloat32Array();data.resize(N*4)
+ if not dense_valid:rebuild_bins()
  var weights:=PackedFloat32Array();weights.resize(N)
- for i in bins:
-  var mass:float=density[i]
-  var energy:float=cell_heat[i]
-  data[i*4]=mass;data[i*4+1]=energy;data[i*4+3]=energy/mass
  for i in exposure:weights[i]=float(exposure[i])/cached_weight_sum
- var output:PackedFloat32Array=thermal_gpu.solve(data,weights,NX,NY,NZ,dt,DX,CELL_VOL,effective_power,CAP,HS,HL,K,steps)
+ thermal_pack_ms+=float(Time.get_ticks_usec()-pack_start)*.001
+ var output:PackedFloat32Array=thermal_gpu.solve(dense_thermal,weights,NX,NY,NZ,dt,DX,CELL_VOL,effective_power,CAP,HS,HL,K,steps)
+ var apply_start:int=Time.get_ticks_usec()
  gpu_ms=thermal_gpu.last_ms
  if output.size()!=N*4:
   gpu_error=thermal_gpu.error if not thermal_gpu.error.is_empty() else "GPU thermal output size mismatch"
@@ -385,13 +410,16 @@ func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
   var e:float=energy/mass
   var t:float=temperature(e)
   cell_heat[i]=energy;cell_temp[i]=t;update_thermal_cache(i,t)
+  dense_energy[i]=energy
+  var k:int=i*4
+  dense_thermal[k+1]=energy;dense_thermal[k+3]=e
   for j in bins[i]:
    h[j]=e
    if e>HS:ever_molten[j]=1
    if phase(e)<.05:v[j]=Vector3.ZERO
   thermal_cells+=1;peak_temp=maxf(peak_temp,t)
  gpu_steps+=steps;thermal_steps+=steps;thermal_batches+=1
- thermal_sync_ms+=gpu_ms
+ thermal_sync_ms+=gpu_ms;thermal_apply_ms+=float(Time.get_ticks_usec()-apply_start)*.001
  return true
 
 func heat_step(dt:float,power:float):
@@ -444,6 +472,7 @@ func heat_step(dt:float,power:float):
   e=maxf(0.0,e)
   var t:float=temperature(e)
   cell_heat[i]=e*mass;cell_temp[i]=t;update_thermal_cache(i,t)
+  update_dense_cell(i)
   for j in bins[i]:
    h[j]=e
    if e>HS:ever_molten[j]=1
@@ -881,33 +910,49 @@ func gpu_motion_step(dt:float,amps:float,travel:float)->int:
  hi=Vector3i(mini(NX-1,hi.x+pad),mini(NY-1,hi.y+pad),mini(NZ-1,hi.z+pad))
  var dims:Vector3i=hi-lo+Vector3i.ONE
  var size:int=dims.x*dims.y*dims.z
- var fixed64:=PackedFloat64Array();fixed64.resize(size*4)
- for z in range(dims.z):
-  for y in range(dims.y):
-   for x in range(dims.x):
-    var c:Vector3i=lo+Vector3i(x,y,z)
-    var i:int=idx(c)
-    if not bins.has(i):continue
-    var k:int=(x+dims.x*(y+dims.y*z))*4
-    fixed64[k]=density[i];fixed64[k+1]=cell_heat[i]
+ var pack_start:int=Time.get_ticks_usec()
+ # Row copies avoid per-voxel Vector3i construction and dictionary lookups.
+ # Dense thermal records are [mass, energy, zero, specific enthalpy].
+ var fixed32:=PackedFloat32Array();fixed32.resize(size*4)
+ var write:int=0
+ for z in range(lo.z,hi.z+1):
+  for y in range(lo.y,hi.y+1):
+   var first:int=(lo.x+NX*(y+NY*z))*4
+   for k in range(first,first+dims.x*4,4):
+    fixed32[write]=dense_thermal[k];fixed32[write+1]=dense_thermal[k+1]
+    write+=4
+ var moving_mass:Dictionary={}
+ var moving_energy:Dictionary={}
  var data:=PackedByteArray();data.resize(ids.size()*48)
  for row in range(ids.size()):
   var j:int=ids[row];var q:Vector3=p[j];var speed:Vector3=v[j]
   var c:Vector3i=cell(q)-lo
   var k:int=(c.x+dims.x*(c.y+dims.y*c.z))*4
-  fixed64[k]-=vol[j];fixed64[k+1]-=vol[j]*h[j]
+  moving_mass[k]=float(moving_mass.get(k,0.0))+vol[j]
+  moving_energy[k]=float(moving_energy.get(k,0.0))+vol[j]*h[j]
   var b:int=row*48
   data.encode_float(b,q.x);data.encode_float(b+4,q.y);data.encode_float(b+8,q.z);data.encode_float(b+12,vol[j])
   data.encode_float(b+16,speed.x);data.encode_float(b+20,speed.y);data.encode_float(b+24,speed.z);data.encode_float(b+28,h[j])
- var fixed32:=PackedFloat32Array();fixed32.resize(size*4)
- for k in range(0,fixed64.size(),4):
-  if fixed64[k]>1e-9:
-   fixed32[k]=fixed64[k];fixed32[k+1]=maxf(0.0,fixed64[k+1])
+ for k in moving_mass:
+  # Subtract in float64 from the exact CPU aggregate, not the rounded
+  # upload. A fully mobile cell must not acquire phantom frozen mass.
+  @warning_ignore("integer_division")
+  var local:int=k/4
+  @warning_ignore("integer_division")
+  var y:int=(local/dims.x)%dims.y
+  @warning_ignore("integer_division")
+  var z:int=local/(dims.x*dims.y)
+  var i:int=lo.x+local%dims.x+NX*(lo.y+y+NY*(lo.z+z))
+  var remaining:float=dense_mass[i]-float(moving_mass[k])
+  fixed32[k]=maxf(0.0,remaining) if remaining>1e-9 else 0.0
+  fixed32[k+1]=maxf(0.0,dense_energy[i]-float(moving_energy[k])) if remaining>1e-9 else 0.0
+ motion_pack_ms+=float(Time.get_ticks_usec()-pack_start)*.001
  var output:Dictionary=motion_gpu.solve(data,fixed32,dims,lo,ids.size(),dt,DX,max_velocity,amps,arc_x,arc_z,travel,CELL_VOL,CAP,HS,HL)
  if output.is_empty():
   motion_error=motion_gpu.error
   motion_gpu.close();motion_gpu=null
   return -1
+ var apply_start:int=Time.get_ticks_usec()
  var bytes:PackedByteArray=output["points"]
  var new_pos:=PackedVector3Array();new_pos.resize(ids.size())
  var new_vel:=PackedVector3Array();new_vel.resize(ids.size())
@@ -939,6 +984,7 @@ func gpu_motion_step(dt:float,amps:float,travel:float)->int:
  var accepted:int=output["steps"]
  motion_gpu_steps+=accepted;motion_batches+=1;motion_last_ms=motion_gpu.last_ms
  motion_error=""
+ motion_apply_ms+=float(Time.get_ticks_usec()-apply_start)*.001
  return accepted
 
 func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pulse:bool,travel_mm_s:float,preheat_seconds:float):
@@ -946,6 +992,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
  var started:int=Time.get_ticks_usec()
  ensure_bins();relocated_points=0
  thermal_sync_ms=0.0;mechanics_ms=0.0
+ thermal_pack_ms=0.0;thermal_apply_ms=0.0;motion_pack_ms=0.0;motion_apply_ms=0.0
  var left:float=dt
  var steps:int=0
  var heating:bool=amps>0.0 and volts>0.0
@@ -959,7 +1006,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   if heating and not traveling:interval=minf(interval,preheat_seconds-arc_elapsed)
   if traveling and travel_mm_s>0.0:interval=minf(interval,.25*DX/travel_mm_s)
   if interval<=1e-8:break
-  var count:int=maxi(1,ceili(interval/DT_MAX))
+  var count:int=maxi(1,ceili(interval/THERMAL_DT_MAX))
   var heat_dt:float=interval/count
   # Time-center the moving source without advancing the mechanical
   # state before its heat has been applied. All deposited energy is
@@ -1065,6 +1112,7 @@ func presentation():
  copy.gpu_requested=gpu_requested;copy.gpu_steps=gpu_steps;copy.gpu_ms=gpu_ms;copy.gpu_error=gpu_error
  copy.thermal_batches=thermal_batches;copy.thermal_steps=thermal_steps;copy.thermal_sync_ms=thermal_sync_ms;copy.mechanics_ms=mechanics_ms
  copy.motion_batches=motion_batches;copy.motion_gpu_steps=motion_gpu_steps;copy.motion_cpu_steps=motion_cpu_steps;copy.motion_error=motion_error;copy.motion_last_ms=motion_last_ms
+ copy.thermal_pack_ms=thermal_pack_ms;copy.thermal_apply_ms=thermal_apply_ms;copy.motion_pack_ms=motion_pack_ms;copy.motion_apply_ms=motion_apply_ms
  copy.initial_volume=initial_volume;copy.added_volume=added_volume;copy.uncaptured_volume=uncaptured_volume
  copy.hot_cells=hot_cells;copy.thermal_cells=thermal_cells;copy.relocated_points=relocated_points
  copy.bins=bins.duplicate(true);copy.surface=surface.duplicate();copy.density=density.duplicate()
