@@ -18,6 +18,12 @@ float temperature(float h){
  if(h<p.hl)return 1370.0+80.0*(h-p.hs)/(p.hl-p.hs);
  return 1450.0+(h-p.hl)/p.cap;
 }
+// AISI 304 nominal temperature-dependent conductivity (W/mm K).
+// Harmonic averaging gives identical and opposite face energy exchange.
+float conductivity(float t){
+ float tk=t+273.15;
+ return .001*mix(10.865+.014*tk,5.5357+.0131*tk,clamp((t-1370.)/80.,0.,1.));
+}
 int at(ivec3 q){
  if(any(lessThan(q,ivec3(0)))||any(greaterThanEqual(q,ivec3(p.nx,p.ny,p.nz))))return -1;
  return q.x+p.nx*(q.y+p.ny*q.z);
@@ -28,17 +34,24 @@ void main(){
  vec4 c=u[i];
  if(c.x<=0.0){v[i]=vec4(0.0);return;}
  ivec3 q=ivec3(i%p.nx,(i/p.nx)%p.ny,i/(p.nx*p.ny));
- float t=temperature(c.y/c.x);float delta=0.0;int exposed=0;
+ float t=temperature(c.y/c.x);float delta=0.0;float exposed=0.;
+ float ki=conductivity(t);float fill=clamp(c.x/p.cv,0.,1.);
  for(int a=0;a<6;a++){
   int j=at(q+dirs[a]);
-  if(j<0){exposed++;continue;}
+  if(j<0){exposed+=pow(fill,2./3.);continue;}
   vec4 other=u[j];
-  if(other.x<=0.0){exposed++;continue;}
-  float contact=min(1.0,min(c.x,other.x)/p.cv);
-  delta+=p.k*p.dx*contact*(temperature(other.y/other.x)-t)*p.dt;
+  if(other.x<=0.0){exposed+=pow(fill,2./3.);continue;}
+  float tj=temperature(other.y/other.x),kj=conductivity(tj);
+  float contact=pow(min(1.,min(c.x,other.x)/p.cv),2./3.);
+  // Partially occupied cells have an approximate area proportional
+  // to volume^(2/3). Limit the symmetric explicit face coefficient
+  // for tiny cut cells to avoid overshooting the equilibrium temperature.
+  float conductance=min(2.*ki*kj/(ki+kj)*p.dx*contact,.12*min(c.x,other.x)*p.cap/p.dt);
+  delta+=conductance*(tj-t)*p.dt;
+  exposed+=max(0.,pow(fill,2./3.)-pow(clamp(other.x/p.cv,0.,1.),2./3.));
  }
  float tk=t+273.15;float tk2=tk*tk;float ambient=293.15;float amb2=ambient*ambient;
- float loss=(0.35*5.670374419e-8*(tk2*tk2-amb2*amb2)+15.0*(t-20.0))*p.dx*p.dx*1e-6*float(exposed)*p.dt;
+ float loss=(0.35*5.670374419e-8*(tk2*tk2-amb2*amb2)+15.0*(t-20.0))*p.dx*p.dx*1e-6*exposed*p.dt;
  loss=clamp(loss,0.0,max(0.0,c.y+delta));
  float energy=max(0.0,c.y+delta-loss+p.power*p.dt*source[i]);
  v[i]=vec4(c.x,energy,(p.reset_history!=0?0.0:c.z)+loss,max(p.reset_history!=0?c.y/c.x:c.w,energy/c.x));
