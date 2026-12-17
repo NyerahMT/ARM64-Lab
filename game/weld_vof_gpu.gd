@@ -328,25 +328,47 @@ void main(){
    c[i].flux[a]=fluid(donor)?sign(u)*swept_volume(donor,a,u,distance):0.;
   }
   sync_field();
-  // Conservative multi-pass flux correction: no clipping/creating fill.
-  for(int limiter=0;limiter<16;limiter++){
+  // Limit donor budgets first. Receiver capacity must be computed
+  // from the actual remaining outgoing flux, not the original flux
+  // before its donor limit. All faces have one signed shared value.
+  for(int row=lane;row<active_count;row+=64){
+   int i=active_ids[n+row];
+   float outgoing=0.;
+   for(int a=0;a<6;a++)outgoing+=max(signed_flux(i,a),0.);
+   float available=max(c[i].state.x,0.)*phase(i);
+   c[i].work.x=outgoing>0.?min(1.,available/outgoing):1.;
+  }
+  sync_field();
+  for(int row=lane;row<active_count;row+=64)for(int a=0;a<3;a++){
+   int i=active_ids[n+row];int j=nb(i,a*2);
+   if(j<0||active_ids[2*n+j]==0)continue;
+   float f=c[i].flux[a];int donor=f>=0.?i:j;
+   c[i].flux[a]=f*c[donor].work.x;
+  }
+  sync_field();
+  // Receiver limiting propagates upstream when an initially full
+  // receiver loses its outgoing capacity. Iterate to an absolute
+  // volume residual, not a relative factor (tiny fluxes are harmless).
+  // Use raw occupancy so previous roundoff cannot accumulate as fill.
+  // No state clipping, invented metal, or pressure-tolerance relaxation.
+  for(int limiter=0;limiter<128;limiter++){
    if(lane==0)limiting=0;
    barrier();
    for(int row=lane;row<active_count;row+=64){
     int i=active_ids[n+row];
     float outgoing=0.,incoming=0.;
     for(int a=0;a<6;a++){float f=signed_flux(i,a);outgoing+=max(f,0.);incoming+=max(-f,0.);}
-    float available=fill(i)*phase(i);
-    c[i].work=vec4(outgoing>0.?min(1.,available/outgoing):1.,incoming>0.?min(1.,max(0.,1.-fill(i)+outgoing)/incoming):1.,0.,0.);
-    if(min(c[i].work.x,c[i].work.y)<.999999)atomicOr(limiting,1);
+    float capacity=max(0.,1.-c[i].state.x+outgoing);
+    c[i].work.y=incoming>0.?min(1.,capacity/incoming):1.;
+    if(incoming-capacity>2e-7)atomicOr(limiting,1);
    }
    sync_field();
    if(limiting==0)break;
    for(int row=lane;row<active_count;row+=64)for(int a=0;a<3;a++){
-    int i=active_ids[n+row];
-    int j=nb(i,a*2);if(j<0||active_ids[2*n+j]==0)continue;
-    float f=c[i].flux[a];int donor=f>=0.?i:j,receiver=f>=0.?j:i;
-    c[i].flux[a]=f*min(c[donor].work.x,c[receiver].work.y);
+    int i=active_ids[n+row];int j=nb(i,a*2);
+    if(j<0||active_ids[2*n+j]==0)continue;
+    float f=c[i].flux[a];int receiver=f>=0.?j:i;
+    c[i].flux[a]=f*c[receiver].work.y;
    }
    sync_field();
   }
@@ -394,14 +416,14 @@ void main(){
    if(donor>=0){
     float amount=p.process.z*dt/cv;
     float available=max(0.,c[donor].state.y-fill(donor)*hs);
-    float local=min(amount,min(max(0.,1.-fill(donor)),available/hs));
+    float local=min(amount,min(max(0.,1.-c[donor].state.x),available/hs));
     c[donor].state.x+=local;c[donor].state.z+=local;c[donor].ledger.z+=local;
     amount-=local;
     int receiver=nb(donor,2);
     if(receiver>=0&&amount>0.&&(!solid(receiver)||fill(receiver)<1e-5)){
      float melt_h=hs+.1*(hl-hs);
      available=max(0.,c[donor].state.y-fill(donor)*hs);
-     float transferred=min(amount,min(max(0.,1.-fill(receiver)),available/melt_h));
+     float transferred=min(amount,min(max(0.,1.-c[receiver].state.x),available/melt_h));
      float energy=transferred*melt_h;
      c[donor].state.y-=energy;
      c[receiver].state.x+=transferred;c[receiver].state.y+=energy;
