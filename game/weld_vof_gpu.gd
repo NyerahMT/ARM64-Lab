@@ -46,6 +46,8 @@ bool fluid(int i){return i>=0&&fill(i)>1e-6&&phase(i)>.01;}
 bool solid(int i){return i<0||(fill(i)>1e-6&&!fluid(i));}
 float mobility(int i){float f=phase(i);return 1./(1.+p.step.x*5e6*(1.-f)*(1.-f)/(rho*(f*f*f+.001)));}
 float face_mob(int a,int b){if(solid(a)||solid(b)||(!fluid(a)&&!fluid(b)))return 0.;if(fluid(a)&&fluid(b)){float x=mobility(a),y=mobility(b);return 2.*x*y/max(x+y,1e-12);}return fluid(a)?mobility(a):mobility(b);}
+float projected_mob(int i,int a){if((a&1)==0)return c[i].work[a/2];int j=nb(i,a);return j>=0?c[j].work[a/2]:0.;}
+bool active_liquid(int i){return i>=0&&active_ids[2*p.dims.w+i]==2;}
 float F(int i,int a){if(i<0)return 0.;if((a&1)==0)return c[i].face[a/2];int j=nb(i,a);return j>=0?-c[j].face[a/2]:0.;}
 float flux_at(int i,int a){if(i<0)return 0.;if((a&1)==0)return c[i].flux[a/2];int j=nb(i,a);return j>=0?-c[j].flux[a/2]:0.;}
 void sync_field(){memoryBarrierBuffer();barrier();}
@@ -189,12 +191,14 @@ void main(){
   if(mobile_count==0){
    // Clear stale momentum once after a previously molten domain.
    for(int i=lane;i<n;i+=64){c[i].face=vec4(0.);c[i].flux=vec4(0.);}
-   sync_field();continue;
+   sync_field();break;
   }
   for(int row=lane;row<mobile_count;row+=64){
    int i=active_ids[row];mark_active(i,n);
    for(int d=0;d<6;d++){int j=nb(i,d);if(j>=0)mark_active(j,n);}
   }
+  sync_field();
+  for(int row=lane;row<mobile_count;row+=64)active_ids[2*n+active_ids[row]]=2;
   sync_field();
   // Never sample a previous step's velocity or flux outside the active
   // stencil. Geometry normals for liquid and all face neighbors follow.
@@ -218,6 +222,7 @@ void main(){
    vec3 v=c[i].face.xyz;
    for(int a=0;a<3;a++){
     int j=nb(i,a*2);float mob=face_mob(i,j);
+    c[i].work[a]=mob;
     if(mob<=0.){v[a]=0.;continue;}
     float lap=0.;for(int d=0;d<6;d++){int kidx=nb(i,d);lap+=(kidx>=0?c[kidx].face[a]:0.)-c[i].face[a];}
     float t=fluid(i)?temp(i):temp(j);
@@ -250,8 +255,8 @@ void main(){
    int i=active_ids[row];
    float div=0.,diag=0.,boundary=0.;
    for(int a=0;a<6;a++){
-    int j=nb(i,a);float mob=face_mob(i,j);diag+=mob;div+=F(i,a);
-    if(mob>0.&&!fluid(j))boundary+=mob*gas_p(i,ax);
+    int j=nb(i,a);float mob=projected_mob(i,a);diag+=mob;div+=F(i,a);
+    if(mob>0.&&!active_liquid(j))boundary+=mob*gas_p(i,ax);
    }
    c[i].pressure.y=boundary-div/alpha;c[i].pressure.z=diag>0.?1./diag:0.;
    scale=max(scale,abs(c[i].pressure.y));
@@ -265,7 +270,7 @@ void main(){
      int i=active_ids[row];
      ivec3 q=xyz(i);if(((q.x+q.y+q.z)&1)!=parity)continue;
      float sum=c[i].pressure.y;
-     for(int a=0;a<6;a++){int j=nb(i,a);if(fluid(j))sum+=face_mob(i,j)*c[j].pressure.x;}
+     for(int a=0;a<6;a++){int j=nb(i,a);if(active_liquid(j))sum+=projected_mob(i,a)*c[j].pressure.x;}
      c[i].pressure.x=mix(c[i].pressure.x,sum*c[i].pressure.z,1.35);
     }sync_field();
    }
@@ -274,7 +279,7 @@ void main(){
     for(int row=lane;row<mobile_count;row+=64){
      int i=active_ids[row];if(c[i].pressure.z<=0.)continue;
      float sum=c[i].pressure.y;
-     for(int a=0;a<6;a++){int j=nb(i,a);if(fluid(j))sum+=face_mob(i,j)*c[j].pressure.x;}
+     for(int a=0;a<6;a++){int j=nb(i,a);if(active_liquid(j))sum+=projected_mob(i,a)*c[j].pressure.x;}
      err=max(err,abs(sum-c[i].pressure.x/c[i].pressure.z)/rhs_scale);
     }
     residual[lane]=err;barrier();
@@ -285,10 +290,10 @@ void main(){
   if(lane==0)c[0].ledger.w=max(c[0].ledger.w,residual[0]);
   for(int row=lane;row<active_count;row+=64)for(int a=0;a<3;a++){
    int i=active_ids[n+row];
-   int j=nb(i,2*a);float mob=face_mob(i,j);
+   int j=nb(i,2*a);float mob=c[i].work[a];
    if(mob<=0.){c[i].face[a]=0.;c[i].flux[a]=0.;continue;}
-   float pi=fluid(i)?c[i].pressure.x:gas_p(j,ax);
-   float pj=fluid(j)?c[j].pressure.x:gas_p(i,ax);
+   float pi=active_liquid(i)?c[i].pressure.x:gas_p(j,ax);
+   float pj=active_liquid(j)?c[j].pressure.x:gas_p(i,ax);
    float u=c[i].face[a]-alpha*mob*(pj-pi);
    c[i].face[a]=u;
    int donor=u>=0.?i:j;
