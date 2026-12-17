@@ -250,6 +250,8 @@ func check_game_fluid():
   push_error("GAME FLUID DEVICE FAIL: production GPU root welding");get_tree().quit(1);return
  if not preload("res://weld_particle_cfd.gd").validate_root_run(true,false):
   push_error("GAME FLUID DEVICE FAIL: production GPU flat welding");get_tree().quit(1);return
+ if not preload("res://weld_particle_cfd.gd").validate_root_run(true,false,true):
+  push_error("GAME FLUID DEVICE FAIL: low heat input flat welding and endpoint cooldown");get_tree().quit(1);return
  var fixture=preload("res://game_fluid.gd").new()
  add_child(fixture)
  if not fixture.ready_gpu:
