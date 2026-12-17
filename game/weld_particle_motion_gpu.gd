@@ -59,11 +59,17 @@ vec3 contact_normal(int i,vec3 n){
  }
  if(length(nw)<1e-5||length(air)<1e-5)return n;
  nw=normalize(nw);
- vec3 tangent=n-nw*dot(n,nw);
- if(length(tangent)<1e-5)tangent=air-nw*dot(air,nw);
- if(length(tangent)<1e-5)return n;
+ // Construct an orthonormal tangent using cross products instead of
+ // subtracting nearly parallel vectors, which magnifies FP32 error.
+ vec3 side=cross(nw,n);
+ if(dot(side,side)<1e-8)side=cross(nw,air);
+ if(dot(side,side)<1e-8){
+  vec3 axis=abs(nw.x)<.8?vec3(1,0,0):vec3(0,1,0);
+  side=cross(nw,axis);
+ }
+ vec3 tangent=normalize(cross(normalize(side),nw));
  float theta=p.arc.w;
- vec3 corrected=nw*cos(theta)+normalize(tangent)*sin(theta);
+ vec3 corrected=normalize(nw*cos(theta)+tangent*sin(theta));
  atomicAdd(contacts,1);
  atomicMax(angle_error_scaled,int(abs(dot(corrected,nw)-cos(theta))*1e7));
  return corrected;
