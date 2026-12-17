@@ -92,7 +92,7 @@ const SPECS={
  "background":["BACKGROUND","A",5.0,250.0,1.0],
  "pps":["PULSE RATE","pps",.1,30.0,.1],
  "duty":["PEAK TIME","%",5.0,95.0,1.0],
- "gap":["ARC GAP","in",.03,.16,.005],
+ "gap":["TORCH Y DATUM","in",.03,.16,.005],
  "travel":["TRAVEL","IPM",.5,20.0,.1],
  "feed":["FILLER FEED","IPM",0.0,60.0,.5],
  "rod_x":["WIRE X","in",-.2,.2,.001],
@@ -221,8 +221,8 @@ func refresh(dt:float):
  meters["feed"].text="CMD %.1f"%station.volume.rod_ipm
  meters["width"].text="%.3f"%station.operator_value("width")
  meters["osc_speed"].text="%.3f"%station.operator_value("osc_speed")
- axes.text="TORCH %+.3f / %.3f in\nWIRE %+.3f / %+.3f in"%[float(station.operator_settings["cross"])/25.4,station.garage_gap_mm/25.4,station.operator_value("rod_x"),station.operator_value("rod_y")]
- start_key.disabled=emergency or station.arc_on or not station.particle_ready or not model.healthy
+ axes.text="TORCH %+.3f / %.3f in\nARC GAP %.3f in\nWIRE %+.3f / %+.3f in"%[float(station.operator_settings["cross"])/25.4,station.garage_gap_mm/25.4,model.arc_gap_mm/25.4,station.operator_value("rod_x"),station.operator_value("rod_y")]
+ start_key.disabled=emergency or station.arc_on or not station.particle_ready or not model.healthy or model.arc_contact
  stop_key.disabled=not station.arc_on
  hold_key.text="TRAVEL HOLD" if station.travel_mode else "RESUME"
  pulse_key.text="PULSE: ON" if station.operator_settings["pulse"] else "PULSE: OFF"
