@@ -1,6 +1,8 @@
 extends Control
 const MaterialParcels=preload("res://weld_material_parcels.gd")
 const ParticleCFD=preload("res://weld_particle_cfd.gd")
+const VOFStation=preload("res://weld_vof_station.gd")
+var use_vof:bool=false
 # Device checkpoint: stationary volume and height comparison modes.
 # Conservative free-surface game fluid. All quantities are game units.
 # Height is the actual visible surface, not passive dye. This is not a
@@ -938,27 +940,40 @@ class ParticleSection:
   f.resize(n);rod.resize(n);strip.resize(n);fused.resize(n);thermal.resize(n)
   var xp:float=x_mm/model.DX-.5
   var x0:int=floori(xp);var tx:float=xp-x0
-  for j in range(model.p.size()):
-   var p:Vector3=model.p[j]/model.DX-Vector3.ONE*.5
-   var bx:int=floori(p.x)
-   var wx:float=0.0
-   for xx in range(2):
-    var ix:int=bx+xx
-    var grid_weight:float=1.0-absf(p.x-ix)
-    if ix==x0:wx+=grid_weight*(1.0-tx)
-    elif ix==x0+1:wx+=grid_weight*tx
-   if wx<=0.0:continue
-   var by:int=floori(p.y);var bz:int=floori(p.z)
-   var volume:float=model.vol[j]/model.CELL_VOL
-   var temp:float=model.temperature(model.h[j])
-   for yy in range(2):
-    for zz in range(2):
-     var y:int=by+yy;var z:int=bz+zz
-     if y<0 or y>=model.NY or z<0 or z>=model.NZ:continue
-     var i:int=z+model.NZ*y
-     var w:float=volume*wx*(1.0-absf(p.y-y))*(1.0-absf(p.z-z))
-     f[i]+=w;rod[i]+=w*model.filler[j];strip[i]+=w*model.backing[j]
-     fused[i]+=w*model.ever_molten[j];thermal[i]+=w*temp
+  if "using_vof" in model and model.vof_data.size()==model.N*32:
+   for y in range(model.NY):
+    for z in range(model.NZ):
+     var k:int=z+model.NZ*y
+     for xx in range(2):
+      var x:int=x0+xx
+      if x<0 or x>=model.NX:continue
+      var b:int=(x+model.NX*(y+model.NY*z))*32
+      var w:float=1.0-tx if xx==0 else tx
+      var fraction:float=maxf(0.0,model.vof_data[b])
+      f[k]+=w*fraction;rod[k]+=w*model.vof_data[b+2];fused[k]+=w*model.vof_data[b+3]
+      if fraction>1e-7:thermal[k]+=w*fraction*model.temperature(model.vof_data[b+1]/fraction)
+  else:
+   for j in range(model.p.size()):
+    var p:Vector3=model.p[j]/model.DX-Vector3.ONE*.5
+    var bx:int=floori(p.x)
+    var wx:float=0.0
+    for xx in range(2):
+     var ix:int=bx+xx
+     var grid_weight:float=1.0-absf(p.x-ix)
+     if ix==x0:wx+=grid_weight*(1.0-tx)
+     elif ix==x0+1:wx+=grid_weight*tx
+    if wx<=0.0:continue
+    var by:int=floori(p.y);var bz:int=floori(p.z)
+    var volume:float=model.vol[j]/model.CELL_VOL
+    var temp:float=model.temperature(model.h[j])
+    for yy in range(2):
+     for zz in range(2):
+      var y:int=by+yy;var z:int=bz+zz
+      if y<0 or y>=model.NY or z<0 or z>=model.NZ:continue
+      var i:int=z+model.NZ*y
+      var w:float=volume*wx*(1.0-absf(p.y-y))*(1.0-absf(p.z-z))
+      f[i]+=w;rod[i]+=w*model.filler[j];strip[i]+=w*model.backing[j]
+      fused[i]+=w*model.ever_molten[j];thermal[i]+=w*temp
   var image:=Image.create_empty(model.NZ*SAMPLE,model.NY*SAMPLE,false,Image.FORMAT_RGBA8)
   for iy in range(image.get_height()):
    var y:float=(float(image.get_height()-iy)-.5)/SAMPLE-.5
@@ -1469,7 +1484,7 @@ func stop_particle_worker():
 func particle_job(gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool,new_arc:bool,preheat:float,use_groove:bool,commands:Dictionary):
  if reset or particle_worker_model==null:
   if particle_worker_model!=null:particle_worker_model.close_gpu()
-  particle_worker_model=ParticleCFD.new()
+  particle_worker_model=VOFStation.new() if use_vof and not use_groove else ParticleCFD.new()
   particle_worker_model.reset(use_groove,use_groove)
   particle_worker_model.enable_gpu()
  var model=particle_worker_model
@@ -1857,8 +1872,8 @@ func refresh():
   elif particle_ready and particle_model.arc_contact:status.text="TUNGSTEN CONTACT | Raise torch Y before restart"
   elif not particle_ready:status.text="Preparing 3D bevel on worker..."
   else:
-   var thermal_mode_text:String="GPU HEAT" if particle_model.gpu_steps>0 and particle_model.gpu_error.is_empty() else ("CPU HEAT / "+particle_model.gpu_error if not particle_model.gpu_error.is_empty() else "GPU HEAT READY")
-   var motion_text:String="GPU MOTION" if particle_model.motion_gpu_steps>0 and particle_model.motion_error.is_empty() else ("CPU MOTION / "+particle_model.motion_error if not particle_model.motion_error.is_empty() else "MOTION READY")
+   var thermal_mode_text:String="VOF GPU" if use_vof else ("GPU HEAT" if particle_model.gpu_steps>0 and particle_model.gpu_error.is_empty() else ("CPU HEAT / "+particle_model.gpu_error if not particle_model.gpu_error.is_empty() else "GPU HEAT READY"))
+   var motion_text:String="MAC / PLIC" if use_vof else ("GPU MOTION" if particle_model.motion_gpu_steps>0 and particle_model.motion_error.is_empty() else ("CPU MOTION / "+particle_model.motion_error if not particle_model.motion_error.is_empty() else "MOTION READY"))
    status.text=("%.0f FPS | %.1f%% RT | %s | %s | heat %.1f / motion %.1f / mesh %.1f ms | %.0f C | liquid %d"%[fps,particle_realtime*100.0,thermal_mode_text,motion_text,particle_model.thermal_sync_ms,particle_model.mechanics_ms,particle_last_mesh_ms,particle_model.peak_temp,particle_model.liquid_count]) if ok else ("WELD STOP | %s | mass %.7f mm3 | heat %.6f J"%[particle_model.failure_reason,particle_model.mass_error,particle_model.energy_error])
   return
  if volume_mode:
