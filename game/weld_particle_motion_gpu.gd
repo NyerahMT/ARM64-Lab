@@ -10,7 +10,7 @@ struct Cell { vec4 mass; vec4 oldv; vec4 vel; vec4 normal; vec4 a; vec4 b; vec4 
 layout(set=0,binding=0,std430) coherent buffer Points { Point pt[]; };
 layout(set=0,binding=1,std430) readonly buffer Fixed { vec4 stock[]; };
 layout(set=0,binding=2,std430) coherent buffer Grid { Cell g[]; };
-layout(set=0,binding=3,std430) buffer Result { vec4 result; };
+layout(set=0,binding=3,std430) buffer Result { vec4 result; vec4 contact_stats; };
 layout(push_constant,std430) uniform Params {
  ivec4 dims; // local grid nx,ny,nz, cell count
  ivec4 offset; // origin in full grid, number of points
@@ -28,6 +28,8 @@ shared int iterations;
 shared int failed;
 shared int liquid_n;
 shared int normal_n;
+shared int contacts;
+shared int angle_error_scaled;
 int idx(ivec3 c) {
  if(any(lessThan(c,ivec3(0)))||any(greaterThanEqual(c,p.dims.xyz)))return -1;
  return c.x+p.dims.x*(c.y+p.dims.y*c.z);
@@ -46,6 +48,26 @@ float smooth_fraction(int i){
  for(int a=0;a<6;a++)q+=fraction(idx(c+dirs[a]))/12.;
  return q;
 }
+// Static wall adhesion closure. Wall normal points from the frozen
+// solid into the melt; contact angle is measured through the liquid.
+vec3 contact_normal(int i,vec3 n){
+ ivec3 c=coord(i);vec3 nw=vec3(0),air=vec3(0);
+ for(int a=0;a<6;a++){
+  int j=idx(c+dirs[a]);if(j<0)continue;
+  if(wall(j))nw-=vec3(dirs[a])*fraction(j);
+  else if(!liquid(j))air+=vec3(dirs[a]);
+ }
+ if(length(nw)<1e-5||length(air)<1e-5)return n;
+ nw=normalize(nw);
+ vec3 tangent=n-nw*dot(n,nw);
+ if(length(tangent)<1e-5)tangent=air-nw*dot(air,nw);
+ if(length(tangent)<1e-5)return n;
+ float theta=p.arc.w;
+ vec3 corrected=nw*cos(theta)+normalize(tangent)*sin(theta);
+ atomicAdd(contacts,1);
+ atomicMax(angle_error_scaled,int(abs(dot(corrected,nw)-cos(theta))*1e7));
+ return corrected;
+}
 float trilinear(vec3 q,ivec3 c){
  vec3 r=abs(q/p.timing.x-.5-vec3(c+p.offset.xyz));
  vec3 w=max(vec3(0),vec3(1)-r);return w.x*w.y*w.z;
@@ -55,7 +77,7 @@ float ext(int i,int a){return a<4?g[i].pa[a]:g[i].pb[a-4];}
 void syncgrid(){memoryBarrierBuffer();barrier();}
 void main(){
  int lane=int(gl_LocalInvocationID.x),n=p.dims.w,m=p.offset.w;
- if(lane==0){remaining=p.timing.y;speedmax=max(p.timing.z,0.);iterations=0;failed=0;}
+ if(lane==0){remaining=p.timing.y;speedmax=max(p.timing.z,0.);iterations=0;failed=0;contacts=0;angle_error_scaled=0;}
  barrier();
  while(remaining>1e-8&&iterations<96&&failed==0){
   if(lane==0){stepdt=min(remaining,min(.002,.35*p.timing.x/max(speedmax,1.)));}
@@ -128,7 +150,8 @@ void main(){
    int i=int(g[row].b.w);ivec3 c=coord(i);
    vec3 grad=vec3(0);
    for(int a=0;a<6;a++)grad+=vec3(dirs[a])*smooth_fraction(idx(c+dirs[a]));
-   g[i].normal.xyz=length(grad)>1e-6?-normalize(grad):vec3(0);
+   vec3 normal=length(grad)>1e-6?-normalize(grad):vec3(0);
+   g[i].normal.xyz=liquid(i)?contact_normal(i,normal):normal;
   }
   syncgrid();
   for(int row=lane;row<liquid_n;row+=64){
@@ -154,7 +177,7 @@ void main(){
    int i=g[row].info.z;
    ivec3 c=coord(i);vec3 u=g[i].vel.xyz,norm=g[i].normal.xyz;
    float curvature=0.;
-   for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(j>=0)curvature+=dot(g[j].normal.xyz,vec3(dirs[a]));}
+   for(int a=0;a<6;a++){int j=idx(c+dirs[a]);if(j>=0){vec3 nn=wall(j)?norm:g[j].normal.xyz;curvature+=dot(nn,vec3(dirs[a]));}}
    curvature=clamp(curvature/(2.*dx*.001),-2./(dx*.001),2./(dx*.001));
    float ax=p.arc.x+p.arc.z*(p.timing.y-remaining+dt*.5);
    vec2 q=center(i).xz-vec2(ax,p.arc.y);
@@ -231,7 +254,7 @@ void main(){
   if(lane==0){speedmax=vmax[0];remaining=max(0.,remaining-dt);iterations++;}
   barrier();
  }
- if(lane==0)result=vec4(remaining,speedmax,float(iterations),float(failed));
+ if(lane==0){result=vec4(remaining,speedmax,float(iterations),float(failed));contact_stats=vec4(float(contacts),float(angle_error_scaled)*1e-7,0,0);}
 }
 """
 var rd:RenderingDevice
@@ -276,7 +299,7 @@ func allocate(n:int,m:int)->bool:
  release_buffers()
  capacity=maxi(256,ceili(float(n)/256.)*256)
  point_capacity=maxi(128,ceili(float(m)/128.)*128)
- for size in [point_capacity*48,capacity*16,capacity*160,16]:
+ for size in [point_capacity*48,capacity*16,capacity*160,32]:
   var bytes:=PackedByteArray();bytes.resize(size)
   buffers.append(rd.storage_buffer_create(size,bytes))
  var uniforms:Array[RDUniform]=[]
@@ -288,7 +311,7 @@ func allocate(n:int,m:int)->bool:
  if not bindings.is_valid():error="Mechanical uniform binding";release_buffers();return false
  return true
 
-func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,offset:Vector3i,m:int,dt:float,dx:float,max_speed:float,amps:float,arc_x:float,arc_z:float,travel:float,cv:float,cap:float,hs:float,hl:float)->Dictionary:
+func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,offset:Vector3i,m:int,dt:float,dx:float,max_speed:float,amps:float,arc_x:float,arc_z:float,travel:float,cv:float,cap:float,hs:float,hl:float,contact_angle:float)->Dictionary:
  error=""
  if rd==null or OS.get_thread_caller_id()!=owner_thread:
   error="Mechanical GPU ownership";return {}
@@ -301,20 +324,20 @@ func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,o
  if rd.buffer_update(buffers[0],0,points.size(),points)!=OK or rd.buffer_update(buffers[1],0,data.size(),data)!=OK:
   error="Mechanical upload";return {}
  var constants:PackedByteArray=PackedInt32Array([dimensions.x,dimensions.y,dimensions.z,n,offset.x,offset.y,offset.z,m]).to_byte_array()
- constants.append_array(PackedFloat32Array([dx,dt,max_speed,amps,arc_x,arc_z,travel,0.,cv,cap,hs,hl]).to_byte_array())
+ constants.append_array(PackedFloat32Array([dx,dt,max_speed,amps,arc_x,arc_z,travel,contact_angle,cv,cap,hs,hl]).to_byte_array())
  var list:int=rd.compute_list_begin()
  rd.compute_list_bind_compute_pipeline(list,pipeline)
  rd.compute_list_bind_uniform_set(list,bindings,0)
  rd.compute_list_set_push_constant(list,constants,constants.size())
  rd.compute_list_dispatch(list,1,1,1)
  rd.compute_list_end();rd.submit();rd.sync()
- var stats:PackedFloat32Array=rd.buffer_get_data(buffers[3],0,16).to_float32_array()
- if stats.size()!=4 or stats[3]!=0. or stats[0]>1e-6 or not is_finite(stats[1]):
+ var stats:PackedFloat32Array=rd.buffer_get_data(buffers[3],0,32).to_float32_array()
+ if stats.size()!=8 or stats[3]!=0. or stats[0]>1e-6 or not is_finite(stats[1]):
   error="Mechanical incomplete or nonfinite batch";return {}
  var output:PackedByteArray=rd.buffer_get_data(buffers[0],0,m*48)
  if output.size()!=m*48:error="Mechanical readback";return {}
  last_ms=float(Time.get_ticks_usec()-begin)*.001
- return {"points":output,"speed":stats[1],"steps":int(stats[2])}
+ return {"points":output,"speed":stats[1],"steps":int(stats[2]),"contacts":int(stats[4]),"angle_error":stats[5]}
 
 func close():
  if rd==null:return
