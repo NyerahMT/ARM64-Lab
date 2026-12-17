@@ -90,6 +90,9 @@ var dense_mass:=PackedFloat64Array()
 var dense_energy:=PackedFloat64Array()
 var dense_thermal:=PackedFloat32Array()
 var dense_valid:bool=false
+var thermal_epoch:int=0
+var cell_epoch:=PackedInt32Array()
+var occupied_ids:=PackedInt32Array()
 var thermal_steps:int=0
 var thermal_sync_ms:float=0.0
 var mechanics_ms:float=0.0
@@ -232,6 +235,7 @@ func rebuild_bins():
  bins.clear();density.clear();cell_heat.clear();cell_temp.clear();surface.clear()
  dense_mass.resize(N);dense_mass.fill(0.0);dense_energy.resize(N);dense_energy.fill(0.0)
  dense_thermal.resize(N*4);dense_thermal.fill(0.0);dense_valid=true
+ cell_epoch.resize(N);cell_epoch.fill(thermal_epoch)
  warm_cells.clear();near_hot.clear();moving_ids.clear()
  point_cell.resize(p.size());point_cell.fill(-1)
  topology_count=p.size()
@@ -246,7 +250,8 @@ func rebuild_bins():
   cell_heat[i]=float(cell_heat.get(i,0.0))+vol[j]*h[j]
   var col:int=c.x+NX*c.z
   if not surface.has(col) or c.y>coord(int(surface[col])).y:surface[col]=i
- for i in bins:
+ occupied_ids=PackedInt32Array(bins.keys())
+ for i in occupied_ids:
   var t:float=temperature(float(cell_heat[i])/maxf(float(density[i]),1e-12))
   cell_temp[i]=t;update_thermal_cache(i,t)
   update_dense_cell(i)
@@ -259,6 +264,30 @@ func update_dense_cell(i:int):
  var k:int=i*4
  dense_thermal[k]=mass;dense_thermal[k+1]=energy;dense_thermal[k+2]=0.0
  dense_thermal[k+3]=energy/mass if mass>0.0 else 0.0
+ cell_epoch[i]=thermal_epoch
+
+# GPU heat is authoritative between coupling batches. Materialize cold
+# particles only once per frame, or before their bin membership changes.
+func materialize_cell(i:int):
+ if not dense_valid or i<0 or cell_epoch[i]==thermal_epoch:return
+ cell_epoch[i]=thermal_epoch
+ if not bins.has(i):return
+ var energy:float=dense_thermal[i*4+1]
+ if energy==dense_energy[i]:return
+ var e:float=energy/dense_mass[i]
+ var t:float=temperature(e)
+ cell_heat[i]=energy;cell_temp[i]=t;dense_energy[i]=energy
+ update_thermal_cache(i,t)
+ var frozen:bool=e<HS+.05*(HL-HS)
+ var molten:bool=e>HS
+ for j in bins[i]:
+  h[j]=e
+  if molten:ever_molten[j]=1
+  if frozen:v[j]=Vector3.ZERO
+
+func materialize_thermal():
+ if not dense_valid:return
+ for i in occupied_ids:materialize_cell(i)
 
 func ensure_bins():
  if topology_count!=p.size():rebuild_bins()
@@ -272,24 +301,29 @@ func relocate(changed:PackedInt32Array):
  var cols:Dictionary={}
  var old_size:int=point_cell.size()
  if old_size<p.size():point_cell.resize(p.size())
+ var membership_changed:bool=false
  for j in changed:
   var old:int=point_cell[j] if j<old_size else -1
   var c:Vector3i=cell(p[j])
   if not inside(c):healthy=false;continue
   var next:int=idx(c)
   if old==next:continue
+  materialize_cell(old);materialize_cell(next)
   if old>=0:
    var members:Array=bins[old];members.erase(j)
-   if members.is_empty():bins.erase(old)
+   if members.is_empty():
+    bins.erase(old);membership_changed=true
    else:bins[old]=members
    touched[old]=true
    var q:Vector3i=coord(old);cols[q.x+NX*q.z]=true
-  if not bins.has(next):bins[next]=[]
+  if not bins.has(next):
+   bins[next]=[];membership_changed=true
   bins[next].append(j)
   point_cell[j]=next;touched[next]=true
   cols[c.x+NX*c.z]=true
   relocated_points+=1
  topology_count=p.size()
+ if membership_changed:occupied_ids=PackedInt32Array(bins.keys())
  for i in touched:
   if not bins.has(i):
    density.erase(i);cell_heat.erase(i);cell_temp.erase(i);warm_cells.erase(i);near_hot.erase(i)
@@ -391,40 +425,35 @@ func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
  var loss_total:float=0.0
  var input:float=effective_power*dt*steps
  var initial_energy:float=0.0;var final_energy:float=0.0
- for i in bins:
+ var hot:=PackedInt32Array()
+ var peak_e:float=0.0
+ var sleep_e:float=CAP*(SLEEP_C-AMBIENT)
+ for i in occupied_ids:
   var j:int=i*4
   var energy:float=output[j+1]
-  if not is_finite(energy) or energy<0.0 or not is_finite(output[j+2]):
+  var loss:float=output[j+2]
+  if not is_finite(energy) or energy<0.0 or not is_finite(loss):
    gpu_error="GPU thermal nonfinite energy";close_gpu();return false
   if cold_only and output[j+3]>=HS:return false
-  initial_energy+=float(cell_heat[i]);final_energy+=energy;loss_total+=output[j+2]
- # Preserve the strict cumulative energy bound. Do not silently renormalize.
+  initial_energy+=dense_thermal[j+1];final_energy+=energy;loss_total+=loss
+  var e:float=energy/dense_mass[i]
+  peak_e=maxf(peak_e,e)
+  if e>=sleep_e or near_hot.has(i):hot.append(i)
+ # The device resets its own batch-history channels on the next
+ # dispatch. Keep the readback array itself rather than copying fields.
  if absf(final_energy-initial_energy-input+loss_total)>.002:
   gpu_error="GPU thermal conservation tolerance exceeded";close_gpu();return false
  supplied_j+=input;lost_j+=loss_total
- peak_temp=AMBIENT;thermal_cells=0
- for i in bins:
-  var energy:float=output[i*4+1]
-  var previous:float=cell_heat[i]
-  if energy==previous:peak_temp=maxf(peak_temp,float(cell_temp[i]));continue
-  var mass:float=density[i]
-  var e:float=energy/mass
-  var t:float=temperature(e)
-  cell_heat[i]=energy;cell_temp[i]=t;update_thermal_cache(i,t)
-  dense_energy[i]=energy
-  var k:int=i*4
-  dense_thermal[k+1]=energy;dense_thermal[k+3]=e
-  for j in bins[i]:
-   h[j]=e
-   if e>HS:ever_molten[j]=1
-   if phase(e)<.05:v[j]=Vector3.ZERO
-  thermal_cells+=1;peak_temp=maxf(peak_temp,t)
+ dense_thermal=output;thermal_epoch+=1
+ peak_temp=temperature(peak_e);thermal_cells=hot.size()
+ for i in hot:materialize_cell(i)
  gpu_steps+=steps;thermal_steps+=steps;thermal_batches+=1
  thermal_sync_ms+=gpu_ms;thermal_apply_ms+=float(Time.get_ticks_usec()-apply_start)*.001
  return true
 
 func heat_step(dt:float,power:float):
  if gpu_requested and gpu_heat_step(dt,power):return
+ materialize_thermal()
  var delta:Dictionary={}
  var exposure:Dictionary=source_weights(power)
  var weight_sum:float=cached_weight_sum if not exposure.is_empty() else 0.0
@@ -1089,6 +1118,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
    if heating:arc_elapsed+=interval
    physical_steps+=accepted;steps+=accepted
    mechanical_left=0.0
+  if accepted<0:materialize_thermal()
   # Complete the thermal interval before applying the outer budget:
   # never advance heat farther than material transport.
   while mechanical_left>1e-8 and healthy:
@@ -1106,6 +1136,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
  check_conservation(started)
 
 func check_conservation(start:int):
+ materialize_thermal()
  var total:float=0.0;var energy:float=0.0
  for j in range(p.size()):
   total+=vol[j];energy+=vol[j]*h[j]
