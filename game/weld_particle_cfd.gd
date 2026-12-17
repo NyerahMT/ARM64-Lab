@@ -107,6 +107,7 @@ var thermal_apply_ms:float=0.0
 var motion_pack_ms:float=0.0
 var motion_apply_ms:float=0.0
 var dense_mass:=PackedFloat64Array()
+var dense_joint:=PackedFloat32Array()
 var dense_energy:=PackedFloat64Array()
 var dense_thermal:=PackedFloat32Array()
 var dense_valid:bool=false
@@ -219,10 +220,12 @@ func update_thermal_cache(i:int,t:float):
 static func conductivity(t:float)->float:
  var tk:float=t+273.15
  return .001*lerpf(10.865+.014*tk,5.5357+.0131*tk,clampf((t-SOLIDUS)/(LIQUIDUS-SOLIDUS),0.0,1.0))
-static func face_conductance(t:float,tj:float,m:float,mj:float,dt:float)->float:
+static func face_conductance(t:float,tj:float,m:float,mj:float,dt:float,mismatch:float=0.0,bonded:float=0.0)->float:
  var ki:float=conductivity(t);var kj:float=conductivity(tj)
  var contact:float=pow(minf(1.0,minf(m,mj)/CELL_VOL),2.0/3.0)
- return minf(2.0*ki*kj/(ki+kj)*DX*contact,.12*minf(m,mj)*CAP/dt)
+ var bulk:float=2.0*ki*kj/(ki+kj)*DX*contact
+ var resistance:float=mismatch*(1.0-bonded)/maxf(.003*DX*DX*contact,1e-12)
+ return minf(1.0/(1.0/maxf(bulk,1e-12)+resistance),.12*minf(m,mj)*CAP/dt)
 
 func temperature(e:float)->float:
  if e<HS:return AMBIENT+e/CAP
@@ -279,6 +282,7 @@ func rebuild_bins():
  prepare_connectivity()
  bins.clear();density.clear();cell_heat.clear();cell_temp.clear();surface.clear()
  dense_mass.resize(N);dense_mass.fill(0.0);dense_energy.resize(N);dense_energy.fill(0.0)
+ dense_joint.resize(N*2);dense_joint.fill(0.0)
  dense_thermal.resize(N*4);dense_thermal.fill(0.0);dense_valid=true
  cell_epoch.resize(N);cell_epoch.fill(thermal_epoch)
  warm_cells.clear();near_hot.clear();moving_ids.clear()
@@ -310,6 +314,18 @@ func update_dense_cell(i:int):
  dense_thermal[k]=mass;dense_thermal[k+1]=energy;dense_thermal[k+2]=0.0
  dense_thermal[k+3]=energy/mass if mass>0.0 else 0.0
  cell_epoch[i]=thermal_epoch
+ update_joint_cell(i)
+
+func update_joint_cell(i:int):
+ if not groove or not backing_enabled:return
+ var backing_mass:float=0.0;var fused_mass:float=0.0
+ var mass:float=float(density.get(i,0.0))
+ if mass>0.0:
+  for j in bins[i]:
+   if backing[j]!=0:backing_mass+=vol[j]
+   if ever_molten[j]!=0:fused_mass+=vol[j]
+ dense_joint[i*2]=backing_mass/maxf(mass,1e-12)
+ dense_joint[i*2+1]=fused_mass/maxf(mass,1e-12)
 
 # GPU heat is authoritative between coupling batches. Materialize cold
 # particles only once per frame, or before their bin membership changes.
@@ -329,6 +345,7 @@ func materialize_cell(i:int):
   h[j]=e
   if molten:ever_molten[j]=1
   if frozen:v[j]=Vector3.ZERO
+ if molten:update_joint_cell(i)
 
 func materialize_thermal():
  if not dense_valid:return
@@ -466,7 +483,7 @@ func gpu_heat_step(dt:float,power:float,steps:int=1,cold_only:bool=false)->bool:
  var weights:=PackedFloat32Array();weights.resize(N)
  for i in exposure:weights[i]=float(exposure[i])/cached_weight_sum
  thermal_pack_ms+=float(Time.get_ticks_usec()-pack_start)*.001
- var output:PackedFloat32Array=thermal_gpu.solve(dense_thermal,weights,NX,NY,NZ,dt,DX,CELL_VOL,effective_power,CAP,HS,HL,K,steps)
+ var output:PackedFloat32Array=thermal_gpu.solve(dense_thermal,weights,NX,NY,NZ,dt,DX,CELL_VOL,effective_power,CAP,HS,HL,K,steps,dense_joint)
  var apply_start:int=Time.get_ticks_usec()
  gpu_ms=thermal_gpu.last_ms
  if output.size()!=N*4:
@@ -528,7 +545,9 @@ func heat_step(dt:float,power:float):
    if not bins.has(j):continue
    var tj:float=cell_temp[j]
    if tj==t:continue
-   var q:float=face_conductance(t,tj,float(density[i]),float(density[j]),dt)*(tj-t)*dt
+   var mismatch:float=absf(dense_joint[i*2]-dense_joint[j*2])
+   var bonded:float=maxf(minf(dense_joint[i*2+1],dense_joint[j*2+1]),minf(clampf((t-SOLIDUS)/(LIQUIDUS-SOLIDUS),0.0,1.0),clampf((tj-SOLIDUS)/(LIQUIDUS-SOLIDUS),0.0,1.0)))
+   var q:float=face_conductance(t,tj,float(density[i]),float(density[j]),dt,mismatch,bonded)*(tj-t)*dt
    delta[i]=float(delta.get(i,0.0))+q
    delta[j]=float(delta.get(j,0.0))-q
  # Loss and source are evaluated after assembling the conservative
@@ -1599,6 +1618,11 @@ static func validate_sparse()->bool:
  s.relocate(PackedInt32Array([0]))
  if s.bins.has(hot) or s.point_cell[1]!=cold or s.relocated_points!=1:return false
  if absf(float(s.density[s.point_cell[0]])+float(s.density[cold])-2.0*CELL_VOL)>1e-10:return false
+ var bulk:float=face_conductance(800.0,100.0,CELL_VOL,CELL_VOL,.0001)
+ var dry:float=face_conductance(800.0,100.0,CELL_VOL,CELL_VOL,.0001,1.0,0.0)
+ var bonded:float=face_conductance(800.0,100.0,CELL_VOL,CELL_VOL,.0001,1.0,1.0)
+ if dry>=bulk or absf(bonded-bulk)>1e-10:return false
+ print("JOINT THERMAL PASS | dry contact W/K ",dry," | bonded W/K ",bonded)
  print("SPARSE ACTIVATION PASS | exact conductive exchange J ",expected," | hysteresis and incremental relocation")
  return true
 
@@ -1701,18 +1725,31 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
   if not model.healthy:break
   if model.arc_elapsed<preheat and absf(model.arc_x-original_x)>1e-8:return false
  var fused_backing:int=0
+ var backing_peak:float=AMBIENT
  var fused_base:int=0
  var backing_points:int=0
  for j in range(model.p.size()):
   if model.backing[j]!=0:
    backing_points+=1
+   backing_peak=maxf(backing_peak,model.temperature(model.h[j]))
    if model.ever_molten[j]!=0:fused_backing+=1
   elif model.filler[j]==0 and model.ever_molten[j]!=0:fused_base+=1
  var simulated:float=requested-model.dropped_time
  var ms:float=(Time.get_ticks_usec()-started)*.001
+ if use_groove:
+  var open_root:int=0
+  var root_samples:int=0
+  var x_lo:int=ceili(original_x/DX)
+  var x_hi:int=floori((model.arc_x-DX)/DX)
+  for x in range(x_lo,x_hi+1):
+   root_samples+=1
+   var root_height:float=model.height_at((float(x)+.5)*DX,JOINT_Z)
+   if root_height<=model.plate_bottom+.25*DX:open_root+=1
+  print("ROOT GAP TRACE | low centerline samples ",open_root," / ",root_samples," | final backing peak C ",backing_peak," | backing molten particles ",fused_backing)
  print(label+" THERMAL TRACE | peak C ",max_peak," | peak cell fill ",peak_fill," | peak cell ",peak_at," | absorbed J ",model.supplied_j," | lost J ",model.lost_j)
  print(label+" WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | base fused ",fused_base," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error," | refined stock ",model.subdivided_count," | thermal batches ",model.thermal_batches)
- if not model.healthy or (use_groove and fused_backing<=0) or (not use_groove and (backing_points!=0 or fused_base<=0)) or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:return false
+ if not model.healthy or (use_groove and fused_backing<=0) or (not use_groove and (backing_points!=0 or fused_base<=0)) or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:
+  model.close_gpu();return false
  if use_gpu:
   if model.gpu_steps!=model.thermal_steps or model.thermal_batches<=0 or model.thermal_batches>=model.physical_steps or not model.gpu_error.is_empty():
    print(label+" GPU FAIL | accepted thermal steps ",model.gpu_steps," | mechanics steps ",model.physical_steps," | batches ",model.thermal_batches," | ",model.gpu_error);model.close_gpu();return false
