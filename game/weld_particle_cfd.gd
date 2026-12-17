@@ -77,6 +77,9 @@ var previous_mesh_density:=PackedFloat32Array()
 var previous_mesh_hot:=PackedFloat32Array()
 var mesh_vertices:Dictionary={}
 var mesh_support_volume_error:float=0.0
+var mesh_reference_volume:float=-1.0
+var mesh_volume_residual:float=0.0
+var mesh_volume_shift_mm:float=0.0
 var mesh_dirty_cubes:int=0
 var thermal_gpu
 var motion_gpu
@@ -238,6 +241,7 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  stock_origins=origin.duplicate();stock_volumes=vol.duplicate()
  stock_subdivided.resize(stock_count);stock_subdivided.fill(0);subdivided_count=0
  previous_mesh_density.clear();previous_mesh_hot.clear();mesh_vertices.clear()
+ mesh_reference_volume=-1.0;mesh_volume_residual=0.0;mesh_volume_shift_mm=0.0
  rebuild_bins()
 
 func rebuild_bins():
@@ -840,6 +844,47 @@ func update_surface_cube(base:int,f:PackedFloat32Array,hot:PackedFloat32Array):
  var n:Vector3=-Vector3(values[1]+values[2]+values[5]+values[6]-values[0]-values[3]-values[4]-values[7],values[2]+values[3]+values[6]+values[7]-values[0]-values[1]-values[4]-values[5],values[4]+values[5]+values[6]+values[7]-values[0]-values[1]-values[2]-values[3]).normalized()
  mesh_vertices[base]=[local_pos((Vector3(c)+Vector3.ONE*.5+sum/float(hits))*DX),n if n.length_squared()>.001 else Vector3.UP,Color(.29,.32,.35).lerp(Color(.65,.67,.69),clampf(live,0.0,1.0))]
 
+# Correct the enclosed *mesh* volume relative to the cold mesh baseline.
+# Never alter solver particles, fill empty cells, or change topology here.
+# The reference isolates intrinsic cold surface-net discretization error.
+func correct_mesh_volume(verts:PackedVector3Array,norms:PackedVector3Array,indices:PackedInt32Array,movable:PackedFloat32Array)->PackedVector3Array:
+ const SCALE:float=.08/1.5
+ var unit_volume:float=SCALE*SCALE*SCALE
+ var signed_volume:float=0.0
+ for k in range(0,indices.size(),3):
+  signed_volume+=verts[indices[k]].dot(verts[indices[k+1]].cross(verts[indices[k+2]]))/6.0
+ if mesh_reference_volume<0.0 and added_volume<=1e-9 and subdivided_count==0:
+  mesh_reference_volume=absf(signed_volume)/unit_volume
+ if mesh_reference_volume<0.0:return verts
+ var orientation:float=1.0 if signed_volume>=0.0 else -1.0
+ var goal:float=orientation*(mesh_reference_volume+added_volume)*unit_volume
+ mesh_volume_shift_mm=0.0
+ var displacement:=PackedFloat32Array();displacement.resize(verts.size())
+ for iteration in range(3):
+  var error:float=goal-signed_volume
+  if absf(error)/unit_volume<.05:break
+  var gradient:=PackedVector3Array();gradient.resize(verts.size())
+  for k in range(0,indices.size(),3):
+   var a:int=indices[k];var b:int=indices[k+1];var c:int=indices[k+2]
+   if movable[a]>0.0:gradient[a]+=verts[b].cross(verts[c])/6.0
+   if movable[b]>0.0:gradient[b]+=verts[c].cross(verts[a])/6.0
+   if movable[c]>0.0:gradient[c]+=verts[a].cross(verts[b])/6.0
+  var slope:float=0.0
+  for i in range(verts.size()):
+   if movable[i]>0.0:slope+=gradient[i].dot(norms[i])*movable[i]
+  if absf(slope)<1e-8:break
+  var delta:float=clampf(error/slope,-.10*DX*SCALE,.10*DX*SCALE)
+  for i in range(verts.size()):
+   if movable[i]<=0.0:continue
+   var shift:float=delta*movable[i]
+   verts[i]+=norms[i]*shift;displacement[i]+=shift
+   mesh_volume_shift_mm=maxf(mesh_volume_shift_mm,absf(displacement[i])/SCALE)
+  signed_volume=0.0
+  for k in range(0,indices.size(),3):
+   signed_volume+=verts[indices[k]].dot(verts[indices[k+1]].cross(verts[indices[k+2]]))/6.0
+ mesh_volume_residual=absf(goal-signed_volume)/unit_volume
+ return verts
+
 func mesh_arrays()->Array:
  var fields:Array=density_field()
  var f:PackedFloat32Array=fields[0]
@@ -867,12 +912,20 @@ func mesh_arrays()->Array:
  var norms:=PackedVector3Array()
  var colors:=PackedColorArray()
  var indices:=PackedInt32Array()
+ var movable:=PackedFloat32Array()
  var mixed:Array=mesh_vertices.keys()
  mixed.sort()
  for i in mixed:
   var entry:Array=mesh_vertices[i]
   ids[i]=verts.size()
   verts.append(entry[0]);norms.append(entry[1]);colors.append(entry[2])
+  var changed:float=0.0
+  if initial_density.size()==N:
+   var c:Vector3i=coord(i)
+   for corner in CORNERS:
+    var j:int=idx(c+corner)
+    changed=maxf(changed,absf(f[j]-initial_density[j]))
+  movable.append(clampf(changed/.10,0.0,1.0))
  for i in mixed:
   var c:Vector3i=coord(i)
   var filled:bool=f[i]>=.5
@@ -885,6 +938,7 @@ func mesh_arrays()->Array:
    emit_quad(indices,verts,ids[i],ids[i-1],ids[i-1-NX],ids[i-NX],Vector3.BACK*sign_dir)
  var a:Array=[]
  if not indices.is_empty():
+  verts=correct_mesh_volume(verts,norms,indices,movable)
   a.resize(Mesh.ARRAY_MAX);a[Mesh.ARRAY_VERTEX]=verts;a[Mesh.ARRAY_NORMAL]=norms;a[Mesh.ARRAY_COLOR]=colors;a[Mesh.ARRAY_INDEX]=indices
  return a
 
@@ -1476,7 +1530,7 @@ func plate_geometry_metrics(x_start:float,x_end:float)->Dictionary:
   for i in range(0,indices.size(),3):
    signed_volume+=vertices[indices[i]].dot(vertices[indices[i+1]].cross(vertices[indices[i+2]]))/6.0
   signed_volume=absf(signed_volume)/pow(.08/1.5,3.0)
- return {"samples":samples,"deep_void_voxels":deep_voids,"empty_columns":gaps,"max_depression_mm":max_drop,"max_reinforcement_mm":max_rise,"max_adjacent_step_mm":max_step,"mesh_volume_mm3":signed_volume,"material_volume_mm3":initial_volume+added_volume}
+ return {"samples":samples,"deep_void_voxels":deep_voids,"empty_columns":gaps,"max_depression_mm":max_drop,"max_reinforcement_mm":max_rise,"max_adjacent_step_mm":max_step,"mesh_volume_mm3":signed_volume,"material_volume_mm3":initial_volume+added_volume,"cold_mesh_volume_mm3":mesh_reference_volume,"mesh_delta_volume_error_mm3":mesh_volume_residual,"max_mesh_shift_mm":mesh_volume_shift_mm}
 
 static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
  var model:=new()
@@ -1488,6 +1542,7 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
   print(label+" GPU FAIL | ",model.gpu_error);return false
  var started:int=Time.get_ticks_usec()
  var original_x:float=model.arc_x
+ if use_gpu and model.mesh_arrays().is_empty():model.close_gpu();return false
  var preheat:float=.8
  var requested:float=0.0
  var max_liquid:int=0
@@ -1551,6 +1606,8 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
   if not use_groove:
    var metrics:Dictionary=model.plate_geometry_metrics(original_x,model.arc_x)
    print("PLATE GEOMETRY TRACE | ",metrics)
+   var quality:bool=int(metrics["deep_void_voxels"])==0 and int(metrics["empty_columns"])==0 and float(metrics["max_adjacent_step_mm"])<=DX
+   print("PLATE GEOMETRY ", "PASS" if quality else "FAIL", " | provisional coherence criterion; no manufactured filling or forced bead profile")
   model.close_gpu()
  print(label+" WELD PASS | cold-start preheat, base fusion, actual travel and deposited filler")
  return true
