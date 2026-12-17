@@ -1274,6 +1274,9 @@ func update_visuals(upload:bool=true):
  arc_light.light_energy=.018*arc_intensity
  plasma_mat.set_shader_parameter("phase_time",solver.elapsed)
  plasma_mat.set_shader_parameter("strength",3.6*arc_intensity)
+ plasma_mat.set_shader_parameter("gap_mm",gap*1000.0)
+ plasma_mat.set_shader_parameter("footprint_mm",arc_width*1000.0/4.8)
+ plasma_mat.set_shader_parameter("current_a",solver.actual_current())
  plasma_mat.set_shader_parameter("core_width",clampf(.95+.15*(arc_intensity-1.0),.85,1.10))
  surface_mat.set_shader_parameter("arc_radiance",arc_intensity)
  surface_mat.set_shader_parameter("wire_a",torch.to_global(wire_tip))
