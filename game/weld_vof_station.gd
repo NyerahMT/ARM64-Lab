@@ -120,7 +120,9 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
  var dab:float=PI*pow(diameter_mm*.5,2.0)*2.0 if pulse else 0.0
  while remaining>1e-8 and healthy:
   update_electrode_geometry()
-  if arc_contact:heating=false
+  if heating and arc_contact:
+   arc_trip_reason="TUNGSTEN CONTACT";arc_trip_gap_mm=arc_gap_mm
+   heating=false
   var traveling:bool=heating and arc_elapsed+1e-8>=preheat_seconds
   var velocity_command:float=travel_mm_s if traveling else 0.0
   var limit:float=maxf(0.0,(NX-3)*DX-arc_x)
