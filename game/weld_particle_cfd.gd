@@ -1128,6 +1128,7 @@ func pressure_step(dt:float,amps:float):
    if not is_wall(j):
     var pj:float=float(pressure[j]) if liquid.has(j) else float(external.get(key,0.0))
     speed=float(face_velocity[key])-alpha*face_mobility(i,j)*(pj-float(pressure[i]))
+   face_velocity[key]=speed
    div+=speed;corrected+=Vector3(DIRS[axis])*speed*.5
   velocity[i]=corrected
   var target:float=packing_target(i)
@@ -1166,6 +1167,12 @@ func regularize_pair(a:int,b:int,i:int):
  if inside(cell(qa)) and inside(cell(qb)) and idx(cell(qa))==i and idx(cell(qb))==i:
   p[a]=qa;p[b]=qb
 
+# Reconstruct the projected normal flux inside a cell. The analytical
+# divergence equals the pressure projection's finite-volume divergence.
+func transport_velocity(q:Vector3,i:int)->Vector3:
+ var f:Vector3=(q/DX-Vector3(coord(i))).clamp(Vector3.ZERO,Vector3.ONE)
+ return Vector3(lerpf(-float(face_velocity[face_key(i,1)]),float(face_velocity[face_key(i,0)]),f.x),lerpf(-float(face_velocity[face_key(i,3)]),float(face_velocity[face_key(i,2)]),f.y),lerpf(-float(face_velocity[face_key(i,5)]),float(face_velocity[face_key(i,4)]),f.z))
+
 func advect(dt:float):
  max_velocity=0.0
  var changed:=PackedInt32Array()
@@ -1182,17 +1189,21 @@ func advect(dt:float):
   var speed:Vector3=pic.lerp(flip,blend*float(pressure_mobility.get(here,1.0)))
   # CFL bound for the reference; excess velocity is reported by the
   # caller through the adaptive time step, not silently integrated.
-  var next:Vector3=p[j]+speed*dt
+  var transport:Vector3=transport_velocity(p[j],here)
+  var midpoint:Vector3=p[j]+.5*dt*transport
+  var mc:Vector3i=cell(midpoint)
+  if inside(mc) and liquid.has(idx(mc)):transport=transport_velocity(midpoint,idx(mc))
+  var next:Vector3=p[j]+transport*dt
   for axis in range(3):
    var candidate:Vector3=p[j]
    candidate[axis]=next[axis]
    var c:Vector3i=cell(candidate)
    if not inside(c) or is_wall(idx(c)):
-    speed[axis]=0.0
+    speed[axis]=0.0;transport[axis]=0.0
    else:p[j]=candidate
   v[j]=speed
   # CFL is based on accepted particle velocity, not a rejected collision.
-  max_velocity=maxf(max_velocity,speed.length())
+  max_velocity=maxf(max_velocity,maxf(speed.length(),transport.length()))
   if idx(cell(p[j]))!=here:changed.append(j)
  for i in liquid:
   if phase(float(cell_heat[i])/float(density[i]))<.5:continue
@@ -1750,6 +1761,28 @@ static func validate_wetting()->bool:
  print("WETTING NORMAL PASS | 12 planar and inclined wall angle fixtures")
  return true
 
+static func validate_projected_transport()->bool:
+ var s:=new()
+ var c:=Vector3i(10,8,10)
+ var i:int=s.idx(c)
+ var q:Vector3=(Vector3(c)+Vector3.ONE*.5)*DX
+ for a in range(6):s.face_velocity[s.face_key(i,a)]=[30.0,-10.0,-15.0,5.0,-5.0,-5.0][a]
+ # The six oriented fluxes sum to zero; check actual interpolated
+ # divergence at the cell interior, not only the pressure residual.
+ var d:float=.10*DX
+ var divergence_test:float=0.0
+ for a in range(3):
+  var offset:=Vector3.ZERO;offset[a]=d
+  divergence_test+=(s.transport_velocity(q+offset,i)[a]-s.transport_velocity(q-offset,i)[a])/(2.0*d)
+ if absf(divergence_test)>.0001:return false
+ var right:int=s.idx(c+Vector3i.RIGHT)
+ for a in range(6):s.face_velocity[s.face_key(right,a)]=0.0
+ s.face_velocity[s.face_key(right,1)]=-30.0
+ var shared:Vector3=(Vector3(c)+Vector3(1,.5,.5))*DX
+ if absf(s.transport_velocity(shared,i).x-s.transport_velocity(shared,right).x)>.0001:return false
+ print("PROJECTED TRANSPORT PASS | zero-divergence manufactured field and shared normal face flux")
+ return true
+
 static func validate_particle_remap()->bool:
  var s:=new()
  var q:=Vector3(7.8,6.3,7.8)
@@ -1784,6 +1817,7 @@ static func validate_viscosity()->bool:
 static func validate_cpu()->bool:
  if not validate_viscosity():return false
  if not validate_particle_remap():return false
+ if not validate_projected_transport():return false
  if not validate_wetting():return false
  if not validate_sparse():return false
  if not validate_refinement():return false
