@@ -691,12 +691,20 @@ func check_game_fluid():
  station.arc_on=true;station.particle_new_arc=true
  var vof_start:int=Time.get_ticks_usec()
  var start_x:float=station.particle_model.arc_x
- for i in range(120):
+ var hot_start:int=0
+ var hot_sim:float=0.0
+ for i in range(78):
   if i%12==0:station.particle_mesh_due=.2
   station.schedule_particle(1.0/60.0);station.collect_particle(true)
   if not station.particle_model.healthy:
    push_error("GAME FLUID DEVICE FAIL: VOF garage "+station.particle_model.failure_reason);get_tree().quit(1);return
-  if station.particle_model.added_volume>.01 and station.particle_model.arc_x>start_x+.1 and station.particle_model.liquid_count>0:break
+  if i==47:
+   hot_start=Time.get_ticks_usec();hot_sim=station.particle_sim_seconds
+  if i==50:
+   var elapsed:float=(Time.get_ticks_usec()-vof_start)*.001
+   print("PRODUCTION VOF MATCHED PERF | simulated s ",station.particle_sim_seconds," | wall ms ",elapsed," | RT percent ",100000.0*station.particle_sim_seconds/maxf(elapsed,1.0))
+ var hot_ms:float=(Time.get_ticks_usec()-hot_start)*.001
+ print("PRODUCTION VOF HOT PERF | simulated s ",station.particle_sim_seconds-hot_sim," | wall ms ",hot_ms," | RT percent ",100000.0*(station.particle_sim_seconds-hot_sim)/maxf(hot_ms,1.0))
  var vof_model=station.particle_model
  print("PRODUCTION VOF TRACE | simulated s ",station.particle_sim_seconds," | wall ms ",(Time.get_ticks_usec()-vof_start)*.001," | peak C ",vof_model.peak_temp," | liquid cells ",vof_model.liquid_count," | filler mm3 ",vof_model.added_volume," | uncaptured mm3 ",vof_model.uncaptured_volume," | travel mm ",vof_model.arc_x-start_x," | mass err ",vof_model.mass_error," | energy err ",vof_model.energy_error," | residual ",vof_model.projection_residual)
  if vof_model.gpu_steps<=0 or vof_model.motion_batches<=0 or vof_model.added_volume<=.01 or vof_model.arc_x<=start_x+.1 or station.particle_mesh.mesh==null or station.particle_mesh.mesh.get_surface_count()==0:
