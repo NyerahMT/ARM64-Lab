@@ -316,8 +316,11 @@ func solve(points:PackedByteArray,fixed:PackedFloat32Array,dimensions:Vector3i,o
  if rd==null or OS.get_thread_caller_id()!=owner_thread:
   error="Mechanical GPU ownership";return {}
  var n:int=dimensions.x*dimensions.y*dimensions.z
- if n<=0 or m<=0 or n>8192 or m>8192:
-  error="Mechanical active region capacity";return {}
+ # Allocate for the complete production grid if the molten region grows.
+ # Cell indices are 32-bit and buffers are dynamically sized; no 8192-cell
+ # algorithmic limit exists. Bound allocation by the actual domain.
+ if n<=0 or m<=0 or n>36*18*20 or m>65536:
+  error="Mechanical active region capacity: %d cells, %d particles"%[n,m];return {}
  if not allocate(n,m):return {}
  var begin:int=Time.get_ticks_usec()
  var data:PackedByteArray=fixed.to_byte_array()
