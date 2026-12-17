@@ -8,6 +8,7 @@ var capture_enabled:bool=false
 var capture_seconds:float=0.0
 var capture_mesh_tick:int=0
 var use_vof:bool=false
+var use_vof_groove:bool=false
 # Device checkpoint: stationary volume and height comparison modes.
 # Conservative free-surface game fluid. All quantities are game units.
 # Height is the actual visible surface, not passive dye. This is not a
@@ -1046,7 +1047,7 @@ signal exit_requested
 const OperatorPanel=preload("res://weld_operator_panel.gd")
 var operator_panel
 var operator_dirty:bool=false
-var operator_settings:Dictionary={"cross":0.0,"rod_x":-.9,"rod_y":0.0,"pulse":false,"background":70.0,"pps":1.0,"duty":.5,"osc":false,"width":2.0,"osc_speed":2.6,"left":0.0,"right":0.0}
+var operator_settings:Dictionary={"avc":true,"cross":0.0,"rod_x":-.9,"rod_y":0.0,"pulse":false,"background":70.0,"pps":1.0,"duty":.5,"osc":false,"width":2.0,"osc_speed":2.6,"left":0.0,"right":0.0}
 var particle_cross_pose:float=0.0
 var particle_tip_pose:float=0.0
 var production_mode:bool=false
@@ -1489,7 +1490,7 @@ func stop_particle_worker():
 func particle_job(gen:int,reset:bool,step:float,amps:float,volts:float,feed:float,diameter:float,pulse:bool,speed:float,requested_x:float,mesh_due:bool,new_arc:bool,preheat:float,use_groove:bool,commands:Dictionary):
  if reset or particle_worker_model==null:
   if particle_worker_model!=null:particle_worker_model.close_gpu()
-  particle_worker_model=VOFStation.new() if use_vof and not use_groove else ParticleCFD.new()
+  particle_worker_model=VOFStation.new() if use_vof and (not use_groove or use_vof_groove) else ParticleCFD.new()
   particle_worker_model.reset(use_groove,use_groove)
   particle_worker_model.enable_gpu()
  var model=particle_worker_model
@@ -1529,7 +1530,7 @@ func collect_particle(block:bool=false,discard:bool=false):
  capture_seconds+=float(result["simulated"])
  particle_ready=true
  var interrupted:bool=arc_on and (not particle_model.healthy or particle_model.arc_contact or not particle_model.arc_trip_reason.is_empty())
- if particle_model.arc_x>=(ParticleCFD.NX-3)*ParticleCFD.DX or interrupted:arc_on=false
+ if particle_model.arc_x>=particle_model.travel_end_mm or interrupted:arc_on=false
  if result["has_mesh"]:
   var mesh:=ArrayMesh.new()
   var data:Array=result["arrays"]
@@ -1555,6 +1556,7 @@ func capture_settings()->Dictionary:
  data["filler_ipm"]=volume.rod_ipm;data["wire_diameter_in"]=volume.rod_in
  data["commanded_gap_mm"]=garage_gap_mm;data["arc_on"]=arc_on;data["feed_on"]=feed_on;data["travel_on"]=travel_mode
  data["trip_reason"]=particle_model.arc_trip_reason;data["trip_gap_mm"]=particle_model.arc_trip_gap_mm
+ data["avc_offset_mm"]=particle_model.avc_offset_mm;data["measured_voltage_v"]=particle_model.avc_measured_voltage;data["travel_end_mm"]=particle_model.travel_end_mm
  return data
 
 func save_heightmap()->bool:
@@ -1903,10 +1905,11 @@ func refresh():
   if particle_worker_error:status.text="3D worker failed; reset to retry"
   elif particle_ready and particle_model.arc_contact:status.text="TUNGSTEN CONTACT | Gap %.3f mm | Raise torch Y before restart"%particle_model.arc_gap_mm
   elif particle_ready and not arc_on and particle_model.healthy and not particle_model.arc_trip_reason.is_empty():status.text="%s at %.3f mm | Current gap %.3f mm | Check torch Y, restart manually"%[particle_model.arc_trip_reason,particle_model.arc_trip_gap_mm,particle_model.arc_gap_mm]
-  elif not particle_ready:status.text="Preparing 3D bevel on worker..."
+  elif not particle_ready:status.text="Preparing workpiece on worker..."
+  elif particle_ready and not arc_on and particle_model.arc_x>=particle_model.travel_end_mm-.0001:status.text="TRAVEL COMPLETE | X %.2f mm | Return travel or new workpiece"%particle_model.arc_x
   else:
-   var thermal_mode_text:String="VOF GPU" if use_vof else ("GPU HEAT" if particle_model.gpu_steps>0 and particle_model.gpu_error.is_empty() else ("CPU HEAT / "+particle_model.gpu_error if not particle_model.gpu_error.is_empty() else "GPU HEAT READY"))
-   var motion_text:String="MAC / PLIC" if use_vof else ("GPU MOTION" if particle_model.motion_gpu_steps>0 and particle_model.motion_error.is_empty() else ("CPU MOTION / "+particle_model.motion_error if not particle_model.motion_error.is_empty() else "MOTION READY"))
+   var thermal_mode_text:String="VOF GPU" if "using_vof" in particle_model else ("GPU HEAT" if particle_model.gpu_steps>0 and particle_model.gpu_error.is_empty() else ("CPU HEAT / "+particle_model.gpu_error if not particle_model.gpu_error.is_empty() else "GPU HEAT READY"))
+   var motion_text:String="MAC / PLIC" if "using_vof" in particle_model else ("GPU MOTION" if particle_model.motion_gpu_steps>0 and particle_model.motion_error.is_empty() else ("CPU MOTION / "+particle_model.motion_error if not particle_model.motion_error.is_empty() else "MOTION READY"))
    status.text=("%.0f FPS | %.1f%% RT | %s | %s | heat %.1f / motion %.1f / mesh %.1f ms | %.0f C | liquid %d"%[fps,particle_realtime*100.0,thermal_mode_text,motion_text,particle_model.thermal_sync_ms,particle_model.mechanics_ms,particle_last_mesh_ms,particle_model.peak_temp,particle_model.liquid_count]) if ok else ("WELD STOP | %s | mass %.7f mm3 | heat %.6f J"%[particle_model.failure_reason,particle_model.mass_error,particle_model.energy_error])
   return
  if volume_mode:
