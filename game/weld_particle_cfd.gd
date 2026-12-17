@@ -87,6 +87,7 @@ var initial_density:=PackedFloat32Array()
 var previous_mesh_density:=PackedFloat32Array()
 var previous_mesh_hot:=PackedFloat32Array()
 var mesh_vertices:Dictionary={}
+var mesh_pose_cache:Dictionary={}
 var mesh_support_volume_error:float=0.0
 var mesh_reference_volume:float=-1.0
 var mesh_volume_residual:float=0.0
@@ -289,7 +290,7 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  stock_count=p.size();initial_density.clear()
  stock_origins=origin.duplicate();stock_volumes=vol.duplicate()
  stock_subdivided.resize(stock_count);stock_subdivided.fill(0);subdivided_count=0
- previous_mesh_density.clear();previous_mesh_hot.clear();mesh_vertices.clear()
+ previous_mesh_density.clear();previous_mesh_hot.clear();mesh_vertices.clear();mesh_pose_cache.clear()
  mesh_reference_volume=-1.0;mesh_volume_residual=0.0;mesh_volume_shift_mm=0.0
  arc_z=JOINT_Z;arc_contact=false
  electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm
@@ -965,11 +966,12 @@ func update_surface_cube(base:int,f:PackedFloat32Array,hot:PackedFloat32Array):
  var values:=PackedFloat32Array();values.resize(8)
  var mask:int=0
  var live:float=0.0
+ var occupied:float=0.0
  for k in range(8):
   var i:int=idx(c+CORNERS[k])
   values[k]=f[i]
   if values[k]>=.5:mask|=1<<k
-  live=maxf(live,hot[i]/maxf(f[i],.001))
+  live+=hot[i];occupied+=maxf(f[i],0.0)
  if mask==0 or mask==255:
   mesh_vertices.erase(base);return
  var sum:=Vector3.ZERO;var hits:int=0
@@ -981,7 +983,7 @@ func update_surface_cube(base:int,f:PackedFloat32Array,hot:PackedFloat32Array):
  if hits==0:
   mesh_vertices.erase(base);return
  var n:Vector3=-Vector3(values[1]+values[2]+values[5]+values[6]-values[0]-values[3]-values[4]-values[7],values[2]+values[3]+values[6]+values[7]-values[0]-values[1]-values[4]-values[5],values[4]+values[5]+values[6]+values[7]-values[0]-values[1]-values[2]-values[3]).normalized()
- mesh_vertices[base]=[local_pos((Vector3(c)+Vector3.ONE*.5+sum/float(hits))*DX),n if n.length_squared()>.001 else Vector3.UP,Color(.29,.32,.35).lerp(Color(.65,.67,.69),clampf(live,0.0,1.0))]
+ mesh_vertices[base]=[local_pos((Vector3(c)+Vector3.ONE*.5+sum/float(hits))*DX),n if n.length_squared()>.001 else Vector3.UP,Color(.43,.45,.47,clampf(live/maxf(occupied,1e-6),0.0,1.0))]
 
 # Correct the enclosed *mesh* volume relative to the cold mesh baseline.
 # Never alter solver particles, fill empty cells, or change topology here.
@@ -1078,7 +1080,19 @@ func mesh_arrays()->Array:
  var a:Array=[]
  if not indices.is_empty():
   verts=correct_mesh_volume(verts,norms,indices,movable)
+  # Cube IDs survive re-indexing. Interpolate only persistent surface
+  # vertices; new topology is never extrapolated or invented.
+  var previous_xy:=PackedVector2Array();var previous_z_phase:=PackedVector2Array()
+  var next_pose:Dictionary={}
+  for k in range(mixed.size()):
+   var id:int=mixed[k]
+   var current:=Vector4(verts[k].x,verts[k].y,verts[k].z,colors[k].a)
+   var prior:Vector4=mesh_pose_cache.get(id,current)
+   previous_xy.append(Vector2(prior.x,prior.y));previous_z_phase.append(Vector2(prior.z,prior.w))
+   next_pose[id]=current
+  mesh_pose_cache=next_pose
   a.resize(Mesh.ARRAY_MAX);a[Mesh.ARRAY_VERTEX]=verts;a[Mesh.ARRAY_NORMAL]=norms;a[Mesh.ARRAY_COLOR]=colors;a[Mesh.ARRAY_INDEX]=indices
+  a[Mesh.ARRAY_TEX_UV]=previous_xy;a[Mesh.ARRAY_TEX_UV2]=previous_z_phase
  return a
 
 func face_mobility(i:int,j:int)->float:
@@ -1904,7 +1918,11 @@ static func validate_refinement()->bool:
  var dirty:int=model.mesh_dirty_cubes
  model.previous_mesh_density.clear()
  var rebuilt:Array=model.mesh_arrays()
- if cached.is_empty() or cached!=rebuilt or dirty>=model.mesh_dirty_cubes:return false
+ if cached.is_empty() or rebuilt.is_empty() or dirty>=model.mesh_dirty_cubes:return false
+ # History UVs deliberately differ between successive snapshots; the
+ # current physical geometry and phase must still be identical.
+ for channel in [Mesh.ARRAY_VERTEX,Mesh.ARRAY_NORMAL,Mesh.ARRAY_COLOR,Mesh.ARRAY_INDEX]:
+  if cached[channel]!=rebuilt[channel]:return false
  print("MOBILE STOCK PASS | four subcell packets | exact mass, centroid and enthalpy | incremental cubes ",dirty," / ",model.mesh_dirty_cubes)
  return true
 
