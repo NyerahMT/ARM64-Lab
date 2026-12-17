@@ -28,7 +28,7 @@ layout(push_constant,std430) uniform Params {
  vec4 heat; // current A, voltage V, arc x, arc z
  vec4 process; // electrode y, travel mm/s, rod mm3/s, constant curvature (-1: estimated)
  vec4 options; // rod height relative to contact, heat on, adiabatic, wire x
- ivec4 schedule; // 0 heat, 1 commit heat, 2 mechanics, 3 reconstruct; gap bits in y
+ ivec4 schedule; // 0 heat, 1 commit, 2 mechanics, 3 reconstruct, 6 boundary cooling; gap bits in y
  vec4 groove; // bottom, top, root gap, land
  vec4 shape; // bevel tangent, backing width, backing thickness, joint z
 } p;
@@ -191,9 +191,9 @@ void heat_cell(int i,float dt,float dx,float ax){
  float cv=dx*dx*dx;
    vec4 u=c[i].state;float f=fill(i);
    if(f<1e-8){c[i].next=u;return;}
-   float t=temp(i),delta=0.,area=0.,loss=0.,source=0.;
+   float t=temp(i),delta=0.,source=0.;
    for(int a=0;a<6;a++){
-    int j=nb(i,a);float fj=fill(j);area+=max(0.,pow(f,2./3.)-pow(fj,2./3.));
+    int j=nb(i,a);float fj=fill(j);
     if(fj<1e-8)continue;
     float k=conductivity(t),kj=conductivity(temp(j));
     float contact_area=dx*dx*pow(min(f,fj),2./3.);
@@ -208,19 +208,6 @@ void heat_cell(int i,float dt,float dx,float ax){
     float effective= mismatch>1e-7 ? bulk/(1.+bulk*resistance) : bulk;
     float conduct=min(effective,.12*min(f,fj)*cv*cap/dt);
     delta+=conduct*(temp(j)-t)*dt/cv;
-   }
-   if(p.options.z<.5){
-    float tk=t+273.15;
-    // Compute SI radiation/convection directly in W/mm2, then integrate
-    // the exposed face area and timestep exactly once. Factor the fourth
-    // power difference to avoid driver-dependent pow evaluation.
-    float ambient=293.15;
-    float radiation=.35*5.670374419e-14*(tk-ambient)*(tk+ambient)*(tk*tk+ambient*ambient);
-    float convection=15.e-6*(t-20.);
-    float exposed_mm2=dx*dx*area;
-    float surface_j=max(0.,radiation+convection)*exposed_mm2*dt;
-    loss=min(max(0.,u.y+delta),surface_j/cv);
-    delta-=loss;
    }
    if(p.options.y>.5){
     ivec3 q=xyz(i);
@@ -247,14 +234,37 @@ void heat_cell(int i,float dt,float dx,float ax){
      delta+=source;
     }
    }
-   c[i].ledger.xy+=vec2(source,loss);
+   c[i].ledger.x+=source;
    c[i].next=vec4(u.x,max(0.,u.y+delta),u.z,max(u.w,u.x*phase(i)));
+}
+// Boundary flux is a separate global dispatch. Read only the old
+// thermal state and write only this cell's next energy and loss ledger.
+// Arc exposure and conduction cannot share its temporary variables.
+void cool_cell(int i,float dt,float dx){
+ float f=fill(i);
+ if(f<1e-8||p.options.z>=.5)return;
+ float t=temp(i);
+ float area=0.;
+ float coverage=pow(f,2./3.);
+ for(int a=0;a<6;a++){
+  float neighbor=fill(nb(i,a));
+  area+=max(0.,coverage-pow(neighbor,2./3.));
+ }
+ float tk=t+273.15;
+ float ambient=293.15;
+ float radiation=.35*5.670374419e-14*(tk-ambient)*(tk+ambient)*(tk*tk+ambient*ambient);
+ float convection=15.e-6*(t-20.);
+ float loss=max(0.,radiation+convection)*area*dt/dx;
+ loss=min(max(0.,c[i].next.y),loss);
+ c[i].next.y-=loss;
+ c[i].ledger.y+=loss;
 }
 void main(){
  if(p.schedule.x!=2){
   int i=int(gl_GlobalInvocationID.x);
   if(i>=p.dims.w)return;
   if(p.schedule.x==0)heat_cell(i,p.step.x,p.step.y,p.heat.z+.5*p.process.y*p.step.x);
+  else if(p.schedule.x==6)cool_cell(i,p.step.x,p.step.y);
   else if(p.schedule.x==1){
    c[i].state=c[i].next;joint[i].y=max(joint[i].y,joint[i].x*phase(i));
    if(fluid(i)){
@@ -635,6 +645,9 @@ func dispatch_interval(dt:float,dx:float,gravity:float,steps:int,amps:float,volt
    rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
   constants.encode_s32(80,0)
   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
+  if not adiabatic:
+   constants.encode_s32(80,6)
+   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
   constants.encode_s32(80,4)
   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,1,1,1);rd.compute_list_add_barrier(list)
   constants.encode_s32(80,1)
