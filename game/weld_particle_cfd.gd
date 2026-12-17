@@ -28,6 +28,8 @@ var contact_evaluations:int=0
 var contact_angle_error:float=0.0
 const DGAMMA_DT:float=-.00049
 const MU:float=.0067
+const MUSHY_CONSTANT:float=5e6
+var pressure_mobility:Dictionary={}
 const G:float=9806.65
 const DT_MAX:float=.002
 # Fixed physical packing relaxation time. The prior 0.1/dt term
@@ -848,7 +850,15 @@ func mesh_arrays()->Array:
   a.resize(Mesh.ARRAY_MAX);a[Mesh.ARRAY_VERTEX]=verts;a[Mesh.ARRAY_NORMAL]=norms;a[Mesh.ARRAY_COLOR]=colors;a[Mesh.ARRAY_INDEX]=indices
  return a
 
+func face_mobility(i:int,j:int)->float:
+ if is_wall(j):return 0.0
+ var mi:float=pressure_mobility[i]
+ if not liquid.has(j):return mi
+ var mj:float=pressure_mobility[j]
+ return 2.0*mi*mj/maxf(mi+mj,1e-12)
+
 func pressure_step(dt:float,amps:float):
+ pressure_mobility.clear()
  face_velocity.clear();pressure.clear();external.clear();normals.clear()
  if liquid.is_empty():return
  var alpha:float=dt*1e6/(RHO*DX)
@@ -857,7 +867,8 @@ func pressure_step(dt:float,amps:float):
   # Gravity and nominal phase-dependent mushy resistance.
   var cell_e:float=float(cell_heat[i])/maxf(float(density[i]),1e-12)
   var f:float=phase(cell_e)
-  var drag:float=1e4*(1.0-f)*(1.0-f)/(f*f*f+.001)/RHO
+  var drag:float=MUSHY_CONSTANT*(1.0-f)*(1.0-f)/(f*f*f+.001)/RHO
+  pressure_mobility[i]=1.0/(1.0+drag*dt)
   var lap:=Vector3.ZERO
   var grad:=Vector3.ZERO
   var t:float=temperature(cell_e)
@@ -865,7 +876,8 @@ func pressure_step(dt:float,amps:float):
   for axis in range(6):
    var j:int=adjacent(i,axis)
    if liquid.has(j):lap+=Vector3(old_velocity[j])-u
-   elif not is_wall(j):exposed=true
+   elif is_wall(j):lap-=2.0*u
+   else:exposed=true
    var tj:float=float(cell_temp.get(j,t))
    grad+=Vector3(DIRS[axis])*(tj-t)/(2.0*DX)
   var normal:Vector3=contact_normal(i,normal_at(i))
@@ -875,7 +887,7 @@ func pressure_step(dt:float,amps:float):
   # Viscous momentum diffusion and thermocapillary surface traction.
   # The latter is applied over one resolved control-volume thickness.
   var accel:Vector3=Vector3.DOWN*G+lap*(MU/RHO*1e6/(DX*DX))+shear*(1e6/(RHO*DX))
-  velocity[i]=(u+accel*dt)/(1.0+drag*dt)
+  velocity[i]=(u+accel*dt)*float(pressure_mobility[i])
   pressure[i]=0.0
  for i in liquid:
   var u:Vector3=velocity[i]
@@ -910,20 +922,23 @@ func pressure_step(dt:float,amps:float):
   row_by_cell[i]=cells.size();cells.append(i)
  var count_rows:int=cells.size()
  var links:=PackedInt32Array();links.resize(count_rows*6);links.fill(-1)
+ var coeff:=PackedFloat64Array();coeff.resize(count_rows*6)
  var rhs:=PackedFloat64Array();rhs.resize(count_rows)
  var inv_diag:=PackedFloat64Array();inv_diag.resize(count_rows)
  var p0:=PackedFloat64Array();p0.resize(count_rows)
  var p1:=PackedFloat64Array();p1.resize(count_rows)
  for row in range(count_rows):
   var i:int=cells[row]
-  var div:float=0.0;var count:int=0;var boundary:float=0.0
+  var div:float=0.0;var count:float=0.0;var boundary:float=0.0
   for axis in range(6):
    var j:int=adjacent(i,axis)
    if is_wall(j):continue
    var key:int=face_key(i,axis)
-   div+=float(face_velocity[key]);count+=1
+   var mobility:float=face_mobility(i,j)
+   coeff[row*6+axis]=mobility
+   div+=float(face_velocity[key]);count+=mobility
    if row_by_cell.has(j):links[row*6+axis]=int(row_by_cell[j])
-   else:boundary+=float(external.get(key,0.0))
+   else:boundary+=mobility*float(external.get(key,0.0))
   var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/PACKING_RELAX_S
   rhs[row]=boundary-(div-target)/alpha
   inv_diag[row]=1.0/float(count) if count>0 else 0.0
@@ -933,7 +948,7 @@ func pressure_step(dt:float,amps:float):
    var base:int=row*6
    for axis in range(6):
     var j:int=links[base+axis]
-    if j>=0:sum+=p0[j]
+    if j>=0:sum+=coeff[base+axis]*p0[j]
    p1[row]=sum*inv_diag[row]
   var swap:=p0;p0=p1;p1=swap
  for row in range(count_rows):pressure[cells[row]]=p0[row]
@@ -947,7 +962,7 @@ func pressure_step(dt:float,amps:float):
    var speed:float=0.0
    if not is_wall(j):
     var pj:float=float(pressure[j]) if liquid.has(j) else float(external.get(key,0.0))
-    speed=float(face_velocity[key])-alpha*(pj-float(pressure[i]))
+    speed=float(face_velocity[key])-alpha*face_mobility(i,j)*(pj-float(pressure[i]))
    div+=speed;corrected+=Vector3(DIRS[axis])*speed*.5
   velocity[i]=corrected
   var target:float=maxf(0.0,float(density[i])/CELL_VOL-1.0)*DX/PACKING_RELAX_S
@@ -979,7 +994,11 @@ func advect(dt:float):
   var pic:Vector3=sample(p[j],velocity,Vector3.ZERO)
   var old:Vector3=sample(p[j],old_velocity,Vector3.ZERO)
   var flip:Vector3=v[j]+pic-old
-  var speed:Vector3=pic.lerp(flip,.75)
+  var blend:float=.75
+  for axis in range(6):
+   var neighbor:int=adjacent(here,axis)
+   if not is_wall(neighbor) and not liquid.has(neighbor):blend=.25
+  var speed:Vector3=pic.lerp(flip,blend*float(pressure_mobility.get(here,1.0)))
   # CFL bound for the reference; excess velocity is reported by the
   # caller through the adaptive time step, not silently integrated.
   var next:Vector3=p[j]+speed*dt
