@@ -1887,6 +1887,8 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
  print(label+" ARC TRACE | electrode Y mm ",model.electrode_y_mm," | foot Y mm ",model.arc_foot_y_mm," | gap mm ",model.arc_gap_mm," | sigma mm ",model.arc_sigma_mm," | contact ",model.arc_contact)
  print(label+" THERMAL TRACE | peak C ",max_peak," | peak cell fill ",peak_fill," | peak cell ",peak_at," | absorbed J ",model.supplied_j," | lost J ",model.lost_j)
  print(label+" WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | base fused ",fused_base," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error," | refined stock ",model.subdivided_count," | thermal batches ",model.thermal_batches)
+ if use_gpu and use_groove and (not model.arc_trip_reason.is_empty() or model.arc_contact or model.arc_x-original_x<(float(frames)/60.0-preheat)*travel_ipm*25.4/60.0*.95):
+  print("ROOT CONTINUOUS TRAVEL FAIL | trip ",model.arc_trip_reason," | gap ",model.arc_gap_mm);model.close_gpu();return false
  if not model.healthy or (use_groove and fused_backing<=0) or (not use_groove and (backing_points!=0 or fused_base<=0)) or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:
   model.close_gpu();return false
  if use_gpu:
