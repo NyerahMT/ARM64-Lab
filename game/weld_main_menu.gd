@@ -18,10 +18,12 @@ var joint_label:Label
 var status:Label
 var saved_settings:Dictionary={}
 var testing:bool=false
+var vof_enabled:bool=false
 const SETTINGS_PATH:String="user://weld_station_settings.json"
 
 func initialize(owner_lab,testing_mode:bool=false):
  lab=owner_lab;testing=testing_mode
+ vof_enabled=not testing and not OS.get_cmdline_user_args().has("--particle-player")
  set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
  mouse_filter=Control.MOUSE_FILTER_IGNORE
  lab.solver.heat_on=false;lab.solver.stopped=true;lab.paused=true
@@ -82,6 +84,7 @@ func select_joint(groove:bool):
  selected_groove=groove
  plate_button.set_pressed_no_signal(not groove);groove_button.set_pressed_no_signal(groove)
  joint_label.text="4.5 mm plate / bead-on-plate" if not groove else "60 degree V / 1 mm root gap / 0.75 mm land / 6 x 1.5 mm backing"
+ if is_instance_valid(status):status.text="304L stainless / 0.035 in filler / "+("VOF GPU" if vof_enabled and not groove else "Particle GPU")
 
 func load_settings():
  if not FileAccess.file_exists(SETTINGS_PATH):return
@@ -103,6 +106,7 @@ func open_weld():
  mode="WELD";home.hide()
  station=Station.new()
  station.garage=lab;station.production_mode=true;station.initial_groove=selected_groove
+ station.use_vof=vof_enabled and not selected_groove
  station.initial_amps=current.value;station.initial_volts=voltage.value
  station.initial_travel_ipm=travel.value;station.initial_rod_ipm=feed.value
  add_child(station)
