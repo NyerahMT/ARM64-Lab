@@ -628,7 +628,16 @@ func check_game_fluid():
   station.collect_particle(true)
   if station.particle_model.gpu_steps<=0 or not station.particle_model.gpu_error.is_empty() or not station.particle_model.healthy:
    push_error("GAME FLUID DEVICE FAIL: production worker GPU "+station.particle_model.gpu_error);get_tree().quit(1);return
- print("PRODUCTION GPU WORKER PASS | repeated live jobs | accepted substeps ",station.particle_model.gpu_steps)
+ # Run the shipping worker through melting, not merely a cold dispatch.
+ for i in range(120):
+  station.schedule_particle(1.0/60.0)
+  station.collect_particle(true)
+  if not station.particle_model.healthy or not station.particle_model.gpu_error.is_empty() or not station.particle_model.motion_error.is_empty():
+   push_error("GAME FLUID DEVICE FAIL: live hot GPU "+station.particle_model.gpu_error+" "+station.particle_model.motion_error);get_tree().quit(1);return
+  if station.particle_model.motion_gpu_steps>=12:break
+ if station.particle_model.motion_gpu_steps<12 or station.particle_model.motion_cpu_steps>0:
+  push_error("GAME FLUID DEVICE FAIL: hot GPU motion did not execute");get_tree().quit(1);return
+ print("PRODUCTION GPU WORKER PASS | thermal substeps ",station.particle_model.gpu_steps," | hot GPU motion substeps ",station.particle_model.motion_gpu_steps)
  station.arc_on=false
  station.reset_state()
  station.schedule_particle(0.0);station.collect_particle(true)
