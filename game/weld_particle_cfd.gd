@@ -1322,11 +1322,14 @@ static func validate_sparse()->bool:
  print("SPARSE ACTIVATION PASS | exact conductive exchange J ",expected," | hysteresis and incremental relocation")
  return true
 
-static func validate_root_run(use_gpu:bool=false)->bool:
+static func validate_root_run(use_gpu:bool=false,use_groove:bool=true)->bool:
  var model:=new()
- model.reset(true,true)
+ model.reset(use_groove,use_groove)
+ var label:String="ROOT" if use_groove else "PLATE"
+ var initial_height:float=model.height_at(model.arc_x,model.arc_z)
+ if not use_groove and absf(initial_height-model.plate_top)>.001:return false
  if use_gpu and not model.enable_gpu():
-  print("ROOT GPU FAIL | ",model.gpu_error);return false
+  print(label+" GPU FAIL | ",model.gpu_error);return false
  var started:int=Time.get_ticks_usec()
  var original_x:float=model.arc_x
  var preheat:float=.8
@@ -1353,7 +1356,7 @@ static func validate_root_run(use_gpu:bool=false)->bool:
     var surface_mesh:Array=model.mesh_arrays()
     mesh_time+=float(Time.get_ticks_usec()-mesh_start)*.001;meshes+=1
     if surface_mesh.is_empty() or model.mesh_support_volume_error>.005:
-     print("ROOT SURFACE FAIL | support volume error ",model.mesh_support_volume_error);model.close_gpu();return false
+     print(label+" SURFACE FAIL | support volume error ",model.mesh_support_volume_error);model.close_gpu();return false
    hot_sim+=1.0/60.0-(model.dropped_time-before_drop)
    hot_wall_ms+=float(Time.get_ticks_usec()-tick_start)*.001
   requested+=1.0/60.0
@@ -1362,25 +1365,30 @@ static func validate_root_run(use_gpu:bool=false)->bool:
   if not model.healthy:break
   if model.arc_elapsed<preheat and absf(model.arc_x-original_x)>1e-8:return false
  var fused_backing:int=0
+ var fused_base:int=0
+ var backing_points:int=0
  for j in range(model.p.size()):
-  if model.backing[j]!=0 and model.ever_molten[j]!=0:fused_backing+=1
+  if model.backing[j]!=0:
+   backing_points+=1
+   if model.ever_molten[j]!=0:fused_backing+=1
+  elif model.filler[j]==0 and model.ever_molten[j]!=0:fused_base+=1
  var simulated:float=requested-model.dropped_time
  var ms:float=(Time.get_ticks_usec()-started)*.001
- print("ROOT WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error," | refined stock ",model.subdivided_count," | thermal batches ",model.thermal_batches)
- if not model.healthy or fused_backing<=0 or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:return false
+ print(label+" WELD TRACE | healthy ",model.healthy," | simulated s ",simulated," | wall ms ",ms," | physical steps ",model.physical_steps," | peak C ",max_peak," | max liquid cells ",max_liquid," | backing fused ",fused_backing," | base fused ",fused_base," | filler mm3 ",model.added_volume," | uncaptured mm3 ",model.uncaptured_volume," | travel mm ",model.arc_x-original_x," | mass err ",model.mass_error," | heat err ",model.energy_error," | refined stock ",model.subdivided_count," | thermal batches ",model.thermal_batches)
+ if not model.healthy or (use_groove and fused_backing<=0) or (not use_groove and (backing_points!=0 or fused_base<=0)) or max_liquid<=0 or model.added_volume<=0.0 or model.arc_x<=original_x or model.mass_error>1e-5 or model.energy_error>.02:return false
  if use_gpu:
   if model.gpu_steps!=model.thermal_steps or model.thermal_batches<=0 or model.thermal_batches>=model.physical_steps or not model.gpu_error.is_empty():
-   print("ROOT GPU FAIL | accepted thermal steps ",model.gpu_steps," | mechanics steps ",model.physical_steps," | batches ",model.thermal_batches," | ",model.gpu_error);model.close_gpu();return false
+   print(label+" GPU FAIL | accepted thermal steps ",model.gpu_steps," | mechanics steps ",model.physical_steps," | batches ",model.thermal_batches," | ",model.gpu_error);model.close_gpu();return false
   if model.motion_batches<=0 or model.motion_gpu_steps<=0 or model.motion_cpu_steps>0:
-   print("ROOT MOTION GPU FAIL | ",model.motion_last_failure," | batches ",model.motion_batches," | fallback steps ",model.motion_cpu_steps," | region retries ",model.motion_region_retries);model.close_gpu();return false
-  print("ROOT STEADY PROFILE | simulated s ",hot_sim," | wall ms ",hot_wall_ms," | realtime % ",100000.0*hot_sim/maxf(hot_wall_ms,1.0)," | heat pack/apply/gpu ms ",heat_pack,"/",heat_apply,"/",heat_gpu," | motion pack/apply/total ms ",motion_pack,"/",motion_apply,"/",motion_total," | mesh ms ",mesh_time," | meshes ",meshes," | surface volume err ",model.mesh_support_volume_error)
+   print(label+" MOTION GPU FAIL | ",model.motion_last_failure," | batches ",model.motion_batches," | fallback steps ",model.motion_cpu_steps," | region retries ",model.motion_region_retries);model.close_gpu();return false
+  print(label+" STEADY PROFILE | simulated s ",hot_sim," | wall ms ",hot_wall_ms," | realtime % ",100000.0*hot_sim/maxf(hot_wall_ms,1.0)," | heat pack/apply/gpu ms ",heat_pack,"/",heat_apply,"/",heat_gpu," | motion pack/apply/total ms ",motion_pack,"/",motion_apply,"/",motion_total," | mesh ms ",mesh_time," | meshes ",meshes," | surface volume err ",model.mesh_support_volume_error)
   if model.contact_evaluations<=0 or model.contact_angle_error>1e-5:
-   print("ROOT WETTING FAIL | contacts ",model.contact_evaluations," | cos error ",model.contact_angle_error);model.close_gpu();return false
-  print("ROOT WETTING PASS | contact-line evaluations ",model.contact_evaluations," | prescribed angle deg ",rad_to_deg(model.contact_angle)," | max cos error ",model.contact_angle_error)
-  print("ROOT MOTION GPU PASS | batches ",model.motion_batches," | on-device substeps ",model.motion_gpu_steps," | region retries ",model.motion_region_retries," | last ms ",model.motion_last_ms)
-  print("ROOT GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
+   print(label+" WETTING FAIL | contacts ",model.contact_evaluations," | cos error ",model.contact_angle_error);model.close_gpu();return false
+  print(label+" WETTING PASS | contact-line evaluations ",model.contact_evaluations," | prescribed angle deg ",rad_to_deg(model.contact_angle)," | max cos error ",model.contact_angle_error)
+  print(label+" MOTION GPU PASS | batches ",model.motion_batches," | on-device substeps ",model.motion_gpu_steps," | region retries ",model.motion_region_retries," | last ms ",model.motion_last_ms)
+  print(label+" GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
   model.close_gpu()
- print("ROOT WELD PASS | cold-start preheat, backed fusion, actual travel and deposited filler")
+ print(label+" WELD PASS | cold-start preheat, base fusion, actual travel and deposited filler")
  return true
 
 static func validate_refinement()->bool:
