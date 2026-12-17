@@ -223,7 +223,12 @@ func refresh(dt:float):
  var model=station.particle_model
  sequence.text=("E-STOP" if emergency else ("PREHEAT" if station.arc_on and model.arc_elapsed<station.particle_preheat else ("WELD" if station.arc_on and station.travel_mode else ("HOLD" if station.arc_on else "READY"))))+"  |  "+("V-GROOVE" if station.initial_groove else "PLATE")
  meters["current"].text="%.0f A"%(model.actual_amps if station.arc_on else 0.0)
- meters["voltage"].text=("%.1f / %.1f"%[model.avc_measured_voltage,station.volume.volts]) if station.arc_on else ("CMD %.1f"%station.volume.volts)
+ if station.arc_on:
+  var measured:float=float(model.avc_measured_voltage)
+  var commanded:float=float(station.volume.volts)
+  meters["voltage"].text="%.1f / %.1f"%[measured,commanded]
+ else:
+  meters["voltage"].text="CMD %.1f"%station.volume.volts
  avc_key.text="AVC: ON" if station.operator_settings["avc"] else "AVC: OFF"
  meters["travel"].text="CMD %.1f"%station.operator_value("travel")
  meters["feed"].text="CMD %.1f"%station.volume.rod_ipm
