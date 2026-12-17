@@ -22,6 +22,10 @@ const HS:float=CAP*(SOLIDUS-AMBIENT)
 const HL:float=CAP*(LIQUIDUS-AMBIENT)+LATENT
 const K:float=.025 # W/(mm K), nominal constant stainless conductivity
 const GAMMA:float=1.5
+# Provisional equilibrium angle; not a measured alloy-specific value.
+var contact_angle:float=PI/3.0
+var contact_evaluations:int=0
+var contact_angle_error:float=0.0
 const DGAMMA_DT:float=-.00049
 const MU:float=.0067
 const G:float=9806.65
@@ -642,6 +646,23 @@ func subdivide_mobile_stock():
   subdivided_count+=1
  relocate(appended)
 
+static func adhesion_normal(n:Vector3,wall_normal:Vector3,air_direction:Vector3,theta:float)->Vector3:
+ if wall_normal.length_squared()<1e-10 or air_direction.length_squared()<1e-10:return n
+ var nw:Vector3=wall_normal.normalized()
+ var tangent:Vector3=n-nw*n.dot(nw)
+ if tangent.length_squared()<1e-10:tangent=air_direction-nw*air_direction.dot(nw)
+ if tangent.length_squared()<1e-10:return n
+ return nw*cos(theta)+tangent.normalized()*sin(theta)
+
+func contact_normal(i:int,n:Vector3)->Vector3:
+ var nw:=Vector3.ZERO;var air:=Vector3.ZERO
+ for axis in range(6):
+  var j:int=adjacent(i,axis)
+  if j<0:continue
+  if is_wall(j):nw-=Vector3(DIRS[axis])*fraction(j)
+  elif not liquid.has(j):air+=Vector3(DIRS[axis])
+ return adhesion_normal(n,nw,air,contact_angle)
+
 func classify():
  subdivide_mobile_stock()
  liquid.clear();solid.clear();old_velocity.clear();velocity.clear();weights.clear()
@@ -845,7 +866,7 @@ func pressure_step(dt:float,amps:float):
    elif not is_wall(j):exposed=true
    var tj:float=float(cell_temp.get(j,t))
    grad+=Vector3(DIRS[axis])*(tj-t)/(2.0*DX)
-  var normal:Vector3=normal_at(i)
+  var normal:Vector3=contact_normal(i,normal_at(i))
   normals[i]=normal
   var tangent:Vector3=grad-normal*grad.dot(normal)
   var shear:Vector3=tangent*(DGAMMA_DT*1000.0) if exposed else Vector3.ZERO
@@ -861,7 +882,7 @@ func pressure_step(dt:float,amps:float):
   for axis in range(6):
    var j:int=adjacent(i,axis)
    if not normals.has(j):normals[j]=normal_at(j)
-   curvature+=Vector3(normals[j]).dot(Vector3(DIRS[axis]))
+   if j>=0:curvature+=(norm if is_wall(j) else Vector3(normals[j])).dot(Vector3(DIRS[axis]))
   curvature=clampf(curvature/(2.0*DX*.001),-2.0/(DX*.001),2.0/(DX*.001))
   var q:Vector3=(Vector3(coord(i))+Vector3.ONE*.5)*DX
   var r2:float=Vector2(q.x-arc_x,q.z-arc_z).length_squared()
@@ -1035,7 +1056,7 @@ func gpu_motion_step(dt:float,amps:float,travel:float)->int:
   fixed32[k]=maxf(0.0,remaining) if remaining>1e-9 else 0.0
   fixed32[k+1]=maxf(0.0,dense_energy[i]-float(moving_energy[k])) if remaining>1e-9 else 0.0
  motion_pack_ms+=float(Time.get_ticks_usec()-pack_start)*.001
- var output:Dictionary=motion_gpu.solve(data,fixed32,dims,lo,ids.size(),dt,DX,max_velocity,amps,arc_x,arc_z,travel,CELL_VOL,CAP,HS,HL)
+ var output:Dictionary=motion_gpu.solve(data,fixed32,dims,lo,ids.size(),dt,DX,max_velocity,amps,arc_x,arc_z,travel,CELL_VOL,CAP,HS,HL,contact_angle)
  if output.is_empty():
   motion_error=motion_gpu.error
   motion_gpu.close();motion_gpu=null
@@ -1071,6 +1092,7 @@ func gpu_motion_step(dt:float,amps:float,travel:float)->int:
   if float(live_cells[i])*2.0>=float(density[i])-1e-9:liquid_count+=1
  var accepted:int=output["steps"]
  motion_gpu_steps+=accepted;motion_batches+=1;motion_last_ms=motion_gpu.last_ms
+ contact_evaluations+=int(output["contacts"]);contact_angle_error=maxf(contact_angle_error,float(output["angle_error"]))
  motion_error=""
  motion_apply_ms+=float(Time.get_ticks_usec()-apply_start)*.001
  return accepted
@@ -1202,6 +1224,7 @@ func presentation():
  copy.gpu_requested=gpu_requested;copy.gpu_steps=gpu_steps;copy.gpu_ms=gpu_ms;copy.gpu_error=gpu_error
  copy.thermal_batches=thermal_batches;copy.thermal_steps=thermal_steps;copy.thermal_sync_ms=thermal_sync_ms;copy.mechanics_ms=mechanics_ms
  copy.motion_batches=motion_batches;copy.motion_gpu_steps=motion_gpu_steps;copy.motion_cpu_steps=motion_cpu_steps;copy.motion_error=motion_error;copy.motion_last_ms=motion_last_ms
+ copy.contact_evaluations=contact_evaluations;copy.contact_angle_error=contact_angle_error
  copy.thermal_pack_ms=thermal_pack_ms;copy.thermal_apply_ms=thermal_apply_ms;copy.motion_pack_ms=motion_pack_ms;copy.motion_apply_ms=motion_apply_ms
  copy.initial_volume=initial_volume;copy.added_volume=added_volume;copy.uncaptured_volume=uncaptured_volume
  copy.hot_cells=hot_cells;copy.thermal_cells=thermal_cells;copy.relocated_points=relocated_points
@@ -1313,6 +1336,9 @@ static func validate_root_run(use_gpu:bool=false)->bool:
   if model.motion_batches<=0 or model.motion_gpu_steps<=0 or model.motion_cpu_steps>0:
    print("ROOT MOTION GPU FAIL | ",model.motion_error," | batches ",model.motion_batches," | fallback steps ",model.motion_cpu_steps);model.close_gpu();return false
   print("ROOT STEADY PROFILE | simulated s ",hot_sim," | wall ms ",hot_wall_ms," | realtime % ",100000.0*hot_sim/maxf(hot_wall_ms,1.0)," | heat pack/apply/gpu ms ",heat_pack,"/",heat_apply,"/",heat_gpu," | motion pack/apply/total ms ",motion_pack,"/",motion_apply,"/",motion_total," | mesh ms ",mesh_time," | meshes ",meshes," | surface volume err ",model.mesh_support_volume_error)
+  if model.contact_evaluations<=0 or model.contact_angle_error>1e-5:
+   print("ROOT WETTING FAIL | contacts ",model.contact_evaluations," | cos error ",model.contact_angle_error);model.close_gpu();return false
+  print("ROOT WETTING PASS | contact-line evaluations ",model.contact_evaluations," | prescribed angle deg ",rad_to_deg(model.contact_angle)," | max cos error ",model.contact_angle_error)
   print("ROOT MOTION GPU PASS | batches ",model.motion_batches," | on-device substeps ",model.motion_gpu_steps," | last ms ",model.motion_last_ms)
   print("ROOT GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
   model.close_gpu()
@@ -1363,7 +1389,17 @@ static func validate_refinement()->bool:
  print("MOBILE STOCK PASS | four subcell packets | exact mass, centroid and enthalpy | incremental cubes ",dirty," / ",model.mesh_dirty_cubes)
  return true
 
+static func validate_wetting()->bool:
+ for theta in [30.0,60.0,90.0,120.0]:
+  for nw in [Vector3.UP,Vector3(0,1,1).normalized(),Vector3.RIGHT]:
+   var tangent:Vector3=Vector3.BACK if absf(nw.dot(Vector3.BACK))<.9 else Vector3.RIGHT
+   var n:Vector3=adhesion_normal(tangent,nw,tangent,deg_to_rad(theta))
+   if absf(n.dot(nw)-cos(deg_to_rad(theta)))>1e-6 or absf(n.length()-1.0)>1e-6:return false
+ print("WETTING NORMAL PASS | 12 planar and inclined wall angle fixtures")
+ return true
+
 static func validate_cpu()->bool:
+ if not validate_wetting():return false
  if not validate_sparse():return false
  if not validate_refinement():return false
  if not validate_root_run():return false
