@@ -935,14 +935,11 @@ func gpu_motion_step(dt:float,amps:float,travel:float)->int:
  var pack_start:int=Time.get_ticks_usec()
  # Row copies avoid per-voxel Vector3i construction and dictionary lookups.
  # Dense thermal records are [mass, energy, zero, specific enthalpy].
- var fixed32:=PackedFloat32Array();fixed32.resize(size*4)
- var write:int=0
+ var fixed32:=PackedFloat32Array()
  for z in range(lo.z,hi.z+1):
   for y in range(lo.y,hi.y+1):
    var first:int=(lo.x+NX*(y+NY*z))*4
-   for k in range(first,first+dims.x*4,4):
-    fixed32[write]=dense_thermal[k];fixed32[write+1]=dense_thermal[k+1]
-    write+=4
+   fixed32.append_array(dense_thermal.slice(first,first+dims.x*4))
  var moving_mass:Dictionary={}
  var moving_energy:Dictionary={}
  var data:=PackedByteArray();data.resize(ids.size()*48)
@@ -1023,7 +1020,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   var traveling:bool=heating and arc_elapsed+1e-8>=preheat_seconds
   var interval:float=minf(left,MAX_THERMAL_COUPLING_S)
   # Bound the splitting error by limiting motion relative to the grid.
-  # Heat diffusion itself still uses <=2 ms explicit substeps.
+  # Heat diffusion uses its own <=6 ms stable explicit substeps.
   interval=minf(interval,MAX_THERMAL_DISPLACEMENT_CELLS*DX/maxf(max_velocity,1.0))
   if heating and not traveling:interval=minf(interval,preheat_seconds-arc_elapsed)
   if traveling and travel_mm_s>0.0:interval=minf(interval,.25*DX/travel_mm_s)
@@ -1204,11 +1201,29 @@ static func validate_root_run(use_gpu:bool=false)->bool:
  var requested:float=0.0
  var max_liquid:int=0
  var max_peak:float=AMBIENT
+ var hot_wall_ms:float=0.0;var hot_sim:float=0.0
+ var heat_pack:float=0.0;var heat_apply:float=0.0;var heat_gpu:float=0.0
+ var motion_pack:float=0.0;var motion_apply:float=0.0;var motion_total:float=0.0
+ var mesh_time:float=0.0;var meshes:int=0
  # Cold stock, real arc energy, no manufactured molten particles.
  # Verify preheat does not advance travel and the subsequent heated
  # travel actually captures filler while conserving the metal and heat.
- for frame in range(84):
+ for frame in range(180 if use_gpu else 84):
+  var before_drop:float=model.dropped_time
+  var was_hot:bool=model.arc_elapsed>=preheat
+  var tick_start:int=Time.get_ticks_usec()
   model.advance(1.0/60.0,120.0,10.0,30.0,.889,false,7.1*25.4/60.0,preheat)
+  if use_gpu and was_hot:
+   heat_pack+=model.thermal_pack_ms;heat_apply+=model.thermal_apply_ms;heat_gpu+=model.thermal_sync_ms
+   motion_pack+=model.motion_pack_ms;motion_apply+=model.motion_apply_ms;motion_total+=model.mechanics_ms
+   if frame%6==0:
+    var mesh_start:int=Time.get_ticks_usec()
+    var surface_mesh:Array=model.mesh_arrays()
+    mesh_time+=float(Time.get_ticks_usec()-mesh_start)*.001;meshes+=1
+    if surface_mesh.is_empty() or model.mesh_support_volume_error>.005:
+     print("ROOT SURFACE FAIL | support volume error ",model.mesh_support_volume_error);model.close_gpu();return false
+   hot_sim+=1.0/60.0-(model.dropped_time-before_drop)
+   hot_wall_ms+=float(Time.get_ticks_usec()-tick_start)*.001
   requested+=1.0/60.0
   max_liquid=maxi(max_liquid,model.liquid_count)
   max_peak=maxf(max_peak,model.peak_temp)
@@ -1226,6 +1241,7 @@ static func validate_root_run(use_gpu:bool=false)->bool:
    print("ROOT GPU FAIL | accepted thermal steps ",model.gpu_steps," | mechanics steps ",model.physical_steps," | batches ",model.thermal_batches," | ",model.gpu_error);model.close_gpu();return false
   if model.motion_batches<=0 or model.motion_gpu_steps<=0 or model.motion_cpu_steps>0:
    print("ROOT MOTION GPU FAIL | ",model.motion_error," | batches ",model.motion_batches," | fallback steps ",model.motion_cpu_steps);model.close_gpu();return false
+  print("ROOT STEADY PROFILE | simulated s ",hot_sim," | wall ms ",hot_wall_ms," | realtime % ",100000.0*hot_sim/maxf(hot_wall_ms,1.0)," | heat pack/apply/gpu ms ",heat_pack,"/",heat_apply,"/",heat_gpu," | motion pack/apply/total ms ",motion_pack,"/",motion_apply,"/",motion_total," | mesh ms ",mesh_time," | meshes ",meshes," | surface volume err ",model.mesh_support_volume_error)
   print("ROOT MOTION GPU PASS | batches ",model.motion_batches," | on-device substeps ",model.motion_gpu_steps," | last ms ",model.motion_last_ms)
   print("ROOT GPU PASS | thermal steps ",model.gpu_steps," | mechanical steps ",model.physical_steps," | synchronization batches ",model.thermal_batches," | last dispatch/readback ms ",model.gpu_ms)
   model.close_gpu()
