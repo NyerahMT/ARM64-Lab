@@ -187,6 +187,8 @@ var arc_foot_y_mm:float=6.75
 var arc_gap_mm:float=2.0
 var arc_sigma_mm:float=1.4
 var arc_contact:bool=false
+var arc_trip_reason:String=""
+var arc_trip_gap_mm:float=0.0
 var cross_center_mm:float=0.0
 var rod_x_mm:float=-.9
 var rod_height_mm:float=0.0
@@ -292,7 +294,7 @@ func reset(use_groove:bool=true,use_backing:bool=true):
  stock_subdivided.resize(stock_count);stock_subdivided.fill(0);subdivided_count=0
  previous_mesh_density.clear();previous_mesh_hot.clear();mesh_vertices.clear();mesh_pose_cache.clear()
  mesh_reference_volume=-1.0;mesh_volume_residual=0.0;mesh_volume_shift_mm=0.0
- arc_z=JOINT_Z;arc_contact=false
+ arc_z=JOINT_Z;arc_contact=false;arc_trip_reason="";arc_trip_gap_mm=0.0
  electrode_y_mm=(plate_bottom if groove else plate_top)+gap_command_mm
  rebuild_bins()
  update_electrode_geometry()
@@ -1530,6 +1532,7 @@ func advance_split(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:flo
   if traveling:arc_x=minf((NX-3)*DX,old_x+travel_mm_s*interval*.5)
   update_electrode_geometry()
   if heating and arc_contact:
+   arc_trip_reason="TUNGSTEN CONTACT";arc_trip_gap_mm=arc_gap_mm
    heating=false;traveling=false;amps=0.0;actual_amps=0.0;volts=0.0;rod_ipm=0.0;pulse_pending=false
   var ok:bool=gpu_heat_step(heat_dt,.60*actual_amps*volts,count)
   if not ok:
@@ -1620,6 +1623,7 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
    arc_z=clampf(JOINT_Z+cross_center_mm+weave_position(weave_time+sub*.5,oscillation_width_mm,oscillation_speed_mm_s,left_dwell,right_dwell),2.0*DX,(NZ-2)*DX)
   update_electrode_geometry()
   if heating and arc_contact:
+   arc_trip_reason="TUNGSTEN CONTACT";arc_trip_gap_mm=arc_gap_mm
    heating=false;traveling=false;amps=0.0;actual_amps=0.0;volts=0.0;rod_ipm=0.0;pulse=false
   # With cold geometry and a stationary source, multiple GPU thermal
   # substeps are exactly separable. A batch crossing melting is discarded
@@ -1657,6 +1661,7 @@ func presentation():
  copy.gap_command_mm=gap_command_mm;copy.electrode_y_mm=electrode_y_mm;copy.arc_foot_y_mm=arc_foot_y_mm;copy.arc_gap_mm=arc_gap_mm;copy.arc_sigma_mm=arc_sigma_mm;copy.arc_contact=arc_contact
  copy.peak_temp=peak_temp;copy.liquid_count=liquid_count;copy.mass_error=mass_error
  copy.energy_error=energy_error;copy.cost_ms=cost_ms;copy.healthy=healthy;copy.failure_reason=failure_reason
+ copy.arc_trip_reason=arc_trip_reason;copy.arc_trip_gap_mm=arc_trip_gap_mm
  copy.max_velocity=max_velocity;copy.divergence=divergence;copy.mesh_dirty_cubes=mesh_dirty_cubes
  copy.subdivided_count=subdivided_count;copy.mesh_support_volume_error=mesh_support_volume_error
  copy.ticks=ticks;copy.dropped_time=dropped_time;copy.arc_elapsed=arc_elapsed;copy.physical_steps=physical_steps
