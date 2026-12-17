@@ -1454,10 +1454,24 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
   # Split the preheat boundary rather than moving the source in render
   # frame jumps. Each physical step sees its correct continuous X.
   if heating and not traveling:sub=minf(sub,preheat_seconds-arc_elapsed)
+  if traveling and travel_mm_s>0.0:
+   var remaining:float=maxf(0.0,(NX-3)*DX-arc_x)
+   if remaining<1e-7:
+    heating=false;traveling=false;amps=0.0;volts=0.0;rod_ipm=0.0;pulse=false
+   else:sub=minf(sub,remaining/travel_mm_s)
+  actual_amps=amps if heating else 0.0
+  if heating and pulse_enabled:
+   var phase_s:float=fposmod(arc_elapsed*pulse_hz,1.0)
+   var peak:bool=phase_s<pulse_duty-1e-7
+   actual_amps=amps if peak else minf(amps,pulse_background)
+   var until:float=((pulse_duty if peak else 1.0)-phase_s)/pulse_hz
+   if until>1e-8:sub=minf(sub,until)
+  if heating and oscillation_enabled:
+   arc_z=clampf(JOINT_Z+cross_center_mm+weave_position(weave_time+sub*.5,oscillation_width_mm,oscillation_speed_mm_s,left_dwell,right_dwell),2.0*DX,(NZ-2)*DX)
   # With cold geometry and a stationary source, multiple GPU thermal
   # substeps are exactly separable. A batch crossing melting is discarded
   # and replayed one coupled step at a time.
-  if gpu_requested and thermal_gpu!=null and near_hot.is_empty() and not pulse and (not heating or not traveling or (travel_mm_s==0.0 and rod_ipm<=0.0)):
+  if gpu_requested and thermal_gpu!=null and near_hot.is_empty() and not pulse and not pulse_enabled and not oscillation_enabled and (not heating or not traveling or (travel_mm_s==0.0 and rod_ipm<=0.0)):
    var duration:float=minf(left,preheat_seconds-arc_elapsed) if heating and not traveling else left
    var batch:int=mini(24-steps,mini(16,floori(duration/sub+1e-7)))
    if batch>1 and gpu_heat_step(sub,.60*amps*volts,batch,true):
@@ -1465,13 +1479,14 @@ func advance(dt:float,amps:float,volts:float,rod_ipm:float,diameter_mm:float,pul
     if heating:arc_elapsed+=elapsed
     left-=elapsed;steps+=batch;physical_steps+=batch
     continue
-  heat_step(sub,.60*amps*volts)
+  heat_step(sub,.60*actual_amps*volts)
   if (traveling and rod_ipm>0.0) or (heating and pulse):inject_rod(sub,rod_ipm if traveling else 0.0,diameter_mm,pulse and steps==0)
   classify()
-  pressure_step(sub,amps)
+  pressure_step(sub,actual_amps)
   advect(sub)
   if traveling:arc_x=minf((NX-3)*DX,arc_x+travel_mm_s*sub)
   if heating:arc_elapsed+=sub
+  if heating and oscillation_enabled:weave_time+=sub
   left-=sub;steps+=1;physical_steps+=1
  dropped_time+=maxf(left,0.0)
  ticks+=1
@@ -1596,10 +1611,10 @@ func plate_geometry_metrics(x_start:float,x_end:float)->Dictionary:
   signed_volume=absf(signed_volume)/pow(.08/1.5,3.0)
  return {"samples":samples,"deep_void_voxels":deep_voids,"empty_columns":gaps,"max_depression_mm":max_drop,"max_reinforcement_mm":max_rise,"max_adjacent_step_mm":max_step,"mesh_volume_mm3":signed_volume,"material_volume_mm3":initial_volume+added_volume,"cold_mesh_volume_mm3":mesh_reference_volume,"mesh_delta_volume_error_mm3":mesh_volume_residual,"max_mesh_shift_mm":mesh_volume_shift_mm}
 
-static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_settings:bool=false)->bool:
+static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_settings:bool=false,test_current:float=-1.0)->bool:
  var model:=new()
  model.reset(use_groove,use_groove)
- var label:String="ROOT" if use_groove else ("PLATE LOW INPUT" if user_settings else "PLATE")
+ var label:String="ROOT" if use_groove else ("PLATE MID INPUT" if test_current>0.0 else ("PLATE LOW INPUT" if user_settings else "PLATE"))
  var initial_height:float=model.height_at(model.arc_x,model.arc_z)
  if not use_groove and absf(initial_height-model.plate_top)>.001:return false
  if use_gpu and not model.enable_gpu():
@@ -1622,7 +1637,7 @@ static func validate_root_run(use_gpu:bool=false,use_groove:bool=true,user_setti
  # bead track rather than only the first few millimeters.
  var frames:int=(720 if not use_groove else 180) if use_gpu else 84
  var travel_ipm:float=7.1 if use_groove else (5.1 if user_settings else 4.0)
- var current:float=70.0 if user_settings else 120.0
+ var current:float=test_current if test_current>0.0 else (70.0 if user_settings else 120.0)
  var feed:float=15.0 if user_settings else 30.0
  print(label+" SETTINGS | A ",current," | V 10 | travel IPM ",travel_ipm," | filler IPM ",feed)
  var endpoint_time:float=-1.0
