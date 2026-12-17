@@ -28,7 +28,7 @@ layout(push_constant,std430) uniform Params {
  vec4 heat; // current A, voltage V, arc x, arc z
  vec4 process; // electrode y, travel mm/s, rod mm3/s, constant curvature (-1: estimated)
  vec4 options; // rod height relative to contact, heat on, adiabatic, wire x
- ivec4 schedule; // 0 heat, 1 commit, 2 mechanics, 3 reconstruct, 6 boundary cooling; gap bits in y
+ ivec4 schedule; // 0 heat, 1 commit, 2 mechanics, 3 reconstruct, 6 boundary cooling, 7 arc columns; gap bits in y
  vec4 groove; // bottom, top, root gap, land
  vec4 shape; // bevel tangent, backing width, backing thickness, joint z
 } p;
@@ -187,11 +187,11 @@ float signed_flux(int i,int a){return flux_at(i,a);}
 void mark_active(int i,int n){
  if(atomicCompSwap(active_ids[2*n+i],0,1)==0){int row=atomicAdd(active_count,1);active_ids[n+row]=i;}
 }
-void heat_cell(int i,float dt,float dx,float ax){
+void heat_cell(int i,float dt,float dx){
  float cv=dx*dx*dx;
    vec4 u=c[i].state;float f=fill(i);
    if(f<1e-8){c[i].next=u;return;}
-   float t=temp(i),delta=0.,source=0.;
+   float t=temp(i),delta=0.;
    for(int a=0;a<6;a++){
     int j=nb(i,a);float fj=fill(j);
     if(fj<1e-8)continue;
@@ -209,33 +209,54 @@ void heat_cell(int i,float dt,float dx,float ax){
     float conduct=min(effective,.12*min(f,fj)*cv*cap/dt);
     delta+=conduct*(temp(j)-t)*dt/cv;
    }
-   if(p.options.y>.5){
-    ivec3 q=xyz(i);
-    vec2 center=(vec2(q.x,q.z)+.5)*dx-vec2(ax,p.heat.w);
-    float sg=arc_sigma(max(p.process.x-(float(q.y)+1.)*dx,.25));
-    if(length(center)<5.*sg+dx){
-     float weight=0.;
-     for(int iz=0;iz<2;iz++)for(int ix=0;ix<2;ix++){
-      vec2 uv=(vec2(ix,iz)+.5)*.5;
-      float y=ray_surface(i,uv);
-      if(y<0.||y>=p.process.x)continue;
-      bool shadow=false;
-      for(int h=q.y+1;h<p.dims.y;h++){
-       if(float(h)*dx>=p.process.x)break;
-       float upper=ray_surface(at(ivec3(q.x,h,q.z)),uv);
-       if(upper>=0.&&upper>y){shadow=true;break;}
-      }
-      if(shadow)continue;
-      float sig=arc_sigma(p.process.x-y);
-      vec2 r=(vec2(q.x,q.z)+uv)*dx-vec2(ax,p.heat.w);
-      weight+=.25*dx*dx/(6.28318530718*sig*sig)*exp(-dot(r,r)/(2.*sig*sig));
-     }
-     source=.60*p.heat.x*p.heat.y*weight*dt/cv;
-     delta+=source;
-    }
-   }
-   c[i].ledger.x+=source;
    c[i].next=vec4(u.x,max(0.,u.y+delta),u.z,max(u.w,u.x*phase(i)));
+}
+// One invocation owns an entire vertical column: the same ray budget
+// is shared by all intersected metal. An unresolved cut cell cannot
+// intercept the full incident power with vanishing thermal mass.
+// Opacity=f is a coarse-grid subcell heat-sharing closure, not a
+// calibrated optical absorption model. The remainder reaches the
+// underlying stock; a true void or open joint does not create heat.
+void arc_column(int col,float dt,float dx,float ax){
+ if(p.options.y<=.5||col>=p.dims.x*p.dims.z)return;
+ int x=col%p.dims.x,z=col/p.dims.x;
+ vec2 center=(vec2(x,z)+.5)*dx-vec2(ax,p.heat.w);
+ float maxsig=arc_sigma(max(p.process.x,.25));
+ if(length(center)>6.*maxsig+dx)return;
+ int top=min(p.dims.y-1,int(ceil(p.process.x/dx))-1);
+ float cv=dx*dx*dx;
+ for(int iz=0;iz<2;iz++)for(int ix=0;ix<2;ix++){
+  vec2 uv=(vec2(ix,iz)+.5)*.5;
+  float transmission=1.,absorbed=0.,height=0.;
+  // Find the shared effective receiving surface of this ray.
+  for(int h=top;h>=0;h--){
+   int i=at(ivec3(x,h,z));
+   float y=ray_surface(i,uv);
+   if(y<0.||y>=p.process.x)continue;
+   float share=transmission*fill(i);
+   height+=share*y;absorbed+=share;
+   transmission*=1.-fill(i);
+   if(transmission<=0.)break;
+  }
+  if(absorbed<=0.)continue;
+  float sig=arc_sigma(p.process.x-height/absorbed);
+  vec2 r=(vec2(x,z)+uv)*dx-vec2(ax,p.heat.w);
+  float incident=.60*p.heat.x*p.heat.y*.25*dx*dx/(6.28318530718*sig*sig)*exp(-dot(r,r)/(2.*sig*sig))*dt/cv;
+  transmission=1.;
+  // All recipients use the same incident energy, not a separate
+  // Gaussian evaluated for each layer. No duplicated ray power.
+  for(int h=top;h>=0;h--){
+   int i=at(ivec3(x,h,z));
+   float y=ray_surface(i,uv);
+   if(y<0.||y>=p.process.x)continue;
+   float f=fill(i);
+   float source=incident*transmission*f;
+   c[i].next.y+=source;
+   c[i].ledger.x+=source;
+   transmission*=1.-f;
+   if(transmission<=0.)break;
+  }
+ }
 }
 // Boundary flux is a separate global dispatch. Read only the old
 // thermal state and write only this cell's next energy and loss ledger.
@@ -263,7 +284,8 @@ void main(){
  if(p.schedule.x!=2){
   int i=int(gl_GlobalInvocationID.x);
   if(i>=p.dims.w)return;
-  if(p.schedule.x==0)heat_cell(i,p.step.x,p.step.y,p.heat.z+.5*p.process.y*p.step.x);
+  if(p.schedule.x==0)heat_cell(i,p.step.x,p.step.y);
+  else if(p.schedule.x==7)arc_column(i,p.step.x,p.step.y,p.heat.z+.5*p.process.y*p.step.x);
   else if(p.schedule.x==6)cool_cell(i,p.step.x,p.step.y);
   else if(p.schedule.x==1){
    c[i].state=c[i].next;joint[i].y=max(joint[i].y,joint[i].x*phase(i));
@@ -645,6 +667,9 @@ func dispatch_interval(dt:float,dx:float,gravity:float,steps:int,amps:float,volt
    rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
   constants.encode_s32(80,0)
   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
+  if heat:
+   constants.encode_s32(80,7)
+   rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(dims.x*dims.z)/64.0),1,1);rd.compute_list_add_barrier(list)
   if not adiabatic:
    constants.encode_s32(80,6)
    rd.compute_list_set_push_constant(list,constants,constants.size());rd.compute_list_dispatch(list,ceili(float(cells)/64.0),1,1);rd.compute_list_add_barrier(list)
