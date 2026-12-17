@@ -153,6 +153,10 @@ func stop():
 func emergency_stop():
  emergency=not emergency;stop()
  for knob in knobs:knob.center()
+func toggle_avc():
+ station.operator_settings["avc"]=not bool(station.operator_settings.get("avc",true))
+ station.operator_dirty=true
+
 func initialize(owner,view:Control):
  station=owner
  size_flags_vertical=Control.SIZE_EXPAND_FILL
@@ -180,7 +184,7 @@ func initialize(owner,view:Control):
  stop_key=key(run,"STOP",stop,Color("#743538"))
  estop_key=key(left,"E-STOP",emergency_stop,Color("#743538"))
  hold_key=key(left,"TRAVEL HOLD",func():station.toggle_travel())
- avc_key=key(left,"AVC: ON",func():station.operator_settings["avc"]=not bool(station.operator_settings["avc"]);station.operator_dirty=true)
+ avc_key=key(left,"AVC: ON",toggle_avc)
  pulse_key=key(left,"PULSE",func():station.operator_settings["pulse"]=not bool(station.operator_settings["pulse"]))
  osc_key=key(left,"OSCILLATION",func():station.operator_settings["osc"]=not bool(station.operator_settings["osc"]))
  feed_key=key(left,"FILLER",func():station.toggle_feed())
