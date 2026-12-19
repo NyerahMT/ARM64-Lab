@@ -17,6 +17,11 @@ targets:
         excludes:
           - Info.plist
           - Bridge.h
+      # Generated at build time, synthetic fixtures in public CI only.
+      - path: generated-ios-aot
+        optional: true
+        excludes:
+          - plan.json
       - path: runtime/mxb_gl_surface.c
       - path: runtime/mxb_gl_win64_abi.c
       - path: runtime/mxb_gl_texture.c
@@ -32,6 +37,45 @@ targets:
         buildPhase: headers
       - path: runtime/mxb_gl_surface.h
         buildPhase: headers
+      - path: runtime/mxb_observed_runtime.c
+      - path: runtime/mxb_observed_memory.c
+      - path: runtime/mxb_observed_imports.c
+      - path: runtime/mxb_observed_graphics.c
+      - path: runtime/mxb_observed_graphics.h
+        buildPhase: headers
+      - path: runtime/mxb_observed_session.c
+      - path: runtime/mxb_observed_session.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_crt.c
+      - path: runtime/mxb_standalone_crt.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_platform.c
+      - path: runtime/mxb_standalone_platform.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_heap.c
+      - path: runtime/mxb_standalone_heap.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_memory.c
+      - path: runtime/mxb_standalone_memory.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_imports.c
+      - path: runtime/mxb_standalone_imports.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_winsock.c
+      - path: runtime/mxb_standalone_winsock.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_format.c
+      - path: runtime/mxb_standalone_format.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_files.c
+      - path: runtime/mxb_standalone_files.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_asset_session.c
+      - path: runtime/mxb_standalone_asset_session.h
+        buildPhase: headers
+      - path: runtime/mxb_standalone_winmain.c
+      - path: runtime/mxb_standalone_winmain.h
+        buildPhase: headers
     info:
       path: ios/MXBViewportPrototype/Info.plist
     settings:
@@ -39,3 +83,4 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.nyerahworks.mxbviewportprototype
         SWIFT_OBJC_BRIDGING_HEADER: ios/MXBViewportPrototype/Bridge.h
         CODE_SIGNING_ALLOWED: "NO"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/runtime"
